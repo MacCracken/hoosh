@@ -5,6 +5,73 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.12.5] — 2026-12-20
+
+**OpenAI's current models answer again.** Everything after gpt-4.1 refused what hoosh sent: `max_tokens` by name, tools
+beside reasoning, two of the effort words, and an output cap above the model's own. hoosh now sends what each model
+takes, checked on the real API, and when a model it does not know refuses one of these it asks again as the refusal says.
+
+**2833 assertions** in 203 groups. All gates are clean: fmt, lint, vet, deny, coverage (555/951, 58%), the security scan,
+the five fuzz targets, the shutdown smoke test and the wire smoke test (142 checks, 25 of them new). The x86_64, aarch64
+and AGNOS builds compile.
+
+⚠ **What changes on the wire.**
+- **To api.openai.com** (and a regional name under it): the cap goes as `max_completion_tokens`, and `reasoning_effort`
+  can differ from the client's word (below). Any other server behind an `openai` route is sent what 2.12.4 sent it,
+  unless it answers with one of OpenAI's own refusals.
+- **To a client:** `400` from hoosh, with nothing sent, for tools on gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and
+  6.3-astra. The catalog says `tools: false` for them, and `max_output_tokens` for OpenAI's chat models.
+
+### Fixed — what OpenAI's chat endpoint takes (`catalog.cyr`, `provider.cyr`, `types.cyr`, `retry.cyr`, `handlers.cyr`)
+
+What api.openai.com answered on 2026-12-20, asked through hoosh:
+
+| Models | Efforts | Tools on `/v1/chat/completions` | Most output |
+|---|---|---|---|
+| gpt-4o, 4o-mini | none taken | yes | 16384 |
+| gpt-4.1, 4.1-mini | none taken | yes | 32768 |
+| gpt-5.1 | none, low to high | yes, with reasoning | 128000 |
+| gpt-5.2 | none, low to xhigh | yes, with reasoning | 128000 |
+| gpt-5.4, 5.4-mini, 5.4-nano, 5.5 | none, low to xhigh | effort absent or `none` | 128000 |
+| gpt-5.6-sol, terra, luna; 6-sol, 6-luna; 6.1-terra | none, low to xhigh | `none` only, and said | 128000 |
+| gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra, 6.3-astra | low to xhigh | no | 128000 |
+
+- **The output cap.** All from gpt-5.1 on refuse `max_tokens` ("Use 'max_completion_tokens' instead"). OpenAI's own host
+  is sent that name; the older models there take either. The host decides, because another server may know only
+  `max_tokens`. A client's own `max_completion_tokens` is read as the cap on every route; it wins over `max_tokens`.
+- **Tools beside reasoning.** `reasoning_effort: "none"` is sent where the model takes tools only then, whatever the
+  client asked for, and one warn a request says that reasoning is off and why. Models that cannot turn it off are
+  refused by hoosh, naming `/v1/responses`. `[[models]] tools = true` sends the request anyway.
+- **Effort words.** One the model has not goes as the nearest it has: the next one down, else the next one up. So
+  `minimal` is `low`, `max` is `xhigh` (`high` on gpt-5.1), and `none` is `low` on a model without it.
+- **The output ceiling.** OpenAI's model list names none, so thoth's 64000 went to gpt-4.1-mini as asked and was refused.
+  The ceilings above come from the API's own refusals, are clamped to as Claude's are, and are in the catalog. A model
+  that was not asked has none.
+- **A model hoosh does not know**, or a proxy in front of OpenAI: each of these four refusals is answered by one more
+  request with that parameter put right, at once and outside the retry count. One newer than gpt-6.3 is taken to be like
+  gpt-5.6. A stream refused over TLS is answered from a buffered reply.
+- **`gpt-5-search-api`** is sent no `reasoning_effort`: it refuses the argument.
+- **claude-sonnet-4-5 is not offered** by the compiled table. Anthropic retired it on 2026-11-30.
+
+### Checked on the real API
+
+- 19 OpenAI chat models, each with a cap under both names, `minimal`, `max` and `none`, tools with no effort, with `low`
+  and streamed with `high`: all answered, except tools on the five, which hoosh refused.
+- Two-round tool loops, streamed or buffered, on gpt-5.2, 5.4-mini, 5.6-luna, 6-luna, 6.1-terra, claude-haiku-5-5 and
+  claude-haiku-4-5.
+- The refusals alone, with a build that knew no OpenAI host and no ceilings: gpt-4o-mini, 4.1-mini, 5.4-mini and 6-luna
+  answered everything, buffered and streamed, and gpt-6.1-sol gave its reason for refusing tools.
+
+### Added
+
+- `wire-smoke.py`'s `openai`: a stub that refuses in OpenAI's own sentences, buffered and streamed.
+- 28 mutants of the change, each failing an assertion or a wire check.
+
+### Benchmarks
+
+Load average 3 to 5 on 16 cores. No row is slower than 2.12.4's; the run is about 16% faster throughout, on a less busy
+machine. `provider_body_arena` 1.12 µs.
+
 ## [2.12.4] — 2026-12-20
 
 **A tool call cut short no longer breaks the conversation it is in.** OpenAI's `arguments` is a JSON object written in a

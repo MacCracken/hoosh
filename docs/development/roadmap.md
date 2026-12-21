@@ -8,7 +8,7 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.12.4 (cyrius 6.7.24). `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
+**Current**: v2.12.5 (cyrius 6.7.24). `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
 and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
 an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
 command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-through-cmdit.md)); a packed ternary
@@ -55,10 +55,21 @@ The bands are a plan, not a promise. Every item was checked against the code and
 - **Multimodal content parts.** `content` is read as a string, and a plain message passes through verbatim
   (`provider.cyr`). So an OpenAI `image_url` part is never translated to Anthropic `image` or Gemini `inline_data`.
   The catalog already knows each model's vision bit. This is the gate for thoth's F10 (image input).
-- **An OpenAI Responses API path.** gpt-6-astra and gpt-6.1-sol accept no function calling on Chat Completions;
-  OpenAI serves their tools only through `/v1/responses`. So a tool-using client cannot drive them through hoosh, and
-  the catalog says `tools: false` for them. Translate a tool-carrying request for those models into the Responses
-  shape and back. This is the largest of the three.
+- **An OpenAI Responses API path.** It is the only way to have tools and reasoning together on a current OpenAI model.
+  - **Seen on the real API, 2026-12-20.** `/v1/chat/completions` answers "Function tools with reasoning_effort are not
+    supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort
+    to 'none'." from gpt-5.4 on.
+  - **What 2.12.5 does meanwhile:** it turns reasoning off for a request with tools, so an agent on gpt-5.4 to 6.1-terra
+    works without it. gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra cannot turn it off, so tools are refused.
+  - The `-pro` and `-codex` models answer 404 on `/v1/chat/completions`, and the live catalog offers them.
+  - Translate such a request into the Responses shape and back, streamed as well. This is the largest of the three.
+- **Sampling a model refuses.** hoosh forwards `temperature` whatever the model. On the real API, 2026-12-20:
+  - claude-haiku-5-5 answers 0.7 with "`temperature` is deprecated for this model"; claude-haiku-4-5 takes it.
+  - gpt-5.5, 5.6-luna, 6-sol, 6-luna, 6.1-terra and 6.1-sol answer 0.2 with "Only the default (1) value is supported",
+    and so do gpt-5.2 and 5.4-mini at effort `low`. gpt-5.2, 5.4 and 5.4-mini take it with no effort asked for, and
+    gpt-5.2, 5.4-mini and 6-luna take it at `none`.
+  - Filed by agnosai for Claude
+    ([issue](issues/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md)).
 - **Sampling on a tentib route.** `temperature` and `top_p` are ignored there (greedy only). tentib leaves the logits
   in `ki_logits`, so hoosh can sample from them itself.
 
@@ -167,8 +178,8 @@ Each gets a band when its gate opens.
   - **`tool_choice` is read by nothing**, so no provider is sent it, the OpenAI-compatible ones included.
   - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
     `{}` (logged since 2.12.4).
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2722 assertions
-  in one file at 2.12.4).
+- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2833 assertions
+  in one file at 2.12.5).
 - **Threaded hardware detector** *(parked)*.
   - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
     the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching

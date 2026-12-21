@@ -29,6 +29,9 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             bytes after them, an array, a bomb. Every body a provider is sent parses and has the fields it should, a
             whole object goes out as itself and anything else as {}, and the log names the tool once a request, however
             often the forward is tried.
+  openai    (2.12.5) OpenAI's refusals, in its own words, from a server hoosh knows nothing of: each is answered by one
+            more request that says what was asked for, buffered and streamed, and the client gets the reply. A server
+            that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself.
 
 Exits non-zero on the first run with a failed check. No network beyond 127.0.0.1.
 
@@ -1038,6 +1041,126 @@ def run_splice(binary):
     stub.shutdown()
 
 
+class RefusingStub(http.server.BaseHTTPRequestHandler):
+    """OpenAI's /v1/chat/completions as it answered on 2026-12-20: a model's name says what it refuses."""
+    protocol_version = "HTTP/1.0"
+    bodies = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def refusal(self, b):
+        m, effort = b["model"], b.get("reasoning_effort")
+        takes = ["low", "medium", "high", "xhigh"] + ([] if "nonone" in m else ["none"])
+        if "old" in m:                      # a server that knows the older name and none of the newer
+            new = {"max_completion_tokens", "reasoning_effort"} & set(b)
+            return f"Unrecognized request argument supplied: {new.pop()}" if new else None
+        cap = b.get("max_tokens", b.get("max_completion_tokens", 0))
+        if cap > 32768:
+            return (f"max_tokens is too large: {cap}. This model supports at most 32768 completion tokens, "
+                    f"whereas you provided {cap}.")
+        if "max_tokens" in b:
+            return ("Unsupported parameter: 'max_tokens' is not supported with this model. "
+                    "Use 'max_completion_tokens' instead.")
+        if effort is not None and effort not in takes:
+            return (f"Unsupported value: 'reasoning_effort' does not support '{effort}' with this model. "
+                    f"Supported values are: {', '.join(repr(t) for t in takes)}.")
+        if b.get("tools") and effort != "none":
+            return (f"Function tools with reasoning_effort are not supported for {m} in /v1/chat/completions. "
+                    "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
+        return None
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        RefusingStub.bodies.append(b)
+        why = self.refusal(b)
+        ctype = "application/json"
+        if why:
+            code, out = 400, json.dumps({"error": {"message": why, "type": "invalid_request_error"}})
+        elif b.get("stream"):
+            code, ctype = 200, "text/event-stream"
+            out = "".join(f"data: {json.dumps(e)}\n\n" for e in (
+                {"choices": [{"index": 0, "delta": {"content": "fine"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})) + "data: [DONE]\n\n"
+        else:
+            code, out = 200, json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                                      "message": {"role": "assistant", "content": "fine"}}]})
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out.encode())
+
+
+def run_openai(binary):
+    print("openai")
+    stub = serve(RefusingStub)
+    gw = Gateway(binary, f'[[providers]]\ntype = "openai"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\n'
+                         'priority = 1\nmodels = ["new*", "old*", "gpt-6-luna*"]\ncatalog = "static"\n\n'
+                         # A name under OpenAI's own that does not resolve: what is asked of it is refused unsent.
+                         '[[providers]]\ntype = "openai"\nbase_url = "https://no-such.api.openai.com"\npriority = 2\nmodels = ["gpt-*"]\ncatalog = "static"\n\n'
+                         '[[retry]]\nmax_retries = 0\n')
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+
+    def ask(model, stream, **more):
+        RefusingStub.bodies.clear()
+        with open(gw.log.name, "rb") as f:
+            before = len(f.read())
+        b = {"model": model, "messages": [{"role": "user", "content": "hi"}], **more}
+        st, raw = gw.req("/v1/chat/completions", {**b, "stream": True} if stream else b)
+        gw.log.flush()
+        with open(gw.log.name, "rb") as f:
+            log = f.read()[before:]
+        fields = [{k: v for k, v in s.items() if k not in ("model", "messages", "stream", "stream_options", "tools")}
+                  for s in RefusingStub.bodies]
+        return st, raw, fields, log
+    try:
+        for stream in (False, True):
+            how = "streamed" if stream else "buffered"
+            cap = {"max_completion_tokens": 64}
+            for what, model, more, want in (
+                    ("max_tokens", "new-1", {"max_tokens": 64}, [{"max_tokens": 64}, cap]),
+                    ("the client's max_completion_tokens", "new-1", cap, [{"max_tokens": 64}, cap]),
+                    ("tools", "new-1", {"max_tokens": 64, "tools": tools},
+                     [{"max_tokens": 64}, cap, {**cap, "reasoning_effort": "none"}]),
+                    ("tools and an effort", "gpt-6-luna", {"tools": tools, "reasoning_effort": "high"},
+                     [{"reasoning_effort": "high"}, {"reasoning_effort": "none"}]),
+                    ("an effort it has not", "gpt-6-luna", {"reasoning_effort": "max"},
+                     [{"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}]),
+                    ("no effort it has not", "gpt-6-luna-nonone", {"reasoning_effort": "none"},
+                     [{"reasoning_effort": "none"}, {"reasoning_effort": "low"}]),
+                    ("all of it at once", "new-1", {"max_tokens": 64000, "tools": tools},
+                     [{"max_tokens": 64000}, {"max_tokens": 32768}, {"max_completion_tokens": 32768},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "none"}]),
+                    ("an older server", "old-1", {"max_tokens": 64, "tools": tools, "reasoning_effort": "high"},
+                     [{"max_tokens": 64}])):
+                st, raw, sent, log = ask(model, stream, **more)
+                off = log.count(b"reasoning is off for this request")
+                check(st == 200 and b"fine" in raw and sent == want and b"not retrying" not in log
+                      and off == (1 if want[-1].get("reasoning_effort") == "none" else 0),
+                      f"{how}: {what}: {len(want)} request(s), and the reply ({sent}, {off} warned)")
+            st, raw, sent, _ = ask("new-nonone", stream, tools=tools)
+            check(st == 502 and b"new-nonone takes no function tools on /v1/chat/completions" in raw and len(sent) == 2,
+                  f"{how}: a model that takes no tools at all: the client is told so ({len(sent)} requests)")
+            for model in ("gpt-6-astra", "gpt-6.1-sol"):
+                st, raw, sent, _ = ask(model, stream, tools=tools)
+                doc = strict(raw)
+                check(st == 400 and doc is not None and "/v1/responses" in doc["error"]["message"]
+                      and doc["error"]["message"].startswith(model) and doc["error"]["type"] == "invalid_request_error"
+                      and not sent, f"{how}: tools for {model} are refused with nothing sent")
+        st, raw, sent, _ = ask("old-1", False, max_completion_tokens=0)
+        check(st == 400 and b"max_completion_tokens must be greater than 0" in raw and not sent, "a cap of 0 is refused")
+        st, raw, sent, _ = ask("old-1", False, max_completion_tokens=9, max_tokens=64)
+        check(st == 200 and sent == [{"max_tokens": 9}], f"both caps: the newer name's ({sent})")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     run_errors(bin_path)
@@ -1050,6 +1173,7 @@ if __name__ == "__main__":
     run_trace(bin_path)
     run_speech(bin_path)
     run_splice(bin_path)
+    run_openai(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

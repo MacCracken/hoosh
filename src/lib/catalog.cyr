@@ -972,12 +972,13 @@ fn catalog_add_thinking(sb, plan) {
 # takes (thoth's `reasoning = "max"` asks 65536) failed on every request to Haiku, Sonnet and Opus 4.5.
 #
 # The ceiling is the operator's [[models]] block's when it sets one (the operator's word wins, as everywhere in the
-# catalog), else what the serving route's provider listed (`e`, catalog_find_on); 0 when neither knows one.
+# catalog), else what the serving route's provider listed (`e`, catalog_find_on), else the one OpenAI's API names when
+# it refuses more (2.12.5: its list has none); 0 when nobody knows one.
 fn catalog_out_cap(e, model) {
     var cfg = catalog_config_find(model);
     if (cfg != 0) { if (cat_e_maxout(cfg) > 0) { return cat_e_maxout(cfg); } }
     if (e != 0) { if (cat_e_maxout(e) > 0) { return cat_e_maxout(e); } }
-    return 0;
+    return catalog_openai_out_cap(model);
 }
 
 # `want` trimmed to `cap`; a cap of 0 (unknown) leaves it as asked.
@@ -994,7 +995,8 @@ fn catalog_clamp_out(cap, want) {
 # model"). Which models take it: the operator's [[models]] reasoning = true|false when set; else the families whose
 # providers document it (official pages, read 2026-10-09) — OpenAI's o-series, GPT-5 and GPT-6; xAI's Grok 4.x
 # (not the -non-reasoning variants) and Grok Build; DeepSeek's models; the gpt-oss models (Groq). Which VALUES each
-# takes varies by model and is the provider's to refuse (it says which in its 400, which hoosh forwards).
+# takes varies by model: catalog_openai_efforts has OpenAI's, and any other refusal names them (provider.cyr
+# openai_refusal_fix).
 
 fn _cat_prefix(s, p) {
     var pl = strlen(p);
@@ -1010,9 +1012,11 @@ fn catalog_reasoning_ok(kind, model) {
     }
     if (streq(kind, "openai") == 1) {
         if (_cat_has(model, "-chat") == 1) { return 0; }    # gpt-5-chat-latest: the non-reasoning chat model
+        if (_cat_has(model, "-search") == 1) { return 0; }  # gpt-5-search-api: "Unrecognized request argument"
         if (_cat_prefix(model, "o1") == 1 || _cat_prefix(model, "o3") == 1) { return 1; }
         if (_cat_prefix(model, "o4") == 1) { return 1; }
         if (_cat_prefix(model, "gpt-5") == 1 || _cat_prefix(model, "gpt-6") == 1) { return 1; }
+        if (catalog_gpt_version(model) >= 700) { return 1; }                      # one not out yet
         return 0;
     }
     if (streq(kind, "grok") == 1) {
@@ -1024,6 +1028,118 @@ fn catalog_reasoning_ok(kind, model) {
     if (streq(kind, "groq") == 1) {
         if (_cat_prefix(model, "openai/gpt-oss") == 1) { return 1; }
         return 0;
+    }
+    return 0;
+}
+
+# ── what OpenAI's own chat endpoint takes (2.12.5) ──
+#
+# Measured on api.openai.com 2026-12-20, on every gpt-5.1 to gpt-6.3 model it lists that answers /v1/chat/completions
+# (CHANGELOG 2.12.5 has the table). All refuse `max_tokens` and the efforts `minimal` and `max`, and:
+#   gpt-5.1, 5.2             tools and reasoning together
+#   gpt-5.4, 5.5             tools while reasoning_effort is absent or "none"
+#   gpt-5.6 and later        tools only at an explicit "none"
+#   the ones named below     no "none", so no tools at all
+# A model newer than these is taken to be like gpt-5.6; when it is not, its refusal says so (openai_refusal_fix).
+
+# "gpt-5.6-sol" -> 506, "gpt-6-luna" -> 600, "gpt-5" -> 500; 0 for anything not gpt-<n>[.<n>] with a "-" or the end
+# after it ("gpt-4o", "o3", "gpt-live-1").
+fn catalog_gpt_version(model) {
+    if (_cat_prefix(model, "gpt-") == 0) { return 0; }
+    var i = 4;
+    var v = 0;
+    var part = 0;
+    while (part < 2) {
+        var n = 0;
+        var digits = 0;
+        while (load8(model + i) >= 48 && load8(model + i) <= 57 && digits < 2) {
+            n = n * 10 + load8(model + i) - 48;
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if (digits == 0) { return 0; }
+        v = v * 100 + n;
+        part = part + 1;
+        if (part == 1) {
+            if (load8(model + i) != 46) { v = v * 100; part = 2; } else { i = i + 1; }
+        }
+    }
+    if (load8(model + i) != 0 && load8(model + i) != 45) { return 0; }
+    return v;
+}
+
+# 1 for the models that cannot turn reasoning off, and so take no tools on /v1/chat/completions; a dated or
+# -healthcare id is its family's.
+fn catalog_openai_no_tools(model) {
+    var i = 0;
+    while (i < 5) {
+        var id = "gpt-6-astra";
+        if (i == 1) { id = "gpt-6.1-sol"; }
+        if (i == 2) { id = "gpt-6.2-sol"; }
+        if (i == 3) { id = "gpt-6.2-astra"; }
+        if (i == 4) { id = "gpt-6.3-astra"; }
+        if (_cat_prefix(model, id) == 1) {
+            var c = load8(model + strlen(id));
+            if (c == 0 || c == 45) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The most output a model gives: "This model supports at most 32768 completion tokens", asked of every chat model
+# api.openai.com lists on 2026-12-20. 0 for one it was not asked of; its refusal says it (openai_refusal_fix).
+fn catalog_openai_out_cap(model) {
+    if (model == 0) { return 0; }
+    var v = catalog_gpt_version(model);
+    if (v >= 501 && v <= 603) {
+        if (_cat_has(model, "-pro") == 1 || _cat_has(model, "-codex") == 1) { return 0; }     # 404 on chat completions
+        return 128000;
+    }
+    if (v == 401 && _cat_has(model, "-nano") == 0) { return 32768; }
+    if (_cat_prefix(model, "gpt-4o") == 1 && (load8(model + 6) == 0 || load8(model + 6) == 45)) { return 16384; }
+    if (_cat_prefix(model, "gpt-5-search-api") == 1) { return 100000; }
+    return 0;
+}
+
+# The efforts a model takes, quoted as OpenAI's refusals quote them; 0 when hoosh does not know (gpt-5 and the o-series,
+# which api.openai.com no longer serves).
+fn catalog_openai_efforts(model) {
+    var v = catalog_gpt_version(model);
+    if (v < 501) { return 0; }
+    if (v == 501) { return "'none', 'low', 'medium', and 'high'"; }
+    if (catalog_openai_no_tools(model) == 1) { return "'low', 'medium', 'high', and 'xhigh'"; }
+    return "'none', 'low', 'medium', 'high', and 'xhigh'";
+}
+
+# reasoning_effort's words, least first.
+fn _cat_effort_word(i) {
+    if (i == 0) { return "none"; }
+    if (i == 1) { return "minimal"; }
+    if (i == 6) { return "max"; }
+    return catalog_effort_name(i - 1);
+}
+
+# `word`, or the one nearest to it in `list` (words in single quotes): the next one down, else the next one up, as
+# catalog_effort_clamp. "none" is not an effort, so nothing but itself comes down to it. 0 when the list has none.
+fn catalog_effort_nearest(list, word) {
+    var want = 0;
+    while (want < 7 && streq(_cat_effort_word(want), word) == 0) { want = want + 1; }
+    if (want == 7) { return 0; }
+    var hdr[SB_HDR];
+    var buf[16];
+    var up = 0;
+    var i = want;
+    while (i >= 0 && i < 7) {
+        if (i > 0 || want == 0) {
+            var q = sb_on(&hdr, &buf, 16);
+            str_builder_add_cstr(q, "'");
+            str_builder_add_cstr(q, _cat_effort_word(i));
+            str_builder_add_cstr(q, "'");
+            if (_cat_has(list, sb_cstr(q)) == 1) { return _cat_effort_word(i); }
+        }
+        if (up == 0) { i = i - 1; } else { i = i + 1; }
+        if (i < 0) { up = 1; i = want + 1; }
     }
     return 0;
 }

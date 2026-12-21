@@ -2130,12 +2130,18 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
             return out;
         }
     }
-    var g_maxt = _req_num_milli(body_ptr, body_len, "\"max_tokens\"", 12);
+    # 2.12.5: max_completion_tokens, the name OpenAI's own API takes now, is the same cap, and wins when a client sends
+    # both: hoosh writes one, under the name the provider knows.
+    var g_maxt = _req_num_milli(body_ptr, body_len, "\"max_completion_tokens\"", 23);
+    var maxt_err = "max_completion_tokens must be greater than 0";
+    if (g_maxt == GEN_UNSET) {
+        g_maxt = _req_num_milli(body_ptr, body_len, "\"max_tokens\"", 12);
+        maxt_err = "max_tokens must be greater than 0";
+    }
     if (g_maxt != GEN_UNSET) {
         g_maxt = g_maxt / 1000;
         if (g_maxt <= 0) {
-            store64(out + 8, _resp_err("400", "Bad Request",
-                "max_tokens must be greater than 0", "invalid_request_error"));
+            store64(out + 8, _resp_err("400", "Bad Request", maxt_err, "invalid_request_error"));
             return out;
         }
     } else {
@@ -2307,6 +2313,15 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     gen_set_effort_name(gopts, load64(eff_word));        # 2.8.0: verbatim to OpenAI-compatible reasoning models
     gen_set_usage(gopts, catalog_req_include_usage(body_ptr, body_len));   # 2.8.0: the final usage chunk on a stream
     store64(out + 104, gopts);
+    # 2.12.5: what OpenAI's own endpoint takes of this model, before anything is reserved or sent.
+    var tools = _extract_tools_a(a, body_ptr, body_len);
+    var has_tools = 0;
+    if (tools != 0 && vmsgs != 0) { has_tools = 1; }         # a bare prompt forwards none
+    var no_tools = openai_shape(route, model_cstr, gopts, has_tools);
+    if (no_tools != 0) {
+        store64(out + 8, _resp_err("400", "Bad Request", no_tools, "invalid_request_error"));
+        return out;
+    }
     var bpool = budget_get_pool(_budget, pool_name);
     # 2.5.8: an unknown pool is a 400, not a silent pass. Previously a request
     # naming a pool that does not exist got bpool == 0 and skipped budgeting
@@ -2373,7 +2388,6 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
         }
     }
 
-    var tools = _extract_tools_a(a, body_ptr, body_len);
     var tools_raw = 0;
     var tools_len = 0;
     if (tools != 0) {

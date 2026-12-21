@@ -16,10 +16,10 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~20,300 lines / 50 files (+ 3 vendored distlib bundles) |
+| **Source** | ~20,600 lines / 50 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.6 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 2722 assertions, 201 groups, 0 failures |
+| **Tests** | 2833 assertions, 203 groups, 0 failures |
 | **Benchmarks** | 47 operations |
 | **Fuzz targets** | 5 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -54,7 +54,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Tool calling** | Forwards `tools` (OpenAI/Anthropic/Gemini native formats), surfaces unified OpenAI `tool_calls` |
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
-| **Sampling controls** | `temperature`, `top_p`, `max_tokens` forwarded and range-validated; per-provider `max_tokens_limit` clamp |
+| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit` |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |

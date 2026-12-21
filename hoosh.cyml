@@ -43,7 +43,8 @@ health_check_interval_secs = 30
 # max_output = 128000
 # tier = "premium"       # economy | standard | premium | reasoning (for the catalog and /v1/cost/recommend)
 # vision = true
-# tools = true           # whether it takes tools (for the catalog and /v1/cost/recommend)
+# tools = true           # whether it takes tools (for the catalog and /v1/cost/recommend); true also sends them to an
+#                        # OpenAI model hoosh would refuse them for
 # kind = "chat"          # chat | embedding | other (for the catalog)
 # reasoning = true       # OpenAI-compatible routes: forward reasoning_effort (o-series and GPT-5 take it)
 # listed = false         # known for lookups and pricing, not offered by the catalog

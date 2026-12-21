@@ -59,6 +59,7 @@ fn retry_delay_ms(cfg, attempt) {
 fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen) {
     var max = retry_max(cfg);
     var attempt = 0;
+    var again = 0;
     while (attempt <= max) {
         var result = provider_forward(
           route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen);
@@ -67,6 +68,12 @@ fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_l
         # cannot change the answer, and the old unconditional loop spent the
         # whole backoff schedule (up to ~30 s) proving that.
         if (result == FWD_PERMANENT) { return 0; }
+        # 2.12.5: refused over one parameter, which the options now have right: no wait, and no attempt used.
+        if (result == FWD_AGAIN) {
+            again = again + 1;
+            if (again > FWD_AGAIN_MAX) { return 0; }
+            continue;
+        }
         if (result != 0) { return result; }
         if (attempt >= max) { return 0; }
         var delay = retry_delay_ms(cfg, attempt);
@@ -85,11 +92,17 @@ fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_l
 fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
     var max = retry_max(cfg);
     var attempt = 0;
+    var again = 0;
     while (attempt <= max) {
         var fd = provider_forward_stream(
           route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
         if (fd >= 0) { return fd; }
         if (fd == FWD_PERMANENT) { return 0 - 1; }
+        if (fd == FWD_AGAIN) {                          # 2.12.5: as in retry_forward
+            again = again + 1;
+            if (again > FWD_AGAIN_MAX) { return 0 - 1; }
+            continue;
+        }
         if (attempt >= max) { return 0 - 1; }
         var delay = retry_delay_ms(cfg, attempt);
         sleep_ms(delay);

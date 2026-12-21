@@ -1,7 +1,8 @@
 # `temperature` is forwarded to Claude models that answer it with a 400 — open
 
 **Status:** 🟡 **OPEN** — read from the source of hoosh 2.12.3 and agnosai 2.6.1 and from Anthropic's documentation on
-2026-12-18. Not seen on a live call.
+2026-12-18. **Confirmed live 2026-12-20:** claude-haiku-5-5 answers `temperature: 0.7` with a 400, "`temperature` is
+deprecated for this model."; claude-haiku-4-5 takes it.
 **Placement:** unpinned — the maintainer's call.
 **Discovered:** 2026-12-18, by agnosai, planning its port of bhava personalities, which adjust an agent's temperature.
 **Severity:** High, if a live call confirms it: agnosai sends a temperature on every chat and has no setting that stops

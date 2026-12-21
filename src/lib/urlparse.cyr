@@ -62,6 +62,19 @@ fn url_host(url) {
     return h;
 }
 
+# 1 when the url's host is OpenAI's own API: api.openai.com, or a regional name under it (eu.api.openai.com). What its
+# current models refuse is that endpoint's rule, not the wire format's: another server behind an `openai` route may
+# know only the older names (2.12.5, provider.cyr openai_shape).
+fn url_is_openai(url) {
+    var start = _url_host_start(url);
+    var n = _url_host_len(url, start);
+    if (n < 14) { return 0; }
+    var h = url + start;
+    if (memeq(h + n - 14, "api.openai.com", 14) == 0) { return 0; }
+    if (n == 14 || load8(h + n - 15) == 46) { return 1; }
+    return 0;
+}
+
 # url_host into the caller's buf[0..cap), usually on its stack (2.11.2, ADR 013): the local client, the health probe
 # and the OTLP export took a heap copy of the host on every call. Returns buf, or url_host's heap copy for a host that
 # does not fit (cap must be at least 10, for "localhost").

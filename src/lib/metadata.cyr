@@ -81,7 +81,7 @@ fn _meta_init() {
     _meta_add(arr, 12, "claude-sonnet-5-5", 1000000, TIER_STANDARD, 1, 1, 1, 1);
     _meta_add(arr, 13, "claude-sonnet-5", 1000000, TIER_STANDARD, 1, 1, 1, 1);
     _meta_add(arr, 14, "claude-sonnet-4-6", 1000000, TIER_STANDARD, 1, 1, 1, 1);
-    _meta_add(arr, 15, "claude-sonnet-4-5", 200000, TIER_STANDARD, 1, 1, 1, 1);
+    _meta_add(arr, 15, "claude-sonnet-4-5", 200000, TIER_STANDARD, 1, 1, 1, 0);     # retired 2026-11-30
     _meta_add(arr, 16, "claude-sonnet-4", 200000, TIER_STANDARD, 1, 1, 1, 0);
     _meta_add(arr, 17, "claude-haiku-5-5", 1000000, TIER_ECONOMY, 1, 1, 1, 1);
     _meta_add(arr, 18, "claude-haiku-4-5", 200000, TIER_ECONOMY, 1, 1, 1, 1);
@@ -89,9 +89,8 @@ fn _meta_init() {
     # anything shut down or with an announced shutdown (kept, so old traffic still finds its context window), and
     # for family PREFIXES. A provider's live list is what a gateway offers; these are the fallback.
     # OpenAI. gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (the Responses API only), so
-    # tools = 0 here; gpt-6-sol / gpt-6-luna take tools on Chat Completions only at reasoning effort `none`. They
-    # stay 1: the optimizer and the catalog read this column, it says what a request CAN do, and a client that sends
-    # another effort with tools hears the provider's refusal. `[[models]] tools = false` keeps them from a picker.
+    # tools = 0 here, and hoosh refuses the request itself (provider.cyr openai_shape). gpt-5.6 and later take tools
+    # there only at reasoning effort `none`, which hoosh sends for them, so they stay 1.
     _meta_add(arr, 19, "gpt-6-astra", 1050000, TIER_PREMIUM, 1, 0, 1, 1);
     _meta_add(arr, 20, "gpt-6.1-sol", 1050000, TIER_STANDARD, 1, 0, 1, 1);
     _meta_add(arr, 21, "gpt-6-sol", 1050000, TIER_STANDARD, 1, 1, 1, 1);
@@ -289,6 +288,12 @@ fn metadata_lend(e) {
         }
     }
     store64(out + CAT_E_KIND, kind);
+    # 2.12.5: what OpenAI's list does not say of its chat models, and its refusals do.
+    if (cat_e_tools(out) < 0 && catalog_openai_no_tools(id) == 1) { store64(out + CAT_E_TOOLS, 0); }
+    if (cat_e_maxout(out) <= 0 && (kind < 0 || kind == CAT_KIND_CHAT)) {
+        var most = catalog_openai_out_cap(id);
+        if (most > 0) { store64(out + CAT_E_MAXOUT, most); }
+    }
     return out;
 }
 
