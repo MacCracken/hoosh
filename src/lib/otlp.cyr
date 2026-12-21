@@ -102,7 +102,7 @@ fn otlp_enqueue_inference_span(provider, model, latency_ms, tokens, ok) {
     var tp = trace_current_or_new();
     var end_ns = _otlp_epoch_ns();
     var start_ns = end_ns - latency_ms * 1000000;
-    var hdr[24];
+    var hdr[SB_HDR];
     var buf[1024];
     var sb = sb_on(&hdr, &buf, 1024);
     str_builder_add_cstr(sb, "{\"traceId\":\"");
@@ -159,7 +159,7 @@ fn _otlp_batch_into(doc, n) {
         var b = alloc(need * 2);
         if (b != 0) { store64(doc, b); store64(doc + 8, need * 2); }
     }
-    var hdr[24];
+    var hdr[SB_HDR];
     var sb = sb_on(&hdr, load64(doc), load64(doc + 8));
     str_builder_add_cstr(sb, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
     _otlp_attr_str(sb, "service.name", _otlp_service);

@@ -12,8 +12,8 @@
 
 # 2.10.2: `a` on the functions below is where a listing's memory comes from. None of it outlives the response, so
 # handlers.cyr passes this thread's scratch arena, and what a GET kept on the heap that never frees (ADR 013) is gone.
-# A builder writes through str_builder_add_cstr and friends, which grow on the global heap, so it starts with room in
-# the arena: past MODELS_SB_ROOM it grows there, which only leaks, as everything did through 2.10.1.
+# A builder starts with MODELS_SB_ROOM bytes of room in the arena, and grows in it (cyrius 6.7.21: a builder keeps the
+# allocator that made it).
 var MODELS_SB_ROOM = 65536;
 
 fn _models_sb(a) {

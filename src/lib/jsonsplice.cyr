@@ -1,0 +1,287 @@
+# jsonsplice.cyr — client JSON that goes into a provider's body as JSON, checked first (2.12.4).
+#
+# OpenAI's tool call carries its arguments as a JSON object written inside a STRING; Anthropic's `input` and Ollama's
+# `arguments` are the object itself. Through 2.12.3 hoosh unescaped the string straight into the body it was building
+# and checked nothing. A reply cut at the output ceiling leaves `{"path": "a.txt", "content": "half a fi` in the
+# client's history, so every later request of that conversation went out as a body that is not JSON and was refused, for
+# good; and a string that closed its object early (`{},"x":{`) added fields of its own beside `input`.
+#
+# So a fragment is spliced only when it is exactly one whole JSON object, and is `{}` otherwise:
+#   - json_object_strict is the check: RFC 8259's grammar, one pass, no allocation and no recursion;
+#   - json_splice_args writes a string's object, json_splice_object one that is already an object.
+#
+# Everything here works on the caller's bytes and its builder, so it is safe on any thread. It needs lib/str.cyr (the
+# builder), lib/unicode/utf8.cyr and reqmem.cyr (sb_len, sb_add_bytes), and reaches no other hoosh module:
+# fuzz/tool_arguments.fcyr runs it as it is.
+
+# The nesting an object may have. Go's encoding/json, which is Ollama's parser, stops at 10,000 levels too, and is the
+# most generous of the providers' parsers. The kinds of the open levels are a bit each on the checker's own frame.
+const JSON_SPLICE_DEPTH = 10000;
+const JSON_SPLICE_KINDS = 1256;     # JSON_SPLICE_DEPTH bits, in whole words
+
+# The four hex digits at p[i..i+4) as a number, or -1 when they are not four hex digits inside n bytes.
+fn _json_hex4(p, n, i) {
+    if (i + 4 > n) { return 0 - 1; }
+    var v = 0;
+    var k = 0;
+    while (k < 4) {
+        var c = load8(p + i + k) & 255;
+        var d = 0 - 1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        elif (c >= 97 && c <= 102) { d = c - 87; }
+        elif (c >= 65 && c <= 70) { d = c - 55; }
+        if (d < 0) { return 0 - 1; }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    return v;
+}
+
+# Index just past the escape whose `\` is at p[i], or -1 when it is not one RFC 8259 has. A surrogate stands only in a
+# pair: alone it is no character, and Anthropic refuses the whole body for one ("no low surrogate in string").
+fn _json_escape_end(p, n, i) {
+    if (i + 1 >= n) { return 0 - 1; }
+    var c = load8(p + i + 1) & 255;
+    if (c == 34 || c == 92 || c == 47 || c == 98 || c == 102 || c == 110 || c == 114 || c == 116) { return i + 2; }
+    if (c != 117) { return 0 - 1; }
+    var u = _json_hex4(p, n, i + 2);
+    if (u < 0) { return 0 - 1; }
+    if (u < 0xD800 || u > 0xDFFF) { return i + 6; }
+    if (u > 0xDBFF || i + 8 > n) { return 0 - 1; }
+    if (load8(p + i + 6) != 92 || load8(p + i + 7) != 117) { return 0 - 1; }
+    var lo = _json_hex4(p, n, i + 8);
+    if (lo < 0xDC00 || lo > 0xDFFF) { return 0 - 1; }
+    return i + 12;
+}
+
+# Index just past the closing quote of the string whose body starts at p[i], or -1: a control byte, a bad escape,
+# bytes that are not UTF-8, or no closing quote.
+#
+# Eight bytes at a time while they are all plain, since a write's `content` is most of what is checked. A byte's top bit
+# in `hit` is set when the byte is under 0x20 (the first term), a quote (the second) or a backslash (the third), or is
+# 0x80 or more (the second or the third, which keep that bit). A borrow can only set it for a byte above one of those,
+# so zero means eight plain bytes, and anything else is looked at byte by byte.
+fn _json_string_end(p, n, i) {
+    var cp[8];
+    while (i < n) {
+        while (i + 8 <= n) {
+            var w = load64(p + i);
+            var hit = (w - 0x2020202020202020) | ((w ^ 0x2222222222222222) - 0x0101010101010101)
+            | ((w ^ 0x5C5C5C5C5C5C5C5C) - 0x0101010101010101);
+            if ((hit & 0x8080808080808080) != 0) { break; }
+            i = i + 8;
+        }
+        var c = 0;
+        while (i < n) {
+            c = load8(p + i) & 255;
+            if (c < 32 || c == 34 || c == 92 || c > 127) { break; }
+            i = i + 1;
+        }
+        if (i >= n || c < 32) { return 0 - 1; }
+        if (c == 34) { return i + 1; }
+        if (c == 92) {
+            i = _json_escape_end(p, n, i);
+            if (i < 0) { return 0 - 1; }
+        } else {
+            var u = unicode_decode_utf8(p, i, n, &cp);
+            if (u <= 0) { return 0 - 1; }
+            i = i + u;
+        }
+    }
+    return 0 - 1;
+}
+
+# Index of the first byte at or after p[i] that is not a digit.
+fn _json_digits_end(p, n, i) {
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        if (c < 48 || c > 57) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# Index just past the number at p[i], or -1: no digit where one is due, or a leading zero before another digit.
+fn _json_number_end(p, n, i) {
+    if (load8(p + i) == 45) { i = i + 1; }
+    var e = _json_digits_end(p, n, i);
+    if (e == i) { return 0 - 1; }
+    if (load8(p + i) == 48 && e > i + 1) { return 0 - 1; }
+    if (e < n && load8(p + e) == 46) {
+        i = e + 1;
+        e = _json_digits_end(p, n, i);
+        if (e == i) { return 0 - 1; }
+    }
+    if (e < n && (load8(p + e) == 101 || load8(p + e) == 69)) {
+        i = e + 1;
+        if (i < n && (load8(p + i) == 43 || load8(p + i) == 45)) { i = i + 1; }
+        e = _json_digits_end(p, n, i);
+        if (e == i) { return 0 - 1; }
+    }
+    return e;
+}
+
+# Index just past the string, number or literal at p[i], or -1 when there is none.
+fn _json_scalar_end(p, n, i) {
+    var c = load8(p + i) & 255;
+    if (c == 34) { return _json_string_end(p, n, i + 1); }
+    if (c == 45 || (c >= 48 && c <= 57)) { return _json_number_end(p, n, i); }
+    if (i + 4 <= n) {
+        if (memeq(p + i, "true", 4) == 1 || memeq(p + i, "null", 4) == 1) { return i + 4; }
+    }
+    if (i + 5 <= n && memeq(p + i, "false", 5) == 1) { return i + 5; }
+    return 0 - 1;
+}
+
+# What json_object_strict wants next.
+enum JsonWant {
+    JW_VALUE = 0;      # a value
+    JW_FIRST = 1;      # a value, or the `]` of an empty array
+    JW_KEY = 2;        # a key
+    JW_MEMBER = 3;     # a key, or the `}` of an empty object
+    JW_COLON = 4;      # a key's `:`
+    JW_NEXT = 5;       # after a value: `,` or its container's close
+}
+
+# 1 when p[0..n) is one JSON object with nothing but whitespace around it, in RFC 8259's grammar; else 0. Refused with
+# the malformed: a lone surrogate, bytes that are not UTF-8, and nesting past JSON_SPLICE_DEPTH. Duplicate keys, which
+# the grammar allows, pass. One pass, no allocation, and a loop over a bit per open level, so a run of brackets costs
+# its own length and never the stack.
+fn json_object_strict(p, n) {
+    var kinds[JSON_SPLICE_KINDS];      # the container around each open level: 1 an object, 0 an array
+    var depth = 0;
+    var in_obj = 0;                    # the innermost open container is an object
+    var want = JW_VALUE;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        if (c == 32 || c == 10 || c == 13 || c == 9) { i = i + 1; continue; }
+        if (depth == 0 && (want != JW_VALUE || c != 123)) { return 0; }    # not an object, or bytes after one
+        if (c == 125 || c == 93) {
+            if (c == 125 && (in_obj == 0 || (want != JW_NEXT && want != JW_MEMBER))) { return 0; }
+            if (c == 93 && (in_obj == 1 || (want != JW_NEXT && want != JW_FIRST))) { return 0; }
+            depth = depth - 1;
+            in_obj = (load8(&kinds + (depth >> 3)) >> (depth & 7)) & 1;
+            want = JW_NEXT;
+            i = i + 1;
+        } elif (want == JW_NEXT) {
+            if (c != 44) { return 0; }
+            want = JW_VALUE;
+            if (in_obj == 1) { want = JW_KEY; }
+            i = i + 1;
+        } elif (want == JW_COLON) {
+            if (c != 58) { return 0; }
+            want = JW_VALUE;
+            i = i + 1;
+        } elif (want == JW_KEY || want == JW_MEMBER) {
+            if (c != 34) { return 0; }
+            i = _json_string_end(p, n, i + 1);
+            if (i < 0) { return 0; }
+            want = JW_COLON;
+        } elif (c == 123 || c == 91) {
+            if (depth >= JSON_SPLICE_DEPTH) { return 0; }
+            var kb = &kinds + (depth >> 3);
+            var km = 1 << (depth & 7);
+            if (in_obj == 1) { store8(kb, load8(kb) | km); } else { store8(kb, load8(kb) & (255 - km)); }
+            depth = depth + 1;
+            in_obj = 0;
+            want = JW_FIRST;
+            if (c == 123) { in_obj = 1; want = JW_MEMBER; }
+            i = i + 1;
+        } else {
+            i = _json_scalar_end(p, n, i);
+            if (i < 0) { return 0; }
+            want = JW_NEXT;
+        }
+    }
+    if (depth != 0 || want != JW_NEXT) { return 0; }
+    return 1;
+}
+
+# The byte the escape letter c stands for (`\n` is 10), or -1.
+fn _json_escape_char(c) {
+    if (c == 34 || c == 92 || c == 47) { return c; }
+    if (c == 110) { return 10; }
+    if (c == 116) { return 9; }
+    if (c == 114) { return 13; }
+    if (c == 98) { return 8; }
+    if (c == 102) { return 12; }
+    return 0 - 1;
+}
+
+# Append a JSON string's raw bytes ptr[0..len) to sb with their one layer of escaping taken off: the document the string
+# holds. Returns 0, or -1 with sb unchanged when an escape is not one, or the builder cannot grow. The result is never
+# longer than the string, and is only a document once json_object_strict says so.
+#
+# An escape that lands inside one of the document's own strings stays as it is written, unless it is a quote or a
+# backslash: `\u00e9` and `\n` mean there what they meant one layer out, so the bytes are the ones 2.12.3 sent. (It also
+# means a string holding a raw newline, which strict JSON refuses, still goes out as `\n`.) Outside the document's
+# strings an escape is taken off whatever it is. Through 2.12.3 only `\"` and `\\` were, so an indented object, whose
+# line breaks are `\n` in the string, went out as `{\n  "a": 1\n}`, letters and all, which is not JSON.
+fn _json_unesc_span(sb, ptr, len) {
+    if (_sb_grow(sb, len + 1) != 0) { return 0 - 1; }
+    var d = load64(sb) + load64(sb + 8);
+    var o = 0;
+    var i = 0;
+    var in_str = 0;      # inside one of the document's strings
+    var esc = 0;         # what is left of an escape there: 5 just past its `\`, then 4 to 1 a \u's hex digits
+    while (i < len) {
+        var c = load8(ptr + i) & 255;
+        var u = c;
+        var w = 1;
+        if (c == 92) {
+            if (i + 1 >= len) { return 0 - 1; }
+            c = load8(ptr + i + 1) & 255;
+            w = 2;
+            if (c == 117) {
+                u = _json_hex4(ptr, len, i + 2);
+                w = 6;
+            } else {
+                u = _json_escape_char(c);
+            }
+            if (u < 0) { return 0 - 1; }
+            if (in_str == 1 && esc == 0 && u != 34 && u != 92) {
+                memcpy(d + o, ptr + i, w);
+                o = o + w;
+                i = i + w;
+                continue;
+            }
+            if (u > 127) { return 0 - 1; }       # not a byte any JSON has outside a string or in an escape
+        }
+        store8(d + o, u);
+        o = o + 1;
+        i = i + w;
+        if (esc > 0) {
+            if (esc == 5 && u != 117) { esc = 0; } else { esc = esc - 1; }
+        } elif (u == 34) {
+            in_str = 1 - in_str;
+        } elif (u == 92 && in_str == 1) {
+            esc = 5;
+        }
+    }
+    store64(sb + 8, load64(sb + 8) + o);
+    return 0;
+}
+
+# Append the object that the JSON string body p[0..n) holds, or `{}` when it does not hold exactly one. Returns 1 when
+# the object went in, 0 for `{}`.
+fn json_splice_args(sb, p, n) {
+    var mark = sb_len(sb);
+    if (_json_unesc_span(sb, p, n) == 0) {
+        if (json_object_strict(load64(sb) + mark, sb_len(sb) - mark) == 1) { return 1; }
+    }
+    store64(sb + 8, mark);
+    str_builder_add_cstr(sb, "{}");
+    return 0;
+}
+
+# Append p[0..n), a value cut from the request as an object, as it is; or `{}` when it is not exactly one. Returns 1
+# when it went in, 0 for `{}`.
+fn json_splice_object(sb, p, n) {
+    if (json_object_strict(p, n) == 1) {
+        sb_add_bytes(sb, p, n);
+        return 1;
+    }
+    str_builder_add_cstr(sb, "{}");
+    return 0;
+}

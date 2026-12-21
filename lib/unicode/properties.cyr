@@ -1,0 +1,49 @@
+# lib/unicode/properties.cyr — Unicode 18.0.0 character properties. CHANGELOG [6.7.23]
+#
+# Public API, each → 1 when code point cp has the property, else 0 (0 outside 0..0x10FFFF):
+#   unicode_is_alphabetic(cp)       Alphabetic, as Rust's char::is_alphabetic
+#   unicode_is_whitespace(cp)       White_Space, as char::is_whitespace
+#   unicode_is_numeric(cp)          general category Nd, Nl or No, as char::is_numeric
+#   unicode_is_cased(cp)            Cased
+#   unicode_is_case_ignorable(cp)   Case_Ignorable
+#
+# Data: DerivedCoreProperties.txt, PropList.txt and DerivedGeneralCategory.txt, as ranges in
+# _properties_data.cyr and _cased_data.cyr (the two casefold.cyr reads too, for a final sigma).
+# No allocation, and neither the categories' nor the case mappings' tables.
+
+include "lib/unicode/_decode.cyr"
+include "lib/unicode/_properties_data.cyr"
+include "lib/unicode/_cased_data.cyr"
+
+# 1 when code point cp is Alphabetic, else 0: the letters, the letter numbers (Ⅷ) and the marks that
+# spell vowels in Indic scripts. ASCII is answered without the table.
+fn unicode_is_alphabetic(cp) {
+    if (cp < 128) { return ((cp | 32) >= 97 && (cp | 32) <= 122); }
+    return _uc_in(_UNICODE_ALPHABETIC, _UNICODE_ALPHABETIC_PAGES, _UNICODE_ALPHABETIC_COUNT, cp);
+}
+
+# 1 when code point cp is White_Space, else 0: the ASCII space, U+0009..U+000D, and 19 more (U+0085,
+# U+00A0, U+2028, U+3000, ...). U+200B, the zero width space, is not.
+fn unicode_is_whitespace(cp) {
+    if (cp < 128) { return (cp == 32 || (cp >= 9 && cp <= 13)); }
+    return _uc_in(_UNICODE_WHITE_SPACE, 0, _UNICODE_WHITE_SPACE_COUNT, cp);
+}
+
+# 1 when code point cp is a number, else 0: a decimal digit of any script (Nd), a letter number (Nl:
+# Ⅷ) or another (No: ½, ²). CJK numerals such as 五 are letters.
+fn unicode_is_numeric(cp) {
+    if (cp < 128) { return (cp >= 48 && cp <= 57); }
+    return _uc_in(_UNICODE_NUMBER, _UNICODE_NUMBER_PAGES, _UNICODE_NUMBER_COUNT, cp);
+}
+
+# 1 when code point cp is Cased, else 0: an uppercase, lowercase or titlecase letter, or a character
+# used as one (ª, ʰ, Ⓐ).
+fn unicode_is_cased(cp) {
+    return _uc_in(_UNICODE_CASED, _UNICODE_CASED_PAGES, _UNICODE_CASED_COUNT, cp);
+}
+
+# 1 when code point cp is Case_Ignorable, else 0: a mark, a format character, a modifier, or a
+# character that stands inside a word (' . : · ’). A character can be Cased too (ʰ).
+fn unicode_is_case_ignorable(cp) {
+    return _uc_in(_UNICODE_CASE_IGNORABLE, _UNICODE_CASE_IGNORABLE_PAGES, _UNICODE_CASE_IGNORABLE_COUNT, cp);
+}

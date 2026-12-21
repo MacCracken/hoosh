@@ -92,6 +92,7 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `types.cyr` | Provider enum (`PROV_*`), `provider_name`, error codes, `HOOSH_VERSION` |
 | `router.cyr` / `route.cyr` | Provider selection (4 strategies) over the routes that serve text (2.12.2: a second array, so a speech route costs text selection nothing), speech selection (`router_select_speech`), the first enabled route of a provider type (2.9.21) + route records |
 | `jsonlite.cyr` | Byte-level JSON field readers (2.6.5): value position, string/int extraction, object and span ends, raw values, JSON escaping (2.9.22 gathered the last three here) |
+| `jsonsplice.cyr` | Client JSON that goes into a provider's body as JSON, checked first (2.12.4): `json_object_strict` (one whole RFC 8259 object, one pass, no allocation, no recursion), and the splice of a tool call's `arguments` string or of an object, `{}` when it is not one |
 | `provider.cyr` | Forward to backends (local raw socket / remote sandhi), request shaping (Anthropic/Gemini) + response extraction + tool-call surfacing; Ollama's embeddings answer as OpenAI's list (2.9.22) |
 | `http_client.cyr` / `http_server.cyr` | Raw HTTP request/response, header building; per-thread scratch blocks for local responses and local streams (2.10.0); a local stream's keep-alive step (`sse_idle_next`, 2.9.22); the error envelope's writers and the deferred response descriptor (`_resp_*`, 2.10.2), and a response head on the stack |
 | `handlers.cyr` | Request handlers — chat (`_chat_prep`/`_chat_forward`/`_chat_assemble`), streaming, speech (2.12.2), health, models, tokens, cost, metrics |
@@ -152,7 +153,7 @@ distlibs:
 | **svara**, **hisab**, **naad**, **goonj** | Speech (2.12.2): formant synthesis, and its maths and DSP | `[deps.svara]`, `[deps.hisab]`, `[deps.naad]`, `[deps.goonj]` → `lib/*.cyr` |
 | **cmdit** | The command line (2.12.0): getopt-long flags, verb dispatch, generated per-verb help, cmdit's exit codes | `[deps.cmdit]` → `lib/cmdit.cyr` |
 | **bote** | MCP JSON-RPC 2.0 core (registry/dispatcher/codec) | vendored `src/vendor/bote-core.cyr` |
-| **szál** | MCP tools (2.12.1): 54 tools in 15 groups, registered into hoosh's own dispatcher | vendored `src/vendor/szal-mcp.cyr` (`scripts/sync-szal.sh`); szál 2.3.3 since 2.12.3, on AGNOS too |
+| **szál** | MCP tools (2.12.1): 54 tools in 15 groups, registered into hoosh's own dispatcher | vendored `src/vendor/szal-mcp.cyr` (`scripts/sync-szal.sh`, which renames one private function since 2.12.4); szál 2.3.3 since 2.12.3, on AGNOS too |
 | **majra** | Provider event bus (pub/sub) | vendored `src/vendor/majra.cyr` |
 | cyrius **sandhi** | HTTPS client (URL parse + DNS + TLS) for remote providers | stdlib |
 | cyrius **sigil** | sha256 / HMAC / native TLS | stdlib |

@@ -84,6 +84,7 @@ include "src/lib/http_client.cyr"
 # 2.6.5: byte-level JSON field readers, lifted out of provider.cyr so the test binary can reach them
 # (provider.cyr references `_router`, a global defined below, so it cannot be included by tests).
 include "src/lib/jsonlite.cyr"
+include "src/lib/jsonsplice.cyr"    # 2.12.4: client JSON spliced into a provider body, checked first
 # 2.6.5: the provider-error surface. BEFORE provider.cyr, which calls into it.
 include "src/lib/provider_err.cyr"
 # 2.8.0: finish reasons + stream usage, mapped from each provider's own words. After jsonlite/provider_err.

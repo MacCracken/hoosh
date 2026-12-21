@@ -48,16 +48,26 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **JSON strings**: RFC 8259 §7, for the escapes a reply's text is written with and a message's content is decoded from.
 - **SHA-256** (FIPS 180-4), from sigil: whether a reload's file holds the model already serving.
 
+## Client JSON in a provider's body — `src/lib/jsonsplice.cyr`
+
+- **The grammar**: RFC 8259, *The JavaScript Object Notation (JSON) Data Interchange Format*: §2 (tokens and
+  whitespace), §4 to §7 (objects, arrays, numbers, strings and their escapes), §8.1 (UTF-8). Two readings are stricter
+  than §7 and §9 ask: a lone surrogate escape is refused, as RFC 7493 (I-JSON) §2.1 has it and as Anthropic's API does,
+  and nesting stops at 10,000 levels, where Go's `encoding/json` stops (`maxNestingDepth`, `src/encoding/json/scanner.go`).
+- **Eight bytes at a time**: the zero-byte test `(x - 0x01…01) & ~x & 0x80…80` and its less-than form, from Sean Eron
+  Anderson's *Bit Twiddling Hacks* (*Determine if a word has a zero byte*, *… a byte less than n*).
+  <https://graphics.stanford.edu/~seander/bithacks.html>
+
 ## Speech — `src/lib/svara_local.cyr`
 
-- **The synthesis and its arithmetic are svara's** (3.6.3, `dist/svara.cyr`): `svara_sequence_render` and
+- **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and
   `svara_seq_crossfade` (the stress pitch ×1.10 / ×1.05, the durations' stress and cluster scales, the crossfade
   fractions `SV_SEQ_MIN_CF` / `SV_SEQ_MAX_CF` over the coarticulation resistances, the 50 ms transition window, the
   sigmoid fade), and `svara_synthctx_synthesize` for each phoneme. svara cites its own sources (its ADR 0004, the
   coarticulation model, and ADR 0005, the formant data). hoosh streams the crossfade: a fade-in reaches back at most
   `min(cf_prev, len)` samples, so output older than the longest is final. The suite checks it against
   `svara_seq_crossfade`, bit for bit. [ADR 016](decisions/016-in-process-speech-through-svara.md).
-- **Grapheme to phoneme is shabda's** (3.1.1): its dictionary (shabdakosh's, from CMUdict) and rules, syllables and
+- **Grapheme to phoneme is shabda's** (3.2.0): its dictionary (shabdakosh's, from CMUdict) and rules, syllables and
   prosody.
 - **The request and the `pcm` format**: OpenAI's API reference, *Create speech* (`POST /v1/audio/speech`): `model`,
   `input` (up to 4096 characters), `voice`, `response_format`, `speed` (0.25 to 4.0), `stream_format`,

@@ -11,12 +11,11 @@
 # req_arena()).
 #
 # THE CONTRACT WITH SHABDA AND SVARA
-# - One lock. svara keeps scratch in module globals between the calls of one render:
-#   svara_tract_set_formants_from_target writes a target's formants into a module vec and reads them back, and
-#   svara_glottal_apply_rd does the same with a triple. So two workers rendering at once would read each other's
-#   formants. And shabda's engine is one per process. Every call into shabda or svara holds _spk_lock, and it is held
-#   for one conversion (a request's whole input) or one phoneme's render, never across a write to the client: replies
-#   interleave phoneme by phoneme, and a client that reads slowly holds no one else up.
+# - One lock. Through svara 3.6.4 two workers rendering at once read each other's formants, out of scratch svara kept in
+#   module globals. Since 3.6.5 two threads can render at once, each on its own context, so the lock is wider than it
+#   needs to be (the roadmap's speech item). shabda's engine is one per process. Every call into shabda or svara holds
+#   _spk_lock, for one conversion (a request's whole input) or one phoneme's render, and never across a write to the
+#   client: replies interleave phoneme by phoneme, and a client that reads slowly holds no one else up.
 # - The render is svara_sequence_render's, as a stream. The same stress pitch (x1.10 primary, x1.05 secondary), the
 #   same durations (svara_seq_durations: stress and consonant cluster), the same anticipatory nasalization
 #   (svara_detect_nasalization), the same crossfade lengths and the same sigmoid crossfade, sample for sample: the suite
@@ -25,8 +24,8 @@
 #   differs, the per-phoneme synthesis. svara_sequence_render builds a glottal source, a tract and a sample vector for
 #   each phoneme; this renders each phoneme with svara's reusable synthesis context (svara_synthctx_synthesize, the
 #   integration guide's real-time path), one per request, over a sample buffer the worker thread keeps. svara
-#   documents how its context differs: plosive and affricate timing, and glottal and noise state carried from phoneme
-#   to phoneme.
+#   documents how its context differs: glottal and noise state carried from phoneme to phoneme (and, before svara
+#   3.14.0, the timing of its plosives and trills).
 # - A request renders exactly as it would on a fresh context: the context is new for each request, so the same input
 #   gives the same bytes, whatever the thread rendered before.
 # - `speed` divides every duration, after svara's stress and cluster scaling, and the sequence's transition window

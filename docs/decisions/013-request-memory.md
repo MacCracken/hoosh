@@ -67,6 +67,8 @@ worth, for no provider tokens.
 - **`/v1/models` and `/api/tags` take decision 1 below**, ahead of its order: they reach no keeper, so there is no boundary to
   copy across. They use the thread's `_remote_arena()`. A builder there starts with 64 KiB of room in the arena, since
   `str_builder_add_cstr` and friends grow on the global heap, so an answer past that leaks as it did, and cannot corrupt.
+  (Since cyrius 6.7.21, hoosh's pin from 2.12.4, a builder grows in the allocator that made it: past its room it stays in
+  the arena, and leaks nothing.)
 - **A response head is on the stack**, so the write phase in the table above keeps nothing.
 
 **After all three:** 176 bytes per catalog GET, 304 per `/v1/models` and 160 per `/api/tags`, all under the 1 KiB target at 200

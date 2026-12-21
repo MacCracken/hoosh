@@ -1405,6 +1405,9 @@ fn _validate_chat(pairs, body_ptr, body_len) {
     var mlen = str_len(model);
     if (mlen == 0) { return "model field is required"; }
     if (mlen > 256) { return "invalid model name"; }
+    # 2.12.4: the model goes into the body between quotes hoosh writes, so an array or object there, quotes and all,
+    # closed them early.
+    if (_req_is_nested(pairs, "model") == 1) { return "model must be a string"; }
     # Check for control chars in model name
     var vi = 0;
     while (vi < mlen) {
@@ -1530,7 +1533,7 @@ fn _emit_anthropic_tool_delta(cfd, model, data, dlen, st) {
     var is_delta = _cmp_substr(data, dlen, "input_json_delta", 16) >= 0;
     if (is_start == 0 && is_delta == 0) { return 0; }
     var idx = _json_extract_int(data, dlen, "index", 5);
-    var hdr[24];
+    var hdr[SB_HDR];
     var buf[512];
     if (is_start == 1) {
         if (_cmp_substr(data, dlen, "tool_use", 8) < 0) { return 0; }
@@ -2087,6 +2090,7 @@ fn _embed_query_body(body_ptr, body_len) {
 # cache hit, whose copy is made here under _chat_lock, since the cache recycles what it evicts).
 fn _chat_prep(body_ptr, body_len, is_stream) {
     var a = req_arena();
+    splice_warn_begin();           # 2.12.4: a tool call sent as {} is logged once per request (provider.cyr)
     var out = alloc_via(a, 112);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
     store64(out, 0);
     store64(out + 104, 0);   # default: thinking off (set below from reasoning_effort)
@@ -2357,7 +2361,16 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     var prompt_cstr = "hello";
     if (msg_raw == 0) {
         var prompt_val = bayan_json_get_by_cstr(pairs, "prompt");
-        if (prompt_val != 0) { prompt_cstr = to_cstr_a(a, prompt_val); }
+        if (prompt_val != 0) {
+            prompt_cstr = to_cstr_a(a, prompt_val);
+            # 2.12.4: an array or object goes out as its text, escaped: it is written between quotes, and its own closed
+            # them. With no quote or backslash in it (a list of numbers) the bytes are the ones 2.12.3 sent.
+            if (_req_is_nested(pairs, "prompt") == 1) {
+                var psb = sb_room_a(a, strlen(prompt_cstr) * 2 + 1);
+                _json_escape_into(psb, prompt_cstr, strlen(prompt_cstr));
+                prompt_cstr = sb_cstr(psb);
+            }
+        }
     }
 
     var tools = _extract_tools_a(a, body_ptr, body_len);

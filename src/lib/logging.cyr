@@ -78,7 +78,7 @@ fn HLOG_REQ_MAX() { return 200; }
 # sakshi copies the message; through 2.11.1 each request kept a builder and its string on the heap (ADR 013). A path
 # that would take the line past HLOG_REQ_MAX bytes is clipped there.
 fn hlog_request(method, path) {
-    var hdr[24];
+    var hdr[SB_HDR];
     var line[256];
     var sb = sb_on(&hdr, &line, 256);
     str_builder_add_cstr(sb, "request ");

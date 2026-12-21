@@ -59,6 +59,7 @@ include "src/lib/ratelimit.cyr"
 include "src/lib/auth.cyr"
 include "src/lib/http_server.cyr"
 include "src/lib/jsonlite.cyr"
+include "src/lib/jsonsplice.cyr"    # 2.12.4: client JSON spliced into a provider body, checked first
 include "src/lib/compact.cyr"
 include "src/lib/provider_err.cyr"
 include "src/lib/catalog.cyr"
@@ -745,6 +746,48 @@ fn main() {
         i = i + 1;
     }
     bench_batch_stop(b, 100000);
+    bench_report(b);
+
+    # 2.12.4: an Anthropic body whose history holds a 4 KB write_file call, with that tool's schema: the arguments and the
+    # schema are each checked to be one whole JSON object as they go in (jsonsplice.cyr).
+    var js_sb = str_builder_new();
+    str_builder_add_cstr(js_sb, "[{\"role\":\"user\",\"content\":\"Write it.\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{");
+    str_builder_add_cstr(js_sb, "\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"");
+    var js_args = sb_len(js_sb);
+    str_builder_add_cstr(js_sb, "{\\\"path\\\":\\\"src/main.rs\\\",\\\"content\\\":\\\"");
+    i = 0;
+    while (i < 64) {
+        str_builder_add_cstr(js_sb, "    let mut total = 0; // a line of code, \\\\\\\"quoted\\\\\\\"\\\\n");
+        i = i + 1;
+    }
+    str_builder_add_cstr(js_sb, "\\\"}");
+    var js_alen = sb_len(js_sb) - js_args;
+    str_builder_add_cstr(js_sb, "\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"ok\"}]");
+    var js_msgs = str_data(str_builder_build(js_sb));
+    var js_mlen = strlen(js_msgs);
+    var js_tools = _b_s("[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Where to write, relative to the project.\"},\"content\":{\"type\":\"string\",\"description\":\"The whole file.\"}},\"required\":[\"path\",\"content\"]}}}]");
+    var js_tlen = strlen(js_tools);
+    b = bench_new("anthropic_body_tool_call_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, 0, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+
+    b = bench_new("splice_args_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 20000) {
+        req_arena_begin();
+        var js_out = sb_room_a(ra, js_alen + 64);
+        json_splice_args(js_out, js_msgs + js_args, js_alen);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20000);
     bench_report(b);
 
     # 2.10.3: one streamed token, from the thread's reused chunk buffer (provider_err.cyr), to /dev/null: the build

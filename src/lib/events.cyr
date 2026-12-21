@@ -95,7 +95,7 @@ fn _ev_add_model(sb, model) {
 # nothing from the heap. The JSON is unchanged.
 fn event_inference_completed(provider, model, latency_ms, tokens) {
     if (_event_bus == 0) { return 0; }
-    var hdr[24];
+    var hdr[SB_HDR];
     var room[512];
     var sb = sb_on(&hdr, &room, EVENT_BUILD_ROOM);
     str_builder_add_cstr(sb, "{\"event\":\"inference_completed\",\"provider\":\"");
@@ -114,7 +114,7 @@ fn event_inference_completed(provider, model, latency_ms, tokens) {
 
 fn event_inference_failed(provider, model, err) {
     if (_event_bus == 0) { return 0; }
-    var hdr[24];
+    var hdr[SB_HDR];
     var room[512];
     var sb = sb_on(&hdr, &room, EVENT_BUILD_ROOM);
     str_builder_add_cstr(sb, "{\"event\":\"inference_failed\",\"provider\":\"");
@@ -131,7 +131,7 @@ fn event_inference_failed(provider, model, err) {
 
 fn event_rate_limited(provider) {
     if (_event_bus == 0) { return 0; }
-    var hdr[24];
+    var hdr[SB_HDR];
     var room[512];
     var sb = sb_on(&hdr, &room, EVENT_BUILD_ROOM);
     str_builder_add_cstr(sb, "{\"event\":\"rate_limited\",\"provider\":\"");
@@ -144,7 +144,7 @@ fn event_rate_limited(provider) {
 
 fn event_health_changed(provider, base_url, healthy) {
     if (_event_bus == 0) { return 0; }
-    var hdr[24];
+    var hdr[SB_HDR];
     var room[512];
     var sb = sb_on(&hdr, &room, EVENT_BUILD_ROOM);
     str_builder_add_cstr(sb, "{\"event\":\"health_changed\",\"provider\":\"");

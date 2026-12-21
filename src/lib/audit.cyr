@@ -80,7 +80,7 @@ fn _audit_hex_into(out, bytes, n) {
 # The signature of an entry whose hash and previous hash are given, into out (2.11.2): HMAC over "hash:prev", built on
 # the stack. Returns out.
 fn _audit_sign_into(out, chain, ehash, prev) {
-    var hdr[24];
+    var hdr[SB_HDR];
     var buf[160];
     var sb = sb_on(&hdr, &buf, 160);
     str_builder_add_cstr(sb, ehash);
@@ -160,7 +160,7 @@ fn audit_chain_from_config() {
 # so neither a record nor a verify allocates (a verify of a full chain took 10,000 builders and their copies through
 # 2.11.1). A join past the stack buffer grows on the heap, as any builder does, and leaks only that. Returns out.
 fn _audit_entry_hash_into(out, id, ts, event, level, message, provider, model) {
-    var hdr[24];
+    var hdr[SB_HDR];
     var buf[512];
     var sb = sb_on(&hdr, &buf, 512);
     str_builder_add_int(sb, id);

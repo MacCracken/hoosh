@@ -15,13 +15,13 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 
 | Metric | Value |
 |--------|-------|
-| **Language** | Cyrius (pin 6.7.18) |
-| **Source** | ~20,000 lines / 49 files (+ 3 vendored distlib bundles) |
-| **Binary** | ~3.9 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
+| **Language** | Cyrius (pin 6.7.24) |
+| **Source** | ~20,300 lines / 50 files (+ 3 vendored distlib bundles) |
+| **Binary** | ~2.6 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 2456 assertions, 195 groups, 0 failures |
-| **Benchmarks** | 45 operations |
-| **Fuzz targets** | 4 |
+| **Tests** | 2722 assertions, 201 groups, 0 failures |
+| **Benchmarks** | 47 operations |
+| **Fuzz targets** | 5 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
 
@@ -305,16 +305,16 @@ neither. `hoosh serve` logs a warning when either file is missing.
 # Run tests (2134 assertions across 181 groups)
 cyrius test tests/hoosh.tcyr
 
-# Run benchmarks (39 operations)
+# Run benchmarks (47 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 
-`tests/hoosh.tcyr` includes 42 of the 48 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
+`tests/hoosh.tcyr` includes 43 of the 49 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
 `scripts/coverage.sh` lists them). `scripts/wire-smoke.py` runs a real gateway at stub providers and reads it as a
 strict client does. The suite covers: error/HTTP mapping, routing (4 strategies), token budgets,
 cache + cost, queue priority, health FSM, rate limiting, metrics, audit chain
 (HMAC-SHA256), config (TOML), JSON, token counting, DLP, cosine similarity, auth,
-tool-call conversion + pruning, MCP dispatch and szál's tool groups, batch parsing + lane pool, and
+tool-call conversion + pruning, the check on client JSON spliced into a provider's body (2.12.4), MCP dispatch and szál's tool groups, batch parsing + lane pool, and
 observability (latency buckets, the trace context and its child span, OTLP spans), the request arena and
 what crosses out of it, the keepers that recycle what they drop (the cache, the audit chain, the OTLP ring; 2.11.2),
 in-process ternary inference (models trained and served through tentib), and speech (the streamed crossfade and the

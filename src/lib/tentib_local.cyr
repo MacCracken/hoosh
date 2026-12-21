@@ -490,7 +490,7 @@ fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     if (g == 0) { return 0; }
     var maxn = tnt_max_new(gen);
     var u = tnt_utf8_new(a);
-    var hdr[24];
+    var hdr[SB_HDR];
     var cbuf[64];
     var n = 0;
     var finish = FIN_LENGTH;

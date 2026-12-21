@@ -161,6 +161,9 @@ does not change.
     vendors 2.3.3 and drops the exclusion and `mcp_szal_built`. On AGNOS szál refuses every tool that takes a path,
     since AGNOS's syscall layer has no getcwd to confine to. szál's `consumer-check.sh` passes against hoosh 2.12.3,
     speech libraries included: `REQ_NONE` is still the one shared name.
+  - **2.12.4: one name changed on the way in.** cyrius 6.7.22's `lib/fs.cyr` has a private `_fs_entry` with seven
+    parameters, and szál 2.3.3's has two, which stops the build. `scripts/sync-szal.sh` renames szál's to
+    `_szal_fs_entry` as it vendors the bundle. A szál release that renames it upstream makes the edit a no-op.
 - **What this leaves to kavach:** szál's own confinement holds:
   - file tools stay in the working directory;
   - `szal_exec` runs no shell and refuses `/` and `..` in a program's name;

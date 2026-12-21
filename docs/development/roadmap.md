@@ -8,8 +8,8 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.12.3 (cyrius 6.7.18). `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.1.1
-and svara 3.6.3 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
+**Current**: v2.12.4 (cyrius 6.7.24). `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
+and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
 an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
 command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-through-cmdit.md)); a packed ternary
 model is served in process through tentib 1.5.1 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
@@ -96,7 +96,15 @@ band waits for one. Two of them wait on an upstream fix; the first is hoosh's ow
     `GET /v1/tools/list` keeps nothing. A szál tool allocates on the heap: `szal_math_eval` keeps about 1.6 KB a call,
     and bote keeps its copy of a call's arguments, since a handler may keep it. Both are upstream: szál would need
     allocator-taking handlers, which bote's handler ABI (`fn(args, claims)`) does not pass.
-  - **A remote request's TLS state** (~179 KB each) is sandhi's; see *Upstream-gated*.
+- **Speech on the libraries' new forms.** What hoosh asked of shabda and svara (2.12.2) shipped in the tags 2.12.4 pins,
+  and `src/lib/svara_local.cyr` does not use it yet. A speech request keeps about 0.5 KB per input byte (33.8 KB at 60
+  bytes; `scripts/memory-growth.py --speech`), so a gateway serving speech should still rate-limit its svara routes.
+  - **Convert in the request arena:** shabda 3.2.0 has `shabda_convert_a` and `shabda_convert_with_a`, and its
+    conversion is most of what a request keeps.
+  - **Narrow `_spk_lock` to shabda's engine.** Since svara 3.6.5 two threads can render at once, each on its own
+    context; hoosh still holds the lock around each phoneme. Check it with svara's own repro first.
+  - **Drop the copied crossfade and plan** (`spk_xf_*`, `spk_plan_events_a`) for svara's streaming render,
+    `svara_sequence_render_into`, if its sink fits a client that stops reading.
 - **Layout-dependent string costs: waiting on upstream.** 2.9.11 found why 2.9.10's version string moved three
   bench rows, and made the bench time aligned heap copies (CHANGELOG 2.9.11). The causes are filed upstream
   (2026-11-04):
@@ -152,8 +160,15 @@ Each gets a band when its gate opens.
   - **Forwarding speech to a remote provider** (OpenAI's own `tts-1`) is not done: only svara routes serve it. On
     demand.
   - Mixing, playback and capture stay dhvani's.
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2263 assertions
-  in one file at 2.11.2).
+- **Tool fields hoosh does not carry.** Found while checking what goes into a provider's body (2.12.4). On demand:
+  - **Gemini gets no tool history.** An assistant turn's `tool_calls` are dropped, and a `role: "tool"` result goes as a
+    user's text (`_build_gemini_body_a`), so a tool loop on Gemini loses what was called. Its shapes are `functionCall`
+    and `functionResponse` parts.
+  - **`tool_choice` is read by nothing**, so no provider is sent it, the OpenAI-compatible ones included.
+  - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
+    `{}` (logged since 2.12.4).
+- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2722 assertions
+  in one file at 2.12.4).
 - **Threaded hardware detector** *(parked)*.
   - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
     the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching
@@ -185,42 +200,12 @@ release.
 
 ## Upstream-gated
 
-- **sandhi — TLS connection state ignores the request's allocator.** `_sandhi_conn_finalize_with_early_data_a` is
-  handed `a` but opens TLS with `tls_connect_alloc(fd, …)`, the global-heap wrapper, instead of
-  `tls_connect_alloc_in(a, fd, …)`. So each new TLS connection's state, ~179 KB, stays on hoosh's never-freeing
-  heap, even under 2.9.3's per-thread arena: ~170–190 KB per remote request.
-  - **Measured** with a standalone probe and an arena: plain HTTP 856 B per request, HTTPS 178,768 B.
-  - **The fix has to cover the session cache too:** passing `a` must not leave TLS session-cache entries pointing
-    into an arena that gets reset.
-  - **Filed:** `sandhi/docs/development/issues/2026-11-02-bote-tls-connect-keeps-each-connection-on-the-heap.md`.
-    bote 3.6.5 reported it first; hoosh 2.9.3 was added on 2026-11-04 as a second reporter, with the measurements
-    above and three constraints on the fix: a per-thread arena, the session cache kept out of it, and pooled
-    connections owning their own allocations. hoosh meets the issue's own Critical bar (a server that fetches on
-    every request) and has no workaround.
-- **shabda and svara — what a speech request keeps.** About 1 KB per input byte (9.8 KB a request at 6 bytes of
-  input, 62.6 KB at 60, 408 KB at 400; `scripts/memory-growth.py --speech`). hoosh's plan keeps nothing; the rest is
-  inside the libraries. For a 378-byte input:
-  - **shabda's conversion, 250,760 bytes.** It allocates on the default heap and has no allocator-taking forms.
-    Filed: `shabda/docs/development/issues/2026-11-11-conversion-allocates-on-the-default-heap.md`, asking for
-    `shabda_convert_a` / `shabda_convert_with_a`. When it ships, convert into the request arena.
-  - **svara's renders, 133,736 bytes:** a 1.9 KB context per request, and a formant filter or target for each phoneme
-    (up to about 1 KB for a consonant). Filed:
-    `svara/docs/development/issues/2026-11-11-a-server-render-keeps-what-each-phoneme-allocates.md`. It also asks
-    for a streaming sequence render, which would let hoosh drop its copy of svara's crossfade and plan
-    (`svara_local.cyr`'s `spk_xf_*` and `spk_plan_events_a`).
-
-  Until both ship, a gateway serving speech should rate-limit its svara routes.
-- **svara — module scratch makes concurrent renders unsafe.** `_sv_tract_target_scratch` and `_sv_glottal_rd_out` are
-  written and read back within one render, so two threads rendering at once sometimes render the wrong samples (2
-  to 4 of 4,000 in the repro). hoosh holds `_spk_lock` around every call into svara, one phoneme at a time. Filed:
-  `svara/docs/development/issues/2026-11-11-module-scratch-makes-concurrent-renders-unsafe.md`. When svara keeps its
-  scratch per object, the lock can narrow to shabda's engine, and renders can run in parallel.
 - **cyrius — `cyrius coverage` reports on the vendored stdlib, not the local repo.** Still open:
   `cyrius/docs/development/issues/2026-07-23-hoosh-coverage-reports-stdlib-not-local-repo.md`. hoosh gates on
   `scripts/coverage.sh` meanwhile.
 - **cyrius — `clock_now_ms()` has no vDSO path.** It is a raw clock syscall, measured at 1.351 µs. That dominated
   every hot path until 2.5.11 worked around it with a coarse ticker. A vDSO route would let the ticker go.
-  `lib/chrono.cyr` at 6.7.18 still has none.
+  `lib/chrono.cyr` at 6.7.24 still has none.
 
 ---
 
@@ -241,7 +226,8 @@ release.
 ## Process notes
 
 **Toolchain bumps.**
-- Remove `lib/*.cyr`, but not `lib/unicode/`, which is tracked. Then run a clean `cyrius lib sync` + `cyrius deps`
+- Remove `lib/*.cyr`, but not `lib/unicode/`, which is tracked (`unicode` in `[deps].stdlib` refreshes it, and its new
+  files are to be added). Then run a clean `cyrius lib sync` + `cyrius deps`
   and CI's full step order before trusting a local build. A stale `lib/` hides stdlib renames: 6.1.27 merged
   `bigint`/`toml`/`json` into `bayan`.
 - When a git dependency's tag changes, regenerate `cyrius.lock` from empty. 6.6.20+ keeps the old tag's `commit`

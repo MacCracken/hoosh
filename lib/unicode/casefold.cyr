@@ -1,4 +1,4 @@
-# lib/unicode/casefold.cyr — Unicode 17.0.0 simple + full case folding.
+# lib/unicode/casefold.cyr — Unicode 18.0.0 simple + full case folding.
 #
 # Public API:
 #   unicode_to_upper(cp)             → int (codepoint), simple 1:1 uppercase
@@ -13,19 +13,23 @@
 #                                      (e.g. ß → "ss", İ → "i̇").
 #                                      Returns 1 with cp unchanged if no
 #                                      fold defined. Returns 0 if cap < 3.
-#   str_lower_unicode(s)             → Str (newly allocated), each
-#                                      codepoint of s simple-lowercased.
-#                                      Output may be different byte-length
-#                                      than input (e.g. İ → i = 1 byte).
+#   str_lower_unicode(s)             → Str (newly allocated), s in full
+#                                      lowercase: each codepoint simple-
+#                                      lowercased, but İ (U+0130) becomes
+#                                      "i̇" (i, U+0307) and a word-final Σ
+#                                      becomes ς. The byte length may
+#                                      change.
 #   str_upper_unicode(s)             → Str (newly allocated), simple-
 #                                      uppercased.
 #
 # Notes:
 #   * Simple vs. full: simple mappings are 1:1 codepoint-to-codepoint.
-#     Full case fold can expand one cp into 2-3 cps. The `unicode_fold`
-#     call is the only way to get full-fold semantics; the
-#     `unicode_to_lower` / `str_lower_unicode` simple variants do NOT
-#     handle e.g. ß → "ss".
+#     Full case fold can expand one cp into 2-3 cps. `unicode_fold` is
+#     the call for full-fold semantics (ß → "ss"); lowercase leaves ß as
+#     it is, for ß is a small letter. str_lower_unicode is full since
+#     6.7.23 (SpecialCasing.txt's rows that hold in every language);
+#     unicode_to_lower sees one codepoint and no context, and stays 1:1,
+#     as the uppercase mappings do.
 #   * Aggregate categories (L, M, N, …) and Turkish-locale (`T` status
 #     in CaseFolding.txt) are NOT folded — consistent with non-Turkish
 #     locales most consumers want.
@@ -36,6 +40,7 @@
 
 include "lib/unicode/_decode.cyr"
 include "lib/unicode/_casefold_data.cyr"
+include "lib/unicode/_cased_data.cyr"
 # 6.6.9: the str_*_unicode wrappers build Str results (str_new / str_data / str_len / alloc) and
 # this file included neither module, so a bare include left four undefined functions. str.cyr
 # is the Str layer this file sits on; the reverse edge (str.cyr -> unicode) stays absent, as
@@ -43,107 +48,34 @@ include "lib/unicode/_casefold_data.cyr"
 include "lib/alloc.cyr"
 include "lib/str.cyr"
 
-# ── Simple-table piece dispatchers (4 tables × N pieces each) ─────────
-# Hand-dispatched because cyrius doesn't currently support indexed-by-int
-# access into a parallel array of distinct gvar names. Each table has a
-# small fixed piece count (3..7), so the linear if-cascade is tolerable.
-
-fn _uc_upper_piece(idx) {
-    if (idx == 0) { return _UNICODE_UPPER_PIECE_0; }
-    if (idx == 1) { return _UNICODE_UPPER_PIECE_1; }
-    if (idx == 2) { return _UNICODE_UPPER_PIECE_2; }
-    if (idx == 3) { return _UNICODE_UPPER_PIECE_3; }
-    return 0;
-}
-
-fn _uc_lower_piece(idx) {
-    if (idx == 0) { return _UNICODE_LOWER_PIECE_0; }
-    if (idx == 1) { return _UNICODE_LOWER_PIECE_1; }
-    if (idx == 2) { return _UNICODE_LOWER_PIECE_2; }
-    return 0;
-}
-
-fn _uc_title_piece(idx) {
-    if (idx == 0) { return _UNICODE_TITLE_PIECE_0; }
-    if (idx == 1) { return _UNICODE_TITLE_PIECE_1; }
-    if (idx == 2) { return _UNICODE_TITLE_PIECE_2; }
-    if (idx == 3) { return _UNICODE_TITLE_PIECE_3; }
-    return 0;
-}
-
-fn _uc_fold_piece(idx) {
-    if (idx == 0) { return _UNICODE_FOLD_PIECE_0; }
-    if (idx == 1) { return _UNICODE_FOLD_PIECE_1; }
-    if (idx == 2) { return _UNICODE_FOLD_PIECE_2; }
-    if (idx == 3) { return _UNICODE_FOLD_PIECE_3; }
-    if (idx == 4) { return _UNICODE_FOLD_PIECE_4; }
-    if (idx == 5) { return _UNICODE_FOLD_PIECE_5; }
-    if (idx == 6) { return _UNICODE_FOLD_PIECE_6; }
-    return 0;
-}
-
-# ── Simple-mapping binary search (12 hex chars per record) ────────────
+# ── Simple mappings (12 hex chars per record) ─────────────────────────
 # Records are <src u24 BE, 6 chars><dst u24 BE, 6 chars>. Sorted by src.
-# Returns the dst codepoint or `cp` unchanged on miss.
 
+# What the table maps code point cp to, or cp unchanged when it has no record or is out of range.
+fn _uc_map1(tab, pages, n, cp) {
+    if (cp < 0 || cp > 1114111) { return cp; }
+    var off = _uc_at(tab, pages, n, 12, cp);
+    if (off < 0) { return cp; }
+    if (_uc_u24(tab, off) != cp) { return cp; }
+    return _uc_u24(tab, off + 6);
+}
+
+# The simple (1:1) uppercase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_upper(cp) {
-    if (cp < 0) { return cp; }
-    if (cp > 1114111) { return cp; }
-    var lo = 0;
-    var hi = _UNICODE_UPPER_RECORD_COUNT - 1;
-    while (lo <= hi) {
-        var mid = (lo + hi) / 2;
-        var p_idx = mid / _UNICODE_UPPER_RECORDS_PER_PIECE;
-        var p_off = (mid - p_idx * _UNICODE_UPPER_RECORDS_PER_PIECE) * 12;
-        var piece = _uc_upper_piece(p_idx);
-        var src = _uc_u24(piece, p_off);
-        if (cp < src) { hi = mid - 1; }
-        else {
-            if (cp > src) { lo = mid + 1; }
-            else { return _uc_u24(piece, p_off + 6); }
-        }
-    }
-    return cp;
+    return _uc_map1(_UNICODE_UPPER, _UNICODE_UPPER_PAGES, _UNICODE_UPPER_COUNT, cp);
 }
 
+# The simple (1:1) lowercase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_lower(cp) {
-    if (cp < 0) { return cp; }
-    if (cp > 1114111) { return cp; }
-    var lo = 0;
-    var hi = _UNICODE_LOWER_RECORD_COUNT - 1;
-    while (lo <= hi) {
-        var mid = (lo + hi) / 2;
-        var p_idx = mid / _UNICODE_LOWER_RECORDS_PER_PIECE;
-        var p_off = (mid - p_idx * _UNICODE_LOWER_RECORDS_PER_PIECE) * 12;
-        var piece = _uc_lower_piece(p_idx);
-        var src = _uc_u24(piece, p_off);
-        if (cp < src) { hi = mid - 1; }
-        else {
-            if (cp > src) { lo = mid + 1; }
-            else { return _uc_u24(piece, p_off + 6); }
-        }
-    }
-    return cp;
+    return _uc_map1(_UNICODE_LOWER, _UNICODE_LOWER_PAGES, _UNICODE_LOWER_COUNT, cp);
 }
 
+# The simple (1:1) titlecase mapping of code point `cp`, or `cp` unchanged when it has none or is
+# out of range.
 fn unicode_to_title(cp) {
-    if (cp < 0) { return cp; }
-    if (cp > 1114111) { return cp; }
-    var lo = 0;
-    var hi = _UNICODE_TITLE_RECORD_COUNT - 1;
-    while (lo <= hi) {
-        var mid = (lo + hi) / 2;
-        var p_idx = mid / _UNICODE_TITLE_RECORDS_PER_PIECE;
-        var p_off = (mid - p_idx * _UNICODE_TITLE_RECORDS_PER_PIECE) * 12;
-        var piece = _uc_title_piece(p_idx);
-        var src = _uc_u24(piece, p_off);
-        if (cp < src) { hi = mid - 1; }
-        else {
-            if (cp > src) { lo = mid + 1; }
-            else { return _uc_u24(piece, p_off + 6); }
-        }
-    }
-    return cp;
+    return _uc_map1(_UNICODE_TITLE, _UNICODE_TITLE_PAGES, _UNICODE_TITLE_COUNT, cp);
 }
 
 # ────────
@@ -160,24 +92,14 @@ fn unicode_fold(cp, out_buf, cap) {
         store64(out_buf, cp);
         return 1;
     }
-    var lo = 0;
-    var hi = _UNICODE_FOLD_RECORD_COUNT - 1;
-    while (lo <= hi) {
-        var mid = (lo + hi) / 2;
-        var p_idx = mid / _UNICODE_FOLD_RECORDS_PER_PIECE;
-        var p_off = (mid - p_idx * _UNICODE_FOLD_RECORDS_PER_PIECE) * 26;
-        var piece = _uc_fold_piece(p_idx);
-        var src = _uc_u24(piece, p_off);
-        if (cp < src) { hi = mid - 1; }
-        else {
-            if (cp > src) { lo = mid + 1; }
-            else {
-                var n = _uc_hex2(piece, p_off + 6);
-                store64(out_buf, _uc_u24(piece, p_off + 8));
-                if (n >= 2) { store64(out_buf + 8, _uc_u24(piece, p_off + 14)); }
-                if (n >= 3) { store64(out_buf + 16, _uc_u24(piece, p_off + 20)); }
-                return n;
-            }
+    var off = _uc_at(_UNICODE_FOLD, _UNICODE_FOLD_PAGES, _UNICODE_FOLD_COUNT, 26, cp);
+    if (off >= 0) {
+        if (_uc_u24(_UNICODE_FOLD, off) == cp) {
+            var n = _uc_hex2(_UNICODE_FOLD, off + 6);
+            store64(out_buf, _uc_u24(_UNICODE_FOLD, off + 8));
+            if (n >= 2) { store64(out_buf + 8, _uc_u24(_UNICODE_FOLD, off + 14)); }
+            if (n >= 3) { store64(out_buf + 16, _uc_u24(_UNICODE_FOLD, off + 20)); }
+            return n;
         }
     }
     # Not in fold table → identity fold
@@ -192,47 +114,120 @@ fn unicode_fold(cp, out_buf, cap) {
 # normalize.cyr copies had a synthetic `_nz_` prefix to dodge a
 # name-collision that disappears once the shared module owns them.
 
-# ── Str-level wrappers (simple case fold, codepoint-by-codepoint) ─────
+# ── A final sigma ─────────────────────────────────────────────────────
+# Σ is σ in a word and ς at its end: SpecialCasing.txt's Final_Sigma, the one condition on a lowercase
+# that holds in every language. Σ is final when the nearest character before it that is not
+# Case_Ignorable is Cased and the nearest after it is not. A character that is both (ʰ) is passed
+# over, as Rust, ICU and Python do. Bytes that are not UTF-8 are U+FFFD, which is neither.
 
-# Allocate a new Str whose contents are s with each codepoint
-# simple-lowercased. Output byte length may differ from input
-# (different cps can encode to different UTF-8 lengths).
-fn str_lower_unicode(s) {
-    var src = str_data(s);
-    var src_len = str_len(s);
-    # Worst case: every cp grows by 1 byte (rare but possible for
-    # specific cp pairs). 2x is a generous upper bound; we trim after.
-    var buf = alloc(src_len * 2 + 8);
-    if (buf == 0) { return 0; }
-    var oi = 0;
-    var i = 0;
-    var cp_out = alloc(8);
-    if (cp_out == 0) { return 0; }
-    while (i < src_len) {
-        var consumed = _uc_decode_utf8(src, i, src_len, cp_out);
-        var cp = load64(cp_out);
-        var folded = unicode_to_lower(cp);
-        oi = oi + _uc_emit_utf8(buf + oi, folded);
-        i = i + consumed;
+# What character cp says of the sigma beside it: 1 cased, 0 not, -1 look past it.
+fn _uc_sigma_beside(cp) {
+    if (_uc_in(_UNICODE_CASE_IGNORABLE, _UNICODE_CASE_IGNORABLE_PAGES, _UNICODE_CASE_IGNORABLE_COUNT, cp) == 1) {
+        return 0 - 1;
     }
-    return str_new(buf, oi);
+    return _uc_in(_UNICODE_CASED, _UNICODE_CASED_PAGES, _UNICODE_CASED_COUNT, cp);
 }
 
-fn str_upper_unicode(s) {
-    var src = str_data(s);
-    var src_len = str_len(s);
-    var buf = alloc(src_len * 2 + 8);
-    if (buf == 0) { return 0; }
+# The lowercase of the Σ at src[at .. after), in a text of src_len bytes. Σ is itself cased, so each run
+# of case-ignorable characters is read from the two sigmas around it and no others.
+fn _uc_lower_sigma(src, at, after, src_len) {
+    var cp[8];
+    var beside = 0 - 1;
+    while (beside < 0) {
+        if (at == 0) { return 0x3C3; }
+        # A character starts at the first byte back that is no continuation byte.
+        var end = at;
+        at = at - 1;
+        while (at > 0 && (load8(src + at) & 0xC0) == 0x80) { at = at - 1; }
+        if (_uc_utf8_step(src, at, end, &cp) != end - at) { return 0x3C3; }
+        beside = _uc_sigma_beside(load64(&cp));
+    }
+    if (beside == 0) { return 0x3C3; }
+    beside = 0 - 1;
+    while (beside < 0) {
+        var step = _uc_utf8_step(src, after, src_len, &cp);     # -1 at the end
+        if (step < 0) { return 0x3C2; }
+        beside = _uc_sigma_beside(load64(&cp));
+        after = after + step;
+    }
+    if (beside == 1) { return 0x3C3; }
+    return 0x3C2;
+}
+
+# ── Str-level wrappers (codepoint by codepoint) ───────────────────────
+
+# Map each code point of the src_len UTF-8 bytes at src to its simple uppercase (`upper` 1) or full
+# lowercase (0), write the result as UTF-8 at dst and return its length. dst 0 writes nothing and
+# only answers the length. ASCII maps without the decoder or the table, as they would map it.
+fn _uc_case_map(src, src_len, dst, upper) {
+    var first = 65;      # the ASCII letters that change: A-Z in lowercase, a-z in uppercase
+    if (upper == 1) { first = 97; }
     var oi = 0;
     var i = 0;
-    var cp_out = alloc(8);
-    if (cp_out == 0) { return 0; }
+    var cp_out[8];       # the decoded code point: a stack word (an alloc(8) per call). CHANGELOG [6.7.21]
     while (i < src_len) {
-        var consumed = _uc_decode_utf8(src, i, src_len, cp_out);
-        var cp = load64(cp_out);
-        var folded = unicode_to_upper(cp);
-        oi = oi + _uc_emit_utf8(buf + oi, folded);
-        i = i + consumed;
+        if (dst == 0) {
+            var run = _uc_ascii_end(src, i, src_len);
+            oi = oi + run - i;
+            i = run;
+        } else {
+            var b = load8(src + i);
+            while (b < 128) {
+                if (b >= first && b < first + 26) { b = b ^ 32; }
+                store8(dst + oi, b);
+                oi = oi + 1;
+                i = i + 1;
+                if (i >= src_len) { return oi; }
+                b = load8(src + i);
+            }
+        }
+        if (i >= src_len) { return oi; }
+        var step = _uc_utf8_step(src, i, src_len, &cp_out);
+        if (step < 0) { step = 0 - step; }      # not UTF-8: one U+FFFD for the sequence
+        i = i + step;
+        var cp = load64(&cp_out);
+        if (upper == 1) { cp = unicode_to_upper(cp); }
+        elif (cp == 0x3A3) { cp = _uc_lower_sigma(src, i - step, i, src_len); }
+        elif (cp == 0x130) {
+            # The one lowercase of two code points (unicode_properties_ucd.tcyr holds SpecialCasing.txt
+            # to that): i, and the dot it keeps. CHANGELOG [6.7.23]
+            if (dst != 0) { store8(dst + oi, 0x69); }
+            oi = oi + 1;
+            cp = 0x307;
+        }
+        else { cp = unicode_to_lower(cp); }
+        if (dst == 0) { oi = oi + _uc_utf8_len(cp); }
+        else { oi = oi + _uc_emit_utf8(dst + oi, cp); }
     }
-    return str_new(buf, oi);
+    return oi;
+}
+
+# The new Str both wrappers return, 0 when an allocation is refused. Its buffer is sized by a
+# counting pass over the same mapping, never by a guess at the growth: an invalid byte becomes
+# U+FFFD, up to three bytes for one, and a text whose invalid bytes outnumbered the rest by more than
+# eight ran past the 2n + 8 bytes this took before 6.7.22. A NUL follows the text, outside its
+# length. CHANGELOG [6.7.22]
+fn _uc_case_str(s, upper) {
+    var src = str_data(s);
+    var src_len = str_len(s);
+    var n = _uc_case_map(src, src_len, 0, upper);
+    var buf = alloc(n + 1);
+    if (buf == 0) { return 0; }
+    _uc_case_map(src, src_len, buf, upper);
+    store8(buf + n, 0);
+    return str_new(buf, n);
+}
+
+# Allocate a new Str whose contents are s in full lowercase: each codepoint simple-lowercased, but İ
+# becomes i and U+0307, and a Σ that ends a word becomes ς (6.7.23). A sequence that is not UTF-8
+# becomes one U+FFFD, as lib/unicode/utf8.cyr reads it. The byte length may differ from the input's.
+# 0 when an allocation is refused.
+fn str_lower_unicode(s) {
+    return _uc_case_str(s, 0);
+}
+
+# Allocate a new Str whose contents are s with each codepoint simple-uppercased (a sequence that is
+# not UTF-8 becomes one U+FFFD; the byte length may differ from the input's). 0 when an allocation is refused.
+fn str_upper_unicode(s) {
+    return _uc_case_str(s, 1);
 }

@@ -65,9 +65,9 @@ fn _req_arena_poison(al) {
     return 0;
 }
 
-# A string builder in `a` with `room` bytes before its first grow. str_builder_add_cstr and friends grow on the
-# global heap, so past its room a builder in an arena leaks what it grows, as everything did through 2.10.2, and
-# cannot corrupt. On the default allocator it is a plain builder.
+# A string builder in `a` with `room` bytes before its first grow. Past its room it grows in `a` too: since cyrius
+# 6.7.21 a builder records the allocator that made it, where str_builder_add_cstr and friends grew on the global heap
+# and leaked there. On the default allocator it is a plain builder.
 fn sb_room_a(a, room) {
     var sb = str_builder_new_a(a);
     if (sb == 0) { return str_builder_new(); }
@@ -75,13 +75,18 @@ fn sb_room_a(a, room) {
     return sb;
 }
 
-# A string builder over caller-provided storage: `hdr` its 24-byte header, `buf` `cap` bytes of room, both usually on
-# the caller's stack. For a string that is copied out before the caller returns (an event, into the ring), it takes
-# nothing from the heap; past its room it grows there, as any builder does, and only leaks that.
+# The bytes of a string builder's header: buf, len, cap, the stdlib's 64 inline bytes (unused here), and since cyrius
+# 6.7.21 the allocator the builder grows through, at +88 (lib/str.cyr).
+const SB_HDR = 96;
+
+# A string builder over caller-provided storage: `hdr` its SB_HDR-byte header, `buf` `cap` bytes of room, both usually
+# on the caller's stack. For a string that is copied out before the caller returns (an event, into the ring), it takes
+# nothing from the heap. Past its room it grows on the global heap (a zero allocator), and only leaks that.
 fn sb_on(hdr, buf, cap) {
     store64(hdr, buf);
     store64(hdr + 8, 0);
     store64(hdr + 16, cap);
+    store64(hdr + 88, 0);
     return hdr;
 }
 

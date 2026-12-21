@@ -30,6 +30,10 @@ grep -q "^# Version: ${TAG}\$" "$DEST" || {
 grep -q "^# Profile: mcp\$" "$DEST" || {
     echo "FAIL: $DEST is not the mcp profile (expected '# Profile: mcp')"; exit 1; }
 
+# 2.12.4: cyrius 6.7.22's lib/fs.cyr has a private _fs_entry of its own (7 parameters), and szál 2.3.3's (2
+# parameters) stops the build beside it. It is the one edit made to the bundle, and goes when a szál release renames it.
+sed -i 's/\b_fs_entry\b/_szal_fs_entry/g' "$DEST"
+
 echo "  wrote $DEST ($(wc -l < "$DEST") lines)"
 echo "  remember: the tag in src/lib/mcp.cyr's header and the CHANGELOG, and any stdlib leaf its"
 echo "  '# Requires' block names that cyrius.cyml's [deps].stdlib lacks"

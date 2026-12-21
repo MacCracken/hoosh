@@ -5,6 +5,99 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.12.4] — 2026-12-20
+
+**A tool call cut short no longer breaks the conversation it is in.** OpenAI's `arguments` is a JSON object written in a
+string. For Anthropic and Ollama hoosh unescaped that string into the request body and checked nothing, so
+`{"path": "a.txt", "content": "half a fi`, which is what a client holds when a reply is cut at the output ceiling,
+made a body that is not JSON. The provider refused it, and every later request of that conversation, since the call
+stays in its history. What goes in is now one whole JSON object, or `{}`. Also: cyrius 6.7.24, and the speech
+libraries' newest tags.
+
+**2722 assertions** in 201 groups. All gates are clean: fmt, lint, vet, deny, coverage (546/937, 58%), the security
+scan, the five fuzz targets, the shutdown smoke test and the wire smoke test (117 checks, 26 of them new). The x86_64,
+aarch64 and AGNOS builds compile, and the suite also passes on aarch64 under qemu.
+
+⚠ **What changes on the wire.**
+- **To Anthropic and Ollama, for a tool call in the history:** `{}` in place of `arguments` that are not one whole JSON
+  object. An indented object, or one whose quotes were written `\u0022`, goes out as the object it is; both made a
+  body that is not JSON through 2.12.3. Every other body is the same bytes: 21,000 generated requests with whole
+  objects, each through all four builders, came out identical to 2.12.3's.
+- **To a client:** `400 model must be a string` when `model` is an array or an object. An array or object as `prompt`
+  goes to the provider as its text.
+- **Speech sounds different**, and a reply's length can differ by a few percent, by the libraries' own decisions
+  (below). The format and the refusals are the same.
+
+### Fixed — client JSON spliced into a provider's body (`src/lib/jsonsplice.cyr`, `provider.cyr`)
+
+- **`arguments`, a string → Anthropic's `input`, Ollama's `arguments`.** The string's one layer of escapes comes off, and
+  the result must be exactly one JSON object in RFC 8259's grammar. Cut short, followed by other bytes, an array, a
+  scalar, empty, with an escape that is none, a control byte, a lone surrogate or bytes that are not UTF-8, it is `{}`.
+  - A string that closed its object early (`{"a":1},"cache_control":{…`) put fields of its own into the request. It is
+    `{}` too.
+  - `\n`, `\t`, `\r` and `\uXXXX` between the object's tokens are now unescaped, where they went out as letters. Inside
+    the object's own strings they stay as they came, as before: they mean the same there. So a raw newline inside a
+    value, which strict JSON refuses, still goes out as `\n`, as it did.
+  - A lone surrogate counts as malformed although the grammar allows it: Anthropic refuses the whole body for one.
+- **`tools[].function.parameters` → `input_schema` and Gemini's `parameters`, and an `arguments` that is an object
+  already → Ollama.** These can only be malformed when the client's own request is, and hoosh forwarded them as they
+  were. They get the same check.
+- **An array or object as `model` or `prompt`** was written between quotes hoosh adds, and its own quotes closed them.
+  This is the same fault, found on the way.
+- **The log.** `chat: tool 'write_file': arguments are not one whole JSON object; sent as {}`, at warn, once per request
+  however many calls are bad and however often the forward is retried. It names the tool (64 bytes of it, printable
+  ASCII) and never the arguments.
+- **The check is one pass** with no allocation and no recursion. Open levels are a bit each on its own frame, to 10,000
+  levels, where Go's `encoding/json` (Ollama's parser) stops too; a 4 MB run of brackets is refused in one pass. It
+  keeps nothing between calls, so any thread can run it.
+- **Checked, and left as they are:**
+  - `messages` and `tools` to an OpenAI-compatible provider, `messages` with no tool call to Ollama, a plain message to
+    Anthropic, and the whole body or `input` of `/v1/embeddings`. Each is a whole value of the client's own document in
+    the place it had, so it is JSON when the request is, and it cannot add a field.
+  - Text hoosh puts between its own quotes (message content, tool results, system turns, names, ids, descriptions). Each
+    is a whole string body of the request, still escaped.
+  - `tool_choice` is read by nothing and sent to no one, and Gemini is sent no tool call (the roadmap has both).
+
+### Changed — cyrius 6.7.24, and the newest speech libraries
+
+- **The pin is 6.7.24**, the last 6.7 release (6.7.18 before). Two of its changes needed one here:
+  - A string builder's header is 96 bytes since 6.7.21, and holds the allocator the builder grows through. hoosh's
+    builders on the stack (`sb_on`) had 24, so a grow would have read whatever lay beyond. They are `SB_HDR` bytes now.
+    A builder made in an arena also grows in it, where it leaked onto the heap.
+  - `lib/fs.cyr` has a private `_fs_entry` since 6.7.22, and szál's bundle has another with other parameters, which
+    stops the build. `scripts/sync-szal.sh` renames szál's as it vendors the file. szál 2.3.3 is the newest tag.
+- **An HTTPS request to a provider keeps 0.6 KB** where it kept 178 KB: sandhi 1.14 frees a connection's TLS state, the
+  fix hoosh had asked for.
+- **shabda 3.2.0, shabdakosh 3.2.0, varna 2.6.0, svara 3.14.0, hisab 3.5.0, naad 2.3.5, goonj 2.3.2.** The other
+  dependencies were at their newest tags already.
+  - svara's voices changed by its own ADRs 0014 to 0017: formants keep ringing as they move, the Rosenberg pulse
+    closes, and plosives and trills are the detailed ones. The suite holds hoosh's streamed render to svara's own.
+  - A 60-byte speech request keeps 33.8 KB (62.6 KB).
+- **`unicode` is in `[deps].stdlib`**: the check reads UTF-8 with it, and shabda and shabdakosh need it. The tracked
+  `lib/unicode/` moves to 6.7.24's files, four of them new.
+- **The release binary is 2.6 MB** (3.9 MB): 6.7.21's dead-code elimination drops more than it did.
+
+### Added
+
+- **`fuzz/tool_arguments.fcyr`** runs `jsonsplice.cyr` itself. Every cut of five documents, every byte of them replaced,
+  dropped and doubled, and 40,000 random ones: what is spliced must be an object to bayan's tree parser, and what bayan
+  takes must go in as itself.
+- **`scripts/wire-smoke.py`'s `splice`**: 14 kinds of arguments through a real gateway to stub providers of four types,
+  each body read with Python's parser; the log; a forward tried three times; 48 requests from 8 threads.
+- 40 mutants of the change, each failing an assertion, a wire check or the fuzz target. Two survived at first and got a
+  test: a write past a builder's room, and the checker's levels shared by threads.
+- The speech render test's scratch file is named by process, so two runs of the suite at once do not share it.
+
+### Benchmarks
+
+Load average 8 on 16 cores, against 2.12.3 on 6.7.18 on the same day.
+- **`anthropic_body_tool_call_4k`** (new): a body with a 4 KB `write_file` call and its schema, 55 µs. In five
+  alternated runs at this pin 2.12.3's code took 59 to 63 µs and this one 49 to 59, so the checked splice costs less
+  than the unchecked one did. **`splice_args_4k`** (new), the splice alone: 18 µs.
+- The pin moved the rest: 44 of the 45 older rows are faster. `provider_body_arena` 2.20 → 1.35 µs, `cache_get_hit`
+  134 → 68 ns, `models_list_200_arena` 1.43 → 0.67 ms, `speech_render_sentence` 53.7 → 25.4 ms. `work_queue_push_pop`
+  is within noise (161 → 169 ns).
+
 ## [2.12.3] — 2026-11-11
 
 **szál's MCP tools on AGNOS too.** szál 2.3.3 builds its tools bundle for AGNOS, fixing the issue 2.12.1 filed, so

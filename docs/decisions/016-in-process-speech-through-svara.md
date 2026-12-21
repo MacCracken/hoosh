@@ -3,6 +3,13 @@
 **Status:** Accepted (2.12.2)
 **Date:** 2026-11-11
 
+> **Update (2.12.4):** the chain moved to shabda 3.2.0, shabdakosh 3.2.0, varna 2.6.0, svara 3.14.0, hisab 3.5.0,
+> naad 2.3.5 and goonj 2.3.2, and the text below keeps 2.12.2's versions. Renders sound different, by svara's own
+> decisions (its ADRs 0014 to 0017: the closed Rosenberg pulse, formants that keep ringing as they move, tone, one
+> plosive and one trill), and a reply can be a few percent longer or shorter. hoosh's plan, crossfade and reply format
+> did not change, and the suite holds them to the new svara as it did to the old. A 60-byte request keeps 33.8 KB (62.6
+> KB in 2.12.2). hisab no longer declares sakshi, so `cyrius deps` has no warning to ignore.
+
 ## Context
 
 OpenAI's `POST /v1/audio/speech` turns text into audio. AGNOS's speech stack is ported to Cyrius on hoosh's pin:

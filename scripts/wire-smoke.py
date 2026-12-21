@@ -25,6 +25,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   speech    (2.12.2) POST /v1/audio/speech through a svara route: a WAV a strict reader opens, its length as promised,
             `pcm` the same samples, the same bytes for the same request (several at once included), `speed` scaling
             the length, refusals as JSON, and chat still reaching its own route past an unscoped svara route.
+  splice    (2.12.4) a tool call's arguments, which hoosh writes into the provider's body as JSON: whole, cut short, with
+            bytes after them, an array, a bomb. Every body a provider is sent parses and has the fields it should, a
+            whole object goes out as itself and anything else as {}, and the log names the tool once a request, however
+            often the forward is tried.
 
 Exits non-zero on the first run with a failed check. No network beyond 127.0.0.1.
 
@@ -196,7 +200,10 @@ class Gateway:
 
     def req(self, path, body=None):
         """(status, raw bytes)."""
-        data = None if body is None else json.dumps(body).encode()
+        return self.raw(path, None if body is None else json.dumps(body).encode())
+
+    def raw(self, path, data):
+        """The same, for a body already in bytes."""
         r = urllib.request.Request(self.url + path, data=data, method="POST" if data is not None else "GET")
         try:
             with urllib.request.urlopen(r, timeout=15) as resp:
@@ -214,7 +221,7 @@ def strict(raw):
     """json.loads of the raw bytes, as a strict client reads them: refuses bad JSON and bad UTF-8. None on refusal."""
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -879,6 +886,158 @@ def run_trace(binary):
         stub.shutdown()
 
 
+# What the splice stub was sent, body by body, and how many requests it still refuses with a 500.
+class SpliceStub(http.server.BaseHTTPRequestHandler):
+    """Answers as whichever provider asked, and keeps every body as it came."""
+    protocol_version = "HTTP/1.0"
+    bodies = []
+    refuse = 0
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        SpliceStub.bodies.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        code = 200
+        if SpliceStub.refuse > 0:
+            SpliceStub.refuse -= 1
+            code = 500
+        out = json.dumps({"message": {"role": "assistant", "content": "ok"}, "done": True, "done_reason": "stop",
+                          "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                          "content": [{"type": "text", "text": "ok"}]}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+# (what, the call's raw `arguments`, what the provider must be given for them).
+SPLICES = [
+    ("whole", json.dumps('{"path": "a.txt", "content": "x\\n\\"y\\" \\u00e9"}'), {"path": "a.txt", "content": 'x\n"y" é'}),
+    ("indented", json.dumps(json.dumps({"path": "a.txt", "n": [1, {"k": None}]}, indent=2)),
+     {"path": "a.txt", "n": [1, {"k": None}]}),
+    ("quotes as \\u0022", '"{\\u0022path\\u0022:\\u0022a.txt\\u0022}"', {"path": "a.txt"}),
+    ("300 levels", json.dumps('{"a":' + "[" * 300 + "]" * 300 + "}"), json.loads('{"a":' + "[" * 300 + "]" * 300 + "}")),
+    ("cut", json.dumps('{"path": "a.txt", "content": "half a fi'), {}),
+    ("cut in an escape", json.dumps('{"path": "a.txt", "content": "half\\'), {}),
+    ("bytes after", json.dumps('{"path": "a.txt"} and more'), {}),
+    ("a field after", json.dumps('{"a": 1}, "cache_control": {"type": "ephemeral"'), {}),
+    ("a request after", json.dumps('{}}]}], "model": "other", "x": [{"y": [{"z": {'), {}),
+    ("array", json.dumps('[{"path": "a.txt"}]'), {}),
+    ("scalar", json.dumps("42"), {}),
+    ("empty", '""', {}),
+    ("control byte", '"{\\"a\\": \\u0001}"', {}),
+    ("bomb", json.dumps('{"a":' + "[" * 200000), {}),
+]
+
+
+def splice_request(args, model="m1", tool="write_file"):
+    """A request's bytes: the arguments are written raw, as a client that is not Python might."""
+    return ('{"model": %s, "messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": null, '
+            '"tool_calls": [{"id": "c1", "type": "function", "function": {"name": %s, "arguments": %s}}]}, '
+            '{"role": "tool", "tool_call_id": "c1", "content": "ok"}], "tools": [{"type": "function", "function": '
+            '{"name": "write_file", "description": "d", "parameters": {"type": "object"}}}]}'
+            % (json.dumps(model), json.dumps(tool), args)).encode()
+
+
+def spliced(kind, doc):
+    """What a provider's body holds for the call's arguments, once everything around them is as it should be; else None."""
+    msgs = doc.get("messages", [])
+    if kind == "anthropic":
+        if set(doc) != {"model", "max_tokens", "messages", "tools"} or len(msgs) != 3 or len(msgs[1]["content"]) != 1:
+            return None
+        call = msgs[1]["content"][0]
+        ok = set(call) == {"type", "id", "name", "input"} and call["type"] == "tool_use" and call["id"] == "c1"
+        return call["input"] if ok and doc["tools"][0]["input_schema"] == {"type": "object"} else None
+    if set(doc) != {"model", "stream", "messages", "tools"} or len(msgs) != 3 or len(msgs[1]["tool_calls"]) != 1:
+        return None
+    call = msgs[1]["tool_calls"][0]
+    return call["function"]["arguments"] if set(call["function"]) == {"name", "arguments"} else None
+
+
+def run_splice(binary):
+    print("splice")
+    stub = serve(SpliceStub)
+    port = stub.server_address[1]
+    for kind in ("anthropic", "ollama", "google", "openai"):
+        gw = Gateway(binary, f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{port}"\n'
+                             'priority = 1\nmodels = ["*"]\n\n'
+                             '[[retry]]\nmax_retries = 2\nbase_delay_ms = 10\nmax_delay_ms = 10\n')
+
+        def logged():
+            gw.log.flush()
+            with open(gw.log.name, "rb") as f:
+                return [ln for ln in f.read().split(b"\n") if b"sent as {}" in ln]
+        try:
+            bad = []
+            for what, args, want in SPLICES:
+                SpliceStub.bodies.clear()
+                st, _ = gw.raw("/v1/chat/completions", splice_request(args))
+                doc = strict(SpliceStub.bodies[-1]) if len(SpliceStub.bodies) == 1 else None
+                if st != 200 or doc is None:
+                    bad.append((what, st, "the provider's body does not parse"))
+                elif kind == "google":
+                    if [set(c) for c in doc["contents"]] != [{"role", "parts"}] * 2:
+                        bad.append((what, "contents"))
+                elif kind == "openai":
+                    if spliced(kind, doc) != json.loads(args):      # a string stays the string it was
+                        bad.append((what, "arguments"))
+                elif spliced(kind, doc) != want:
+                    bad.append((what, str(spliced(kind, doc))[:80]))
+            check(not bad, f"{kind}: {len(SPLICES)} calls' arguments, whole, cut and crafted: every body parses, and "
+                           f"holds the object or {{}} {bad[:3]}")
+            lines = logged()
+            n = sum(1 for _, _, want in SPLICES if want == {}) if kind in ("anthropic", "ollama") else 0
+            check(len(lines) == n and all(b"WARN" in ln and b"'write_file'" in ln and b"a.txt" not in ln for ln in lines),
+                  f"{kind}: {n} lines at warn, one a refused call, with the tool's name and no argument ({len(lines)})")
+            # Two attempts are refused with a 500 and the third is answered: three bodies, one line.
+            SpliceStub.bodies.clear()
+            SpliceStub.refuse = 2
+            st, _ = gw.raw("/v1/chat/completions", splice_request(SPLICES[4][1], tool="o'dd\n" + "n" * 300))
+            more = logged()[len(lines):]
+            check(st == 200 and len(SpliceStub.bodies) == 3 and all(strict(b) is not None for b in SpliceStub.bodies)
+                  and len(more) == (1 if n else 0) and all(len(ln) < 200 for ln in more),
+                  f"{kind}: a forward tried three times sends three whole bodies and logs once ({len(more)})")
+            if kind in ("anthropic", "ollama"):
+                # Many at once, whole and cut: each body is its own request's.
+                SpliceStub.bodies.clear()
+                sent = [(f"m{i}", {"i": i, "s": "x" * (i * 7)}) for i in range(48)]
+
+                def one(item):
+                    text = json.dumps(item[1])
+                    gw.raw("/v1/chat/completions", splice_request(json.dumps(text[:-1] if item[1]["i"] % 3 == 0 else text),
+                                                                  model=item[0]))
+                ths = [threading.Thread(target=lambda part=part: [one(x) for x in sent[part::8]]) for part in range(8)]
+                for t in ths:
+                    t.start()
+                for t in ths:
+                    t.join()
+                got = {}
+                for b in SpliceStub.bodies:
+                    d = strict(b)
+                    if d is not None:
+                        got[d["model"]] = spliced(kind, d)
+                want = {m: ({} if a["i"] % 3 == 0 else a) for m, a in sent}
+                check(got == want, f"{kind}: 48 requests from 8 threads, each with its own arguments ({len(got)})")
+            # A prompt that is not a string is sent as its text, and a model that is none is refused.
+            SpliceStub.bodies.clear()
+            st, _ = gw.raw("/v1/chat/completions", b'{"model": "m1", "prompt": ["say \\"hi\\"", {"x": 1}]}')
+            check(st == 200 and strict(SpliceStub.bodies[-1]) is not None and b'say' in SpliceStub.bodies[-1],
+                  f"{kind}: a prompt that is an array is its text, and the body parses")
+            st, raw = gw.raw("/v1/chat/completions", b'{"model": ["m1\\",\\"x"], "messages": [{"role": "user", "content": "go"}]}')
+            doc = strict(raw)
+            check(st == 400 and doc is not None and doc["error"]["message"] == "model must be a string",
+                  f"{kind}: a model that is an array is refused")
+            check(gw.proc.poll() is None, f"{kind}: the gateway stayed up")
+        finally:
+            gw.stop()
+    stub.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     run_errors(bin_path)
@@ -890,6 +1049,7 @@ if __name__ == "__main__":
     run_events(bin_path)
     run_trace(bin_path)
     run_speech(bin_path)
+    run_splice(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

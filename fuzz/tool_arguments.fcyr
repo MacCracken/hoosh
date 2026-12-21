@@ -1,0 +1,165 @@
+# Fuzz: a tool call's `arguments` on their way into a provider's body (2.12.4) — src/lib/jsonsplice.cyr itself, not a
+# mirror of it.
+#
+# `arguments` is a JSON object inside a JSON string, written by a model and echoed by a client, and hoosh puts the object
+# into the body it sends. Whatever the string holds, what goes in must be one whole JSON object, or the request is not
+# JSON and the conversation that holds the call is refused for good. The judge is bayan's tree parser, which shares no
+# code with the check under test:
+#   - whatever is spliced, `[` + it + `]` parses as an array of one object;
+#   - what is spliced as itself is what the string held, and what bayan takes as an object is never turned into {}.
+#
+# Exits non-zero only on a violation; a crash or hang is caught by CI's build+run under `timeout`.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/alloc.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/fmt.cyr"
+include "lib/bayan.cyr"
+include "lib/thread_local.cyr"
+include "src/lib/reqmem.cyr"
+include "src/lib/jsonsplice.cyr"
+
+# xorshift PRNG — deterministic, so a CI failure is reproducible.
+var _seed = 0x2545F4914F6CDD1D;
+fn _rnd(n) {
+    _seed = _seed ^ (_seed << 13);
+    _seed = _seed ^ (_seed >> 7);
+    _seed = _seed ^ (_seed << 17);
+    return (_seed & 0x7FFFFFFFFFFFFFFF) % n;
+}
+
+# 1 when p[0..n) is one JSON object to bayan's tree parser. Its own limits are not refusals of the grammar: a duplicate
+# key and nesting past 128 answer 2.
+fn _judge(a, p, n) {
+    var v = bayan_json_v_parse_buf_a(a, p, n);
+    if (v != 0) { return bayan_json_v_is_obj(v); }
+    var why = bayan_json_last_error();
+    if (why != 0) {
+        if (streq(why, "duplicate key") == 1) { return 2; }
+        if (str_contains(str_from(why), str_from("deep")) == 1 || str_contains(str_from(why), str_from("nest")) == 1) { return 2; }
+    }
+    return 0;
+}
+
+fn _fail(what, p, n) {
+    println(what);
+    sys_write(1, p, n);
+    println("");
+    return 1;
+}
+
+# Splice the document doc[0..n), escaped as a client would, and the same bytes unescaped (a string no encoder wrote).
+# Returns 0, or 1 on a violation.
+fn _hammer(doc, n) {
+    req_arena_begin();
+    var a = req_arena();
+    var enc = sb_room_a(a, n * 6 + 8);
+    var i = 0;
+    while (i < n) {
+        var c = load8(doc + i) & 255;
+        if (c == 34 || c == 92) { str_builder_putc(enc, 92); }
+        if (c == 10) { str_builder_putc(enc, 92); c = 110; }
+        str_builder_putc(enc, c);
+        i = i + 1;
+    }
+    var out = sb_room_a(a, n * 6 + 64);
+    str_builder_putc(out, 91);
+    var took = json_splice_args(out, load64(enc), sb_len(enc));
+    var ol = sb_len(out) - 1;
+    if (_judge(a, load64(out) + 1, ol) == 0) { return _fail("FAIL: spliced what is not a JSON object, from:", doc, n); }
+    var is = _judge(a, doc, n);
+    if (is == 1 && took == 0) { return _fail("FAIL: an object became {}:", doc, n); }
+    if (is == 0 && took == 1) {
+        # A raw newline inside a string is not strict JSON, and goes in as the escape it came as.
+        var nl = 0;
+        i = 0;
+        while (i < n) {
+            if (load8(doc + i) == 10) { nl = 1; }
+            i = i + 1;
+        }
+        if (nl == 0) { return _fail("FAIL: spliced what bayan refuses:", doc, n); }
+    }
+    if (is == 1 && took == 1) {
+        if (ol != n || memeq(load64(out) + 1, doc, n) == 0) { return _fail("FAIL: an object did not go in as itself:", doc, n); }
+    }
+    # The bytes as they are: escapes that are none, a lone backslash at the end, a NUL.
+    store64(out + 8, 1);
+    json_splice_args(out, doc, n);
+    if (_judge(a, load64(out) + 1, sb_len(out) - 1) == 0) { return _fail("FAIL: from raw bytes:", doc, n); }
+    store64(out + 8, 1);
+    json_splice_object(out, doc, n);
+    if (_judge(a, load64(out) + 1, sb_len(out) - 1) == 0) { return _fail("FAIL: from an object span:", doc, n); }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    thread_local_init();
+    var corpus = vec_new();
+    vec_push(corpus, "{\"path\":\"a.txt\",\"content\":\"line\\nline \\\"q\\\" \\\\ end\"}");
+    vec_push(corpus, "{ \"n\" : [ 0 , -1.5e+3 , true , false , null ] , \"o\" : { \"k\" : { } } }");
+    vec_push(corpus, "{\"a\":{\"b\":[[],[{}],{\"c\":\"\\u00e9\\ud83d\\ude00\"}]},\"d\":\"0123456789abcdef\"}");
+    vec_push(corpus, "{\n  \"a\": 1,\n  \"b\": [\n    2\n  ]\n}");
+    vec_push(corpus, "{}");
+    var ci = 0;
+    var buf = alloc(256);
+    var alphabet = "{}[]\":,\\ 0123-.eEtrufalsn\n";
+    var alen = strlen(alphabet);
+    while (ci < vec_len(corpus)) {
+        var s = vec_get(corpus, ci);
+        var n = strlen(s);
+        # Every cut, and every byte replaced by every byte of the alphabet, and dropped, and doubled.
+        var cut = 0;
+        while (cut <= n) {
+            if (_hammer(s, cut) != 0) { return 1; }
+            cut = cut + 1;
+        }
+        var at = 0;
+        while (at < n) {
+            var k = 0;
+            while (k < alen) {
+                memcpy(buf, s, n);
+                store8(buf + at, load8(alphabet + k));
+                if (_hammer(buf, n) != 0) { return 1; }
+                k = k + 1;
+            }
+            memcpy(buf, s, at);
+            memcpy(buf + at, s + at + 1, n - at - 1);
+            if (_hammer(buf, n - 1) != 0) { return 1; }
+            memcpy(buf + at, s + at, 1);
+            memcpy(buf + at + 1, s + at, n - at);
+            if (_hammer(buf, n + 1) != 0) { return 1; }
+            at = at + 1;
+        }
+        # A document after a document, and one with fields of its own after it.
+        memcpy(buf, s, n);
+        memcpy(buf + n, ",\"x\":{\"y\":1", 11);
+        if (_hammer(buf, n + 11) != 0) { return 1; }
+        ci = ci + 1;
+    }
+    # Bytes of the alphabet in any order, and any bytes at all, inside an object's braces and out.
+    var iter = 0;
+    while (iter < 40000) {
+        var len = _rnd(48);
+        var j = 0;
+        while (j < len) {
+            var b = load8(alphabet + _rnd(alen));
+            if (iter % 4 == 3) { b = _rnd(256); }
+            store8(buf + j, b);
+            j = j + 1;
+        }
+        if (len > 1 && iter % 2 == 0) {
+            store8(buf, 123);
+            store8(buf + len - 1, 125);
+        }
+        if (_hammer(buf, len) != 0) { return 1; }
+        iter = iter + 1;
+    }
+    println("tool_arguments: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

@@ -1,14 +1,14 @@
-# lib/unicode/_decode.cyr — shared hex-pair decoders for the Unicode
-# stdlib data tables. Both lib/unicode/categories.cyr (v5.8.49) and
-# lib/unicode/casefold.cyr (v5.8.50) bake their UCD data as hex-pair
-# encoded string literals (3 bytes u24 BE start + 3 bytes u24 BE end +
-# 1 byte payload, expanded as 14 ASCII hex chars per record). These
-# helpers decode that encoding; lifting them to a private shared
-# module avoids duplicating the logic across each unicode/*.cyr file.
+# lib/unicode/_decode.cyr — what the unicode modules share: the digit decoders of the generated
+# tables, the search over a table with a page index or a short one (_uc_at, _uc_in; the normalizer
+# searches its own) and the UTF-8 codec. A table in a _*_data.cyr is a string literal of hex digits,
+# in records that each start with a code point, 6 digits (u24, big-endian), and are sorted by it. How
+# wide a record is, and what follows the code point, is in that file's header. (The normalizer's
+# _UNICODE_COMPAT_DATA is not sorted: a record of its index gives the offset.)
 #
 # Naming: leading-underscore + `_uc_` prefix marks these as
 # unicode-internal. Consumers should call the public APIs in
-# categories.cyr / casefold.cyr / etc., not these.
+# categories.cyr / casefold.cyr / etc., not these; the UTF-8 decoder's
+# is utf8.cyr.
 
 # Decode a single hex digit (ASCII) → 0..15.
 fn _uc_hex1(c) {
@@ -31,12 +31,77 @@ fn _uc_hex2(s, off) {
     return (hi << 4) | lo;
 }
 
-# Decode 6 hex chars (BE u24) at offset → int (0..0xFFFFFF).
+# Decode 6 hex chars (BE u24) at offset → int (0..0xFFFFFF). Every step of the normalizer's binary
+# searches is one of these, so the digits are decoded in place (it made nine calls): a hex digit's
+# value is its low four bits, plus 9 for a letter, whose bit 6 is set. CHANGELOG [6.7.22]
 fn _uc_u24(s, off) {
-    var b0 = _uc_hex2(s, off);
-    var b1 = _uc_hex2(s, off + 2);
-    var b2 = _uc_hex2(s, off + 4);
-    return (b0 << 16) | (b1 << 8) | b2;
+    var p = s + off;
+    var a = load8(p);
+    var b = load8(p + 1);
+    var c = load8(p + 2);
+    var d = load8(p + 3);
+    var e = load8(p + 4);
+    var f = load8(p + 5);
+    return (((a & 15) + (a >> 6) * 9) << 20) | (((b & 15) + (b >> 6) * 9) << 16)
+    | (((c & 15) + (c >> 6) * 9) << 12) | (((d & 15) + (d >> 6) * 9) << 8)
+    | (((e & 15) + (e >> 6) * 9) << 4) | ((f & 15) + (f >> 6) * 9);
+}
+
+# Decode 4 hex chars at offset → int (0..0xFFFF): an entry of a table's page index.
+fn _uc_u16(s, off) {
+    var p = s + off;
+    var a = load8(p);
+    var b = load8(p + 1);
+    var c = load8(p + 2);
+    var d = load8(p + 3);
+    return (((a & 15) + (a >> 6) * 9) << 12) | (((b & 15) + (b >> 6) * 9) << 8)
+    | (((c & 15) + (c >> 6) * 9) << 4) | ((d & 15) + (d >> 6) * 9);
+}
+
+# The offset in `tab` of its last record that starts at or before code point cp (0 and up); below 0
+# when none does. The records are n of `width` hex chars, in the order of the u24 each starts with.
+# `pages` is the table's index: how many records start before each page of 256 code points, up to
+# U+20000, so a search covers one page's records and not the table (13 steps a category, each with a
+# division to find the piece). 0: a short table that has no index. CHANGELOG [6.7.23]
+fn _uc_at(tab, pages, n, width, cp) {
+    var lo = 0;
+    var hi = n;
+    var mid = 0;
+    if (pages != 0) {
+        if (cp < 0x20000) {
+            lo = _uc_u16(pages, (cp >> 8) * 4);
+            hi = _uc_u16(pages, (cp >> 8) * 4 + 4);
+            # Each of them starts in cp's page: their last two digits order them, and as text those
+            # compare as the numbers they spell ('0'..'9' come before 'a'..'f').
+            var h = (cp >> 4) & 15;
+            var l = cp & 15;
+            var key = ((h + 48 + ((h + 6) >> 4) * 39) << 8) | (l + 48 + ((l + 6) >> 4) * 39);
+            var low = tab + 4;
+            while (lo < hi) {
+                mid = (lo + hi) >> 1;
+                var p = low + mid * width;
+                if (((load8(p) << 8) | load8(p + 1)) <= key) { lo = mid + 1; }
+                else { hi = mid; }
+            }
+            return (lo - 1) * width;
+        }
+        lo = _uc_u16(pages, 2048);
+    }
+    while (lo < hi) {
+        mid = (lo + hi) >> 1;
+        if (_uc_u24(tab, mid * width) <= cp) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return (lo - 1) * width;
+}
+
+# 1 when one of the n ranges in `tab` (12 hex chars: start, end) holds code point cp, else 0; `pages` as
+# _uc_at has it. CHANGELOG [6.7.23]
+fn _uc_in(tab, pages, n, cp) {
+    if (cp < 0 || cp > 1114111) { return 0; }
+    var off = _uc_at(tab, pages, n, 12, cp);
+    if (off < 0) { return 0; }
+    return (cp <= _uc_u24(tab, off + 6));
 }
 
 # ── UTF-8 codec (v5.8.55: lifted here from per-module duplicates) ─────
@@ -59,6 +124,18 @@ fn _uc_u24(s, off) {
 # test files just need to drop their `_ncf_*` / `_eq_*` codec wrappers
 # and call `_uc_emit_utf8` / `_uc_decode_utf8` directly (after adding
 # the include).
+
+# The offset of the first byte of src[i .. n) that is not ASCII, or n. Eight bytes a step over
+# aligned words, which every target loads. CHANGELOG [6.7.22]
+fn _uc_ascii_end(src, i, n) {
+    while (i < n && ((src + i) & 7) != 0) {
+        if (load8(src + i) >= 128) { return i; }
+        i = i + 1;
+    }
+    while (i + 8 <= n && (load64(src + i) & 0x8080808080808080) == 0) { i = i + 8; }
+    while (i < n && load8(src + i) < 128) { i = i + 1; }
+    return i;
+}
 
 # Encode codepoint cp as UTF-8 into dst; return bytes written (1..4).
 fn _uc_emit_utf8(dst, cp) {
@@ -84,53 +161,79 @@ fn _uc_emit_utf8(dst, cp) {
     return 4;
 }
 
-# Decode UTF-8 from src+offset; on success store cp into cp_out (i64
-# slot) and return bytes consumed (1..4). On invalid sequence, store
-# 0xFFFD (replacement) and return 1 (skip the bad byte). Caller bounds-
-# checks src_len.
-fn _uc_decode_utf8(src, off, src_len, cp_out) {
-    if (off >= src_len) { store64(cp_out, 0xFFFD); return 1; }
-    var b0 = load8(src + off);
-    if (b0 < 128) {
-        store64(cp_out, b0);
-        return 1;
-    }
-    if (b0 < 192) {
-        # Continuation byte at start of cp — invalid.
-        store64(cp_out, 0xFFFD);
-        return 1;
-    }
-    if (b0 < 224) {
-        # 2-byte: 110xxxxx 10xxxxxx
-        if (off + 1 >= src_len) { store64(cp_out, 0xFFFD); return 1; }
-        var b1 = load8(src + off + 1);
-        if ((b1 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
+# The bytes _uc_emit_utf8 writes for code point cp (1..4): what a counting pass adds up, so a
+# buffer is sized by the bytes that go into it. CHANGELOG [6.7.22]
+fn _uc_utf8_len(cp) {
+    if (cp < 128) { return 1; }
+    if (cp < 2048) { return 2; }
+    if (cp < 65536) { return 3; }
+    return 4;
+}
+
+# One step over UTF-8 text: store the code point at src[off] in the word at cp_out and return the
+# bytes it takes (1..4), or store U+FFFD and return 0 - n for n bytes (1..3) that are not UTF-8.
+# Well-formed is the Unicode Standard's table 3-7: no overlong form, no surrogate, nothing past
+# U+10FFFF. n is the maximal subpart, the bytes that could still have begun a character, so a
+# character cut short is one U+FFFD and any other bad byte is one by itself (chapter 3; Rust's
+# String::from_utf8_lossy). The sign is the answer to "was it UTF-8?": a real U+FFFD is 3 bytes, as
+# a 4-byte character cut after 3 is. Never past src_len; off at or past it answers -1.
+# It took overlong forms, surrogates and leads up to F7, and gave a cut character one U+FFFD a byte.
+# CHANGELOG [6.7.23]
+fn _uc_utf8_step(src, off, src_len, cp_out) {
+    store64(cp_out, 0xFFFD);
+    if (off >= src_len) { return 0 - 1; }
+    var p = src + off;
+    var left = src_len - off;
+    var b0 = load8(p);
+    if (b0 < 0x80) { store64(cp_out, b0); return 1; }
+    if (b0 < 0xC2) { return 0 - 1; }        # a continuation byte, or C0 / C1 (overlong)
+    if (b0 > 0xF4) { return 0 - 1; }
+    if (left < 2) { return 0 - 1; }
+    var b1 = load8(p + 1);
+    if ((b1 & 0xC0) != 0x80) { return 0 - 1; }
+    if (b0 < 0xE0) {
         store64(cp_out, ((b0 & 31) << 6) | (b1 & 63));
         return 2;
     }
-    if (b0 < 240) {
-        # 3-byte: 1110xxxx 10xxxxxx 10xxxxxx
-        if (off + 2 >= src_len) { store64(cp_out, 0xFFFD); return 1; }
-        var c1 = load8(src + off + 1);
-        var c2 = load8(src + off + 2);
-        if ((c1 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
-        if ((c2 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
-        store64(cp_out, ((b0 & 15) << 12) | ((c1 & 63) << 6) | (c2 & 63));
+    if (b0 < 0xF0) {
+        if (b0 == 0xE0 && b1 < 0xA0) { return 0 - 1; }      # overlong
+        if (b0 == 0xED && b1 >= 0xA0) { return 0 - 1; }     # a surrogate
+        if (left < 3) { return 0 - 2; }
+        var b2 = load8(p + 2);
+        if ((b2 & 0xC0) != 0x80) { return 0 - 2; }
+        store64(cp_out, ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63));
         return 3;
     }
-    if (b0 < 248) {
-        # 4-byte: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
-        if (off + 3 >= src_len) { store64(cp_out, 0xFFFD); return 1; }
-        var d1 = load8(src + off + 1);
-        var d2 = load8(src + off + 2);
-        var d3 = load8(src + off + 3);
-        if ((d1 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
-        if ((d2 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
-        if ((d3 & 192) != 128) { store64(cp_out, 0xFFFD); return 1; }
-        store64(cp_out, ((b0 & 7) << 18) | ((d1 & 63) << 12) | ((d2 & 63) << 6) | (d3 & 63));
-        return 4;
+    if (b0 == 0xF0 && b1 < 0x90) { return 0 - 1; }          # overlong
+    if (b0 == 0xF4 && b1 >= 0x90) { return 0 - 1; }         # past U+10FFFF
+    if (left < 3) { return 0 - 2; }
+    var c2 = load8(p + 2);
+    if ((c2 & 0xC0) != 0x80) { return 0 - 2; }
+    if (left < 4) { return 0 - 3; }
+    var c3 = load8(p + 3);
+    if ((c3 & 0xC0) != 0x80) { return 0 - 3; }
+    store64(cp_out, ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((c2 & 63) << 6) | (c3 & 63));
+    return 4;
+}
+
+# _uc_utf8_step for a caller that reads bad bytes as U+FFFD and steps over them: the bytes used,
+# 1..4. niyama's matchers call it by name. A bad sequence is 1 to 3 bytes and U+FFFD is 3, so what
+# is filled from it can grow to three times the text.
+fn _uc_decode_utf8(src, off, src_len, cp_out) {
+    var n = _uc_utf8_step(src, off, src_len, cp_out);
+    if (n < 0) { return 0 - n; }
+    return n;
+}
+
+# 1 when src[0 .. n) is well-formed UTF-8, else 0.
+fn _uc_utf8_ok(src, n) {
+    var cp[8];
+    var i = _uc_ascii_end(src, 0, n);
+    while (i < n) {
+        var w = _uc_utf8_step(src, i, n, &cp);
+        if (w < 0) { return 0; }
+        i = i + w;
+        if (i < n) { if (load8(src + i) < 128) { i = _uc_ascii_end(src, i, n); } }
     }
-    # Invalid leading byte (>= 0xF8)
-    store64(cp_out, 0xFFFD);
     return 1;
 }

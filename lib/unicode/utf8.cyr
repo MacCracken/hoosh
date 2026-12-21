@@ -1,0 +1,28 @@
+# lib/unicode/utf8.cyr — a strict UTF-8 decoder and a validity check. CHANGELOG [6.7.23]
+#
+# Public API:
+#   unicode_decode_utf8(src, off, src_len, cp_out) → n     the code point at a byte offset
+#   unicode_utf8_valid(src, src_len)               → 0/1   is the whole text UTF-8?
+#
+# No tables and no allocation. Strict as the Unicode Standard's table 3-7 is: an overlong form, a
+# surrogate (U+D800..U+DFFF), a value past U+10FFFF and a character cut short are not UTF-8. It is
+# the decoder str_lower_unicode, str_upper_unicode, str_normalize and lib/regex.cyr's code-point
+# mode read their text with.
+
+include "lib/unicode/_decode.cyr"
+
+# The code point at src[off], for a text of src_len bytes, into the i64 at cp_out. Returns the bytes
+# it takes, 1..4. When they are not UTF-8 it stores U+FFFD and returns 0 - n: n bytes, 1..3, are the
+# one bad sequence that U+FFFD stands for (its maximal subpart, as Rust's String::from_utf8_lossy),
+# and the text goes on at off + n. A real U+FFFD in the text returns 3. 0, with U+FFFD stored, when
+# off is not inside the text.
+fn unicode_decode_utf8(src, off, src_len, cp_out) {
+    if (off < 0 || off >= src_len) { store64(cp_out, 0xFFFD); return 0; }
+    return _uc_utf8_step(src, off, src_len, cp_out);
+}
+
+# 1 when the src_len bytes at src are well-formed UTF-8 (the empty text is), else 0. NUL is a
+# character like any other.
+fn unicode_utf8_valid(src, src_len) {
+    return _uc_utf8_ok(src, src_len);
+}

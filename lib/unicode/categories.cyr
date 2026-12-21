@@ -1,4 +1,4 @@
-# lib/unicode/categories.cyr — Unicode 17.0.0 GeneralCategory lookup.
+# lib/unicode/categories.cyr — Unicode 18.0.0 GeneralCategory lookup.
 #
 # Public API:
 #   unicode_category(cp)       → int, 0..29 (GeneralCategory enum value).
@@ -6,12 +6,13 @@
 #                                in any defined range. cp is the Unicode
 #                                codepoint as int (0x0000..0x10FFFF).
 #
-# Data source: Unicode 17.0.0 DerivedGeneralCategory.txt, fold-merged into
-# 4144 sorted ranges. Encoded as 14-hex-char records (u24 BE start,
-# u24 BE end inclusive, u8 category index) split across 9 string-literal
-# pieces of 500 ranges each in lib/unicode/_categories_data.cyr.
-#
-# Lookup is binary search across the 4144-range index; ~12 iterations max.
+# Data source: Unicode 18.0.0 DerivedGeneralCategory.txt, fold-merged into
+# 4202 sorted ranges that cover every code point, the unassigned too.
+# Encoded as 8-hex-char records (u24 BE start, u8 category index: a range
+# ends where the next starts) in the one string
+# lib/unicode/_categories_data.cyr holds, beside an index by page of 256
+# code points: a lookup is a binary search among one page's ranges (6.7.23;
+# it searched all of them).
 
 include "lib/unicode/_decode.cyr"
 include "lib/unicode/_categories_data.cyr"
@@ -59,46 +60,12 @@ enum GeneralCategory {
 # lib/unicode/_decode.cyr — shared with lib/unicode/casefold.cyr and
 # any later unicode/* module that bakes UCD data the same way.
 
-# Return the string-literal pointer for piece index 0..8.
-# Hand-dispatched because cyrius doesn't currently support indexed-by-int
-# access into a parallel array of distinct gvar names.
-fn _uc_piece(idx) {
-    if (idx == 0) { return _UNICODE_CAT_PIECE_0; }
-    if (idx == 1) { return _UNICODE_CAT_PIECE_1; }
-    if (idx == 2) { return _UNICODE_CAT_PIECE_2; }
-    if (idx == 3) { return _UNICODE_CAT_PIECE_3; }
-    if (idx == 4) { return _UNICODE_CAT_PIECE_4; }
-    if (idx == 5) { return _UNICODE_CAT_PIECE_5; }
-    if (idx == 6) { return _UNICODE_CAT_PIECE_6; }
-    if (idx == 7) { return _UNICODE_CAT_PIECE_7; }
-    if (idx == 8) { return _UNICODE_CAT_PIECE_8; }
-    return 0;
-}
-
 # Look up the GeneralCategory enum value for codepoint cp.
 # Returns GC_CN (29) for unassigned codepoints (not in any range).
 fn unicode_category(cp) {
     if (cp < 0) { return 29; }
     if (cp > 1114111) { return 29; }   # 0x10FFFF — Unicode max codepoint
 
-    var lo = 0;
-    var hi = _UNICODE_CAT_RANGE_COUNT - 1;
-    while (lo <= hi) {
-        var mid = (lo + hi) / 2;
-        var p_idx = mid / 500;
-        var p_off = (mid - p_idx * 500) * 14;
-        var piece = _uc_piece(p_idx);
-        var rs = _uc_u24(piece, p_off);
-        var re = _uc_u24(piece, p_off + 6);
-        if (cp < rs) {
-            hi = mid - 1;
-        } else {
-            if (cp > re) {
-                lo = mid + 1;
-            } else {
-                return _uc_hex2(piece, p_off + 12);
-            }
-        }
-    }
-    return 29;   # Cn — unassigned
+    var off = _uc_at(_UNICODE_CAT, _UNICODE_CAT_PAGES, _UNICODE_CAT_COUNT, 8, cp);
+    return _uc_hex2(_UNICODE_CAT, off + 6);
 }

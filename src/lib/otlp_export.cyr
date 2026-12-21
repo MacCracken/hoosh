@@ -29,7 +29,7 @@ fn _otlp_post(body, blen) {
     var hbuf[256];                         # 2.11.2: the host on the stack (ADR 013), not a heap copy per export
     var _cr_t, _cr_v = sock_connect(fd, host_addr(url_host_in(_otlp_endpoint, &hbuf, 256)), url_port(_otlp_endpoint));
     if (is_ok(_cr_t) == 0) { sock_close(fd); return 0; }
-    var hh[24];
+    var hh[SB_HDR];
     var hbuf2[512];
     var hdr = sb_on(&hh, &hbuf2, 512);
     str_builder_add_cstr(hdr, "POST ");

@@ -63,6 +63,7 @@ include "src/lib/http_server.cyr"
 # 2.6.5: the provider-error capture + rendering is tested against the REAL implementation for the same
 # reason http_server is — a mirror of a string builder proves only that the mirror works.
 include "src/lib/jsonlite.cyr"
+include "src/lib/jsonsplice.cyr"    # 2.12.4: client JSON spliced into a provider body, checked first
 include "src/lib/compact.cyr"
 include "src/lib/provider_err.cyr"
 # 2.8.0: the live catalog's pure half and the finish/usage mapping — included for real, not mirrored.
@@ -2931,7 +2932,8 @@ fn _t2103_stream_chunks() {
 fn _t2103_event_ring() {
     test_group("event_ring");
     # A builder over the caller's storage: nothing from the heap within its room, and right past it.
-    var hdr = alloc(24);
+    var hdr = alloc(SB_HDR);
+    memset(hdr, 0xA5, SB_HDR);      # a caller's stack holds anything: sb_on must set every word a grow reads
     var room = alloc(64);
     var u0 = alloc_used();
     var sb = sb_on(hdr, room, 64);
@@ -4264,7 +4266,7 @@ fn _t2122_plan() {
 
 # What spk_render_with wrote for `pl`, through a file (a pipe would fill): the bytes, their count to *np.
 fn _t2122_render_bytes(st, pl, np) {
-    var path = "/tmp/hoosh-test-speech.pcm";
+    var path = _t_line("/tmp/hoosh-tcyr-", sys_getpid(), ".pcm");     # by pid: two runs of the suite at once shared a name
     var fd = sys_open(path, 578, 384);           # O_RDWR | O_CREAT | O_TRUNC, 0600
     var w = spk_render_with(st, pl, fd);
     sys_close(fd);
@@ -4417,6 +4419,399 @@ fn _t2122_routes() {
       "models: a svara route lists its literal names alone");
     var cj = to_cstr(models_catalog_json(lrt));
     assert_eq(_cmp_substr(cj, strlen(cj), "\"id\"", 4), 0 - 1, "catalog: no speech route's model is a chat model");
+}
+
+# ── 2.12.4: client JSON spliced into a provider's body (jsonsplice.cyr, provider.cyr) ──
+
+# A messages array whose one tool call carries `args`, a raw JSON value, with a good call after it.
+fn _t2124_msgs(args) {
+    var m = _t_cat("[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":", "");
+    m = _t_cat(m, "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":");
+    m = _t_cat(m, args);
+    m = _t_cat(m, "}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{\\\"z\\\":1}\"}}]},");
+    return _t_cat(m, "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"ok\"}]");
+}
+
+# `text` as a JSON string value, quotes and all.
+fn _t2124_str(text) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "\"");
+    _json_escape_into(sb, text, strlen(text));
+    str_builder_add_cstr(sb, "\"");
+    return str_data(str_builder_build(sb));
+}
+
+fn _t2124_strict(s) { return json_object_strict(s, strlen(s)); }
+
+# 1 when `body` is JSON to bayan's tree parser too, which shares no code with the check under test.
+fn _t2124_parses(body) {
+    if (bayan_json_v_parse_buf(body, strlen(body)) == 0) { return 0; }
+    return _t2124_strict(body);
+}
+
+# Every provider's body for a call whose raw `arguments` value is `args`: each must parse, Anthropic's `input` must be
+# `an` and Ollama's `arguments` `ol`, with the call after it untouched, and the other two carry what they always did.
+fn _t2124_bodies(args, an, ol, what) {
+    var m = _t2124_msgs(args);
+    var ml = strlen(m);
+    var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0);
+    assert_eq(_t2124_parses(b), 1, _t_cat("anthropic body parses: ", what));
+    var w = _t_cat("{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"write_file\",\"input\":", an);
+    w = _t_cat(w, "},{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"g\",\"input\":{\"z\":1}}]}");
+    assert_eq(_t_has(b, strlen(b), w), 1, _t_cat("anthropic input: ", what));
+    b = _build_chat_body_raw("m", m, ml, 0, 0, 0, 1, 0);
+    assert_eq(_t2124_parses(b), 1, _t_cat("ollama body parses: ", what));
+    w = _t_cat("\"function\":{\"name\":\"write_file\",\"arguments\":", ol);
+    w = _t_cat(w, "}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{\"z\":1}}}]}");
+    assert_eq(_t_has(b, strlen(b), w), 1, _t_cat("ollama arguments: ", what));
+    b = _build_gemini_body(m, ml, 0, 0);
+    assert_streq(b, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"go\"}]},{\"role\":\"user\",\"parts\":[{\"text\":\"ok\"}]}]}",
+      _t_cat("gemini forwards no call: ", what));
+    b = _build_chat_body_raw("m", m, ml, 0, 0, 0, 0, 0);
+    assert_eq(_t2124_parses(b), 1, _t_cat("openai-compatible body parses: ", what));
+    assert_eq(_t_has(b, strlen(b), m), 1, _t_cat("openai-compatible messages are the client's bytes: ", what));
+    return 0;
+}
+
+fn _t2124_strict_grammar() {
+    test_group("spliced JSON: one whole object, strictly (2.12.4)");
+    var ok = vec_new();
+    vec_push(ok, "{}");
+    vec_push(ok, " \t\r\n{ } \n");
+    vec_push(ok, "{\"a\":1}");
+    vec_push(ok, "{\"a\":[],\"b\":{},\"c\":[[],{}],\"\":\"\"}");
+    vec_push(ok, "{\"n\":[0,-0,-1,10,1.5,0.0e-0,1E+5,2e9,12345678901234567890]}");
+    vec_push(ok, "{\"l\":[true,false,null],\"s\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\uD83D\\uDE00\"}");
+    vec_push(ok, "{\"utf\":\"\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80 \x7F\"}");
+    vec_push(ok, "{\"a\":1,\"a\":2}");
+    vec_push(ok, "{\"long\":\"0123456789abcdef0123456789abcdef\\\"0123456789abcdef\",\"k\":\"01234567\"}");
+    var i = 0;
+    while (i < vec_len(ok)) {
+        var s = vec_get(ok, i);
+        assert_eq(_t2124_strict(s), 1, _t_cat("strict: takes ", s));
+        # Cut anywhere, it is refused: every shorter piece that is not the object and its trailing whitespace.
+        var end = strlen(s);
+        while (load8(s + end - 1) != 125) { end = end - 1; }
+        var cut = 0;
+        var took = 0;
+        while (cut < end) {
+            if (json_object_strict(s, cut) == 1) { took = took + 1; }
+            cut = cut + 1;
+        }
+        assert_eq(took, 0, _t_cat("strict: no prefix of ", s));
+        i = i + 1;
+    }
+    var no = vec_new();
+    vec_push(no, "");
+    vec_push(no, "   ");
+    vec_push(no, "[]");
+    vec_push(no, "[{\"a\":1}]");
+    vec_push(no, "\"{}\"");
+    vec_push(no, "5");
+    vec_push(no, "null");
+    vec_push(no, "{} {}");
+    vec_push(no, "{}}");
+    vec_push(no, "{},");
+    vec_push(no, "{\"a\":1},\"x\":{\"b\":2}");
+    vec_push(no, "{\"a\":1}x");
+    vec_push(no, "{\"a\":[1}");
+    vec_push(no, "{\"a\":{]}");
+    vec_push(no, "{\"a\":[}]}");
+    vec_push(no, "{]");
+    vec_push(no, "{\"a\"}");
+    vec_push(no, "{\"a\":}");
+    vec_push(no, "{\"a\"::1}");
+    vec_push(no, "{\"a\" 1}");
+    vec_push(no, "{\"a\":1 \"b\":2}");
+    vec_push(no, "{\"a\":1,}");
+    vec_push(no, "{,\"a\":1}");
+    vec_push(no, "{\"a\":1,,\"b\":2}");
+    vec_push(no, "{\"a\":[1,]}");
+    vec_push(no, "{\"a\":[,1]}");
+    vec_push(no, "{\"a\":[1 2]}");
+    vec_push(no, "{\"a\":[1:2]}");
+    vec_push(no, "{a:1}");
+    vec_push(no, "{'a':1}");
+    vec_push(no, "{1:1}");
+    vec_push(no, "{\"a\":tru}");
+    vec_push(no, "{\"a\":True}");
+    vec_push(no, "{\"a\":nullx}");
+    vec_push(no, "{\"a\":NaN}");
+    vec_push(no, "{\"a\":01}");
+    vec_push(no, "{\"a\":-}");
+    vec_push(no, "{\"a\":+1}");
+    vec_push(no, "{\"a\":.5}");
+    vec_push(no, "{\"a\":1.}");
+    vec_push(no, "{\"a\":1e}");
+    vec_push(no, "{\"a\":1e+}");
+    vec_push(no, "{\"a\":\"\\x41\"}");
+    vec_push(no, "{\"a\":\"\\u12g4\"}");
+    vec_push(no, "{\"a\":\"\\u12\"}");
+    vec_push(no, "{\"a\":\"\\ud83d\"}");
+    vec_push(no, "{\"a\":\"\\ud83d\\u0041\"}");
+    vec_push(no, "{\"a\":\"\\ud83dx\"}");
+    vec_push(no, "{\"a\":\"\\ude00\"}");
+    vec_push(no, "{\"a\":\"line\nbreak\"}");
+    vec_push(no, "{\"a\":\"0123456789\x010123456789\"}");
+    vec_push(no, "{\"a\":\"\x1F\"}");
+    vec_push(no, "{\"a\":\"\xFF\"}");
+    vec_push(no, "{\"a\":\"\xC3\"}");
+    vec_push(no, "{\"a\":\"\xC0\xAF\"}");
+    vec_push(no, "{\"a\":\"\xED\xA0\x80\"}");
+    vec_push(no, "\xEF\xBB\xBF{}");
+    i = 0;
+    while (i < vec_len(no)) {
+        assert_eq(_t2124_strict(vec_get(no, i)), 0, _t_cat("strict: refuses ", vec_get(no, i)));
+        i = i + 1;
+    }
+    # Every byte value inside a string, at every offset of the eight-byte step: only a control, a quote, a backslash and
+    # a byte that is not UTF-8 on its own end or refuse it.
+    var bad = 0;
+    var c = 0;
+    var room = alloc(64);
+    while (c < 256) {
+        var off = 0;
+        while (off < 20) {
+            memcpy(room, "{\"k\":\"", 6);
+            memset(room + 6, 120, 20);
+            memcpy(room + 26, "\"}", 3);
+            store8(room + 6 + off, c);
+            var want = 1;
+            if (c < 32 || c == 34 || c == 92 || c > 127) { want = 0; }
+            if (json_object_strict(room, 28) != want) { bad = bad + 1; }
+            off = off + 1;
+        }
+        c = c + 1;
+    }
+    assert_eq(bad, 0, "strict: every byte value at every offset of a string");
+    return 0;
+}
+
+# `n` levels of `open` and, when `close` is not 0, their closes, inside {"a": ... }.
+fn _t2124_nest(n, open, close) {
+    var b = alloc(n * 2 + 8);
+    memcpy(b, "{\"a\":", 5);
+    memset(b + 5, open, n);
+    if (close == 0) {
+        store8(b + 5 + n, 0);
+        return b;
+    }
+    memset(b + 5 + n, close, n);
+    memcpy(b + 5 + n * 2, "}", 2);
+    return b;
+}
+
+fn _t2124_depth() {
+    test_group("spliced JSON: nesting (2.12.4)");
+    assert_eq(_t2124_strict(_t2124_nest(JSON_SPLICE_DEPTH - 1, 91, 93)), 1, "depth: 10,000 levels, the object's own included");
+    assert_eq(_t2124_strict(_t2124_nest(JSON_SPLICE_DEPTH, 91, 93)), 0, "depth: one more is refused");
+    assert_eq(_t2124_strict(_t2124_nest(4000000, 91, 0)), 0, "depth: a 4 MB bracket bomb is refused, and the stack stands");
+    # The kinds are kept a bit a level: a wrong close is seen at any depth, whatever the bits held before.
+    var kinds = _t2124_nest(300, 91, 93);
+    var bad = 0;
+    var i = 0;
+    while (i < 300) {
+        store8(kinds + 305 + i, 125);
+        if (_t2124_strict(kinds) == 1) { bad = bad + 1; }
+        store8(kinds + 305 + i, 93);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "depth: `}` for `]` at each of 300 levels is refused");
+    assert_eq(_t2124_strict(kinds), 1, "depth: and the right ones are taken");
+    var mixed = "{\"a\":[{\"b\":[[{\"c\":{\"d\":[{}]}}]]}],\"e\":1}";
+    assert_eq(_t2124_strict(mixed), 1, "depth: a comma after a close wants what its own container wants");
+    assert_eq(_t2124_strict("{\"a\":[{\"b\":[]},\"e\":1]}"), 0, "depth: a key in an array, after an object in it");
+    return 0;
+}
+
+# json_splice_args of a cstr.
+fn _t2124_args(sb, s) { return json_splice_args(sb, s, strlen(s)); }
+
+fn _t2124_splice_args() {
+    test_group("spliced JSON: the arguments string (2.12.4)");
+    req_arena_begin();
+    var sb = sb_room_a(req_arena(), 256);
+    str_builder_add_cstr(sb, "x:");
+    var u0 = alloc_used();
+    # Raw string bodies, as they stand between the request's quotes.
+    assert_eq(_t2124_args(sb, "{\\\"p\\\":\\\"a\\\\nb \\u00e9 \\\\\\\"q\\\\\\\"\\\"}"), 1, "args: an object goes in");
+    assert_streq(sb_cstr(sb), "x:{\"p\":\"a\\nb \\u00e9 \\\"q\\\"\"}", "args: ... one layer of escapes off, \\u kept");
+    store64(sb + 8, 2);
+    assert_eq(_t2124_args(sb, "{\\\"p\\\":\\\"half"), 0, "args: a cut one does not");
+    assert_streq(sb_cstr(sb), "x:{}", "args: ... and leaves {} and no byte of its own");
+    store64(sb + 8, 2);
+    assert_eq(_t2124_args(sb, "{\\n  \\\"a\\\": [1,\\t2]\\r\\n}"), 1, "args: an indented object goes in");
+    assert_streq(sb_cstr(sb), "x:{\n  \"a\": [1,\t2]\r\n}", "args: ... its line breaks and tabs real ones (2.12.3: the letters)");
+    store64(sb + 8, 2);
+    assert_eq(_t2124_args(sb, "\\u007b\\u0022a\\u0022:\\u0022b\\\\\\u0022\\u002f\\u0022}"), 1,
+      "args: an encoder that writes quotes as \\u0022 (.NET's default)");
+    assert_streq(sb_cstr(sb), "x:{\"a\":\"b\\\"\\u002f\"}", "args: ... decoded where the object needs it");
+    store64(sb + 8, 2);
+    assert_eq(_t2124_args(sb, "{\\\"a\\\":\\\"x\\ny\\u0001\\\"}"), 1,
+      "args: a raw newline or control byte in a value goes in, as 2.12.3 sent it");
+    assert_streq(sb_cstr(sb), "x:{\"a\":\"x\\ny\\u0001\"}", "args: ... as the escape it came as");
+    store64(sb + 8, 2);
+    var bad = _t2124_args(sb, "{\\\"a\\\":1}\\x") + _t2124_args(sb, "{\\\"a\\\":1}\\")
+    + _t2124_args(sb, "{\\\"a\\\":\\u00e9}") + _t2124_args(sb, "{\\\"a\\\":\\\"\\\\\\u00e9\\\"}")
+    + _t2124_args(sb, "{}\\u12");
+    assert_eq(bad, 0, "args: an escape that is none, a cut one, and one outside a string");
+    assert_streq(sb_cstr(sb), "x:{}{}{}{}{}", "args: ... each {}");
+    assert_eq(alloc_used() - u0, 0, "args: nothing from the heap");
+    # A bomb inside a string: the pass is over its bytes, in the builder's room, whatever its depth.
+    var bomb = _t2124_nest(200000, 91, 0);
+    req_arena_begin();
+    var bsb = sb_room_a(req_arena(), 200064);
+    u0 = alloc_used();
+    var k = 0;
+    while (k < 20) {
+        store64(bsb + 8, 0);
+        json_splice_args(bsb, bomb, strlen(bomb));
+        k = k + 1;
+    }
+    assert_streq(sb_cstr(bsb), "{}", "args: a 200,000-level bomb is {}");
+    assert_eq(alloc_used() - u0, 0, "args: ... twenty times, with nothing from the heap");
+    # Past the builder's room it grows, and every byte is kept.
+    req_arena_begin();
+    var small = str_builder_new_a(req_arena());
+    var after = alloc_via(req_arena(), 64);      # what a write past the builder's own bytes would reach
+    memset(after, 90, 64);
+    var big = alloc(5008);
+    memcpy(big, "{\\\"a\\\":\\\"", 9);
+    memset(big + 9, 120, 4990);
+    memcpy(big + 4999, "\\\"}", 4);
+    assert_eq(_t2124_args(small, big) * 10000 + sb_len(small), 14998, "args: a builder with no room grows");
+    var kept = 0;
+    k = 0;
+    while (k < 64) {
+        if (load8(after + k) == 90) { kept = kept + 1; }
+        k = k + 1;
+    }
+    assert_eq(kept, 64, "args: ... and writes nowhere else");
+    return 0;
+}
+
+fn _t2124_provider_bodies() {
+    test_group("spliced JSON: every provider's body (2.12.4)");
+    splice_warn_begin();
+    _t2124_bodies(_t2124_str("{\"path\":\"a.txt\",\"content\":\"x\\ny \\\"q\\\"\"}"), "{\"path\":\"a.txt\",\"content\":\"x\\ny \\\"q\\\"\"}",
+      "{\"path\":\"a.txt\",\"content\":\"x\\ny \\\"q\\\"\"}", "valid");
+    _t2124_bodies("\"{}\"", "{}", "{}", "an empty object");
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 0, "log: nothing to say of whole objects");
+    _t2124_bodies(_t2124_str("{\"path\": \"a.txt\", \"content\": \"half a fi"), "{}", "{}", "cut at the output ceiling");
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 1, "log: said once");
+    splice_warn_begin();
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 0, "log: the next request says its own");
+    _t2124_bodies(_t2124_str("{\"path\":\"a\"} trailing"), "{}", "{}", "trailing bytes");
+    _t2124_bodies(_t2124_str("{\"path\":\"a\"}{}"), "{}", "{}", "two objects");
+    _t2124_bodies(_t2124_str("{\"a\":1},\"cache\":{\"b\":2"), "{}", "{}", "closes early and adds a field");
+    _t2124_bodies(_t2124_str("{}}]}],\"model\":\"other\",\"x\":[{\"y\":[{\"z\":{"), "{}", "{}", "closes the whole message and adds fields");
+    _t2124_bodies(_t2124_str("[1,2]"), "{}", "{}", "an array");
+    _t2124_bodies(_t2124_str("\"text\""), "{}", "{}", "a string");
+    _t2124_bodies(_t2124_str("42"), "{}", "{}", "a number");
+    _t2124_bodies(_t2124_str("null"), "{}", "{}", "null in a string");
+    _t2124_bodies("\"\"", "{}", "{}", "empty");
+    _t2124_bodies("\"  \"", "{}", "{}", "blank");
+    _t2124_bodies(_t2124_str("{\"a\":\"\\q\"}"), "{}", "{}", "an escape that is none");
+    var deep = _t2124_nest(100, 91, 93);
+    _t2124_bodies(_t2124_str(deep), deep, deep, "100 levels deep");
+    _t2124_bodies(_t2124_str(_t2124_nest(50000, 91, 0)), "{}", "{}", "a bracket bomb");
+    _t2124_bodies(_t2124_str(_t2124_nest(50000, 123, 0)), "{}", "{}", "a brace bomb");
+    # `arguments` that is no string: an object is Ollama's own shape and goes there as it is; Anthropic gets {}, as ever.
+    _t2124_bodies("{\"a\":[1,{\"b\":\"c\"}]}", "{}", "{\"a\":[1,{\"b\":\"c\"}]}", "already an object");
+    splice_warn_begin();
+    _t2124_bodies("[1]", "{}", "{}", "already an array");
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 1, "log: arguments that are neither a string nor an object");
+    splice_warn_begin();
+    _t2124_bodies("null", "{}", "{}", "null");
+    # No `arguments` at all is a call with none, and nothing to log.
+    splice_warn_begin();
+    var none = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}]";
+    var nb = _build_anthropic_body("m", none, strlen(none), 0, 0, 0, 0);
+    assert_eq(_t_has(nb, strlen(nb), "\"name\":\"f\",\"input\":{}}"), 1, "anthropic: no arguments, {}");
+    nb = _build_chat_body_raw("m", none, strlen(none), 0, 0, 0, 1, 0);
+    assert_eq(_t_has(nb, strlen(nb), "\"name\":\"f\",\"arguments\":{}}"), 1, "ollama: no arguments, {}");
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 0, "log: nothing to say of a call with no arguments");
+    return 0;
+}
+
+# An object the request holds as one is checked too: it can only be malformed when the request itself is, and the parser
+# in front (bayan's flat one) does not look inside a nested value.
+fn _t2124_raw_objects() {
+    test_group("spliced JSON: objects taken from the request as they are (2.12.4)");
+    splice_warn_begin();
+    var g = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":{\"a\":tru}}}]}]";
+    var b = _build_chat_body_raw("m", g, strlen(g), 0, 0, 0, 1, 0);
+    assert_eq(_t_has(b, strlen(b), "\"arguments\":{}}"), 1, "ollama: a malformed object is {}");
+    assert_eq(_t2124_parses(b), 1, "ollama: ... and the body parses");
+    var hi = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var good = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{ \"type\" : \"object\" }}}]";
+    splice_warn_begin();
+    assert_streq(_tools_convert(good, strlen(good), "input_schema"),
+      "[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{ \"type\" : \"object\" }}]", "tools: a schema goes out as it came");
+    assert_eq(thread_local_get(SPLICE_WARN_SLOT), 0, "log: nothing to say of it");
+    var bads = vec_new();
+    vec_push(bads, "[{\"function\":{\"name\":\"f\",\"parameters\":{\"type\":object}}}]");
+    vec_push(bads, "[{\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",}}}]");
+    vec_push(bads, "[{\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"obj");
+    vec_push(bads, "[{\"function\":{\"name\":\"f\",\"parameters\":{\"p\":[}]}}}]");
+    var i = 0;
+    while (i < vec_len(bads)) {
+        var t = vec_get(bads, i);
+        splice_warn_begin();
+        b = _build_anthropic_body("m", hi, strlen(hi), t, strlen(t), 0, 0);
+        assert_eq(_t2124_parses(b) * 10 + _t_has(b, strlen(b), "\"input_schema\":{}}]"), 11, _t_cat("anthropic: {} for ", t));
+        b = _build_gemini_body(hi, strlen(hi), t, strlen(t));
+        assert_eq(_t2124_parses(b) * 10 + _t_has(b, strlen(b), "\"parameters\":{}}]"), 11, _t_cat("gemini: {} for ", t));
+        assert_eq(thread_local_get(SPLICE_WARN_SLOT), 1, "log: said once");
+        i = i + 1;
+    }
+    # A model or prompt that is an array or object is text to bayan's pairs; between quotes, its own closed them.
+    var rp = bayan_json_parse(str_from("{\"model\":[\"m\"],\"prompt\":{\"a\":\"b\"},\"pool\":\"p\",\"n\":5}"));
+    assert_eq(_req_is_nested(rp, "model") * 100 + _req_is_nested(rp, "prompt") * 10 + _req_is_nested(rp, "pool"), 110,
+      "request: which values are nested");
+    assert_eq(_req_is_nested(rp, "n") + _req_is_nested(rp, "absent"), 0, "request: a number and an absent key are not");
+    return 0;
+}
+
+# Four threads build bodies at once: from objects in objects, from arrays in arrays (the kinds the checker keeps, a bit a
+# level, are opposite), and from cut ones. Nothing they use is shared.
+var _t2124_wrong = 0;
+fn _t2124_worker(which) {
+    var text = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":1},\"i\":2},\"j\":3},\"k\":4},\"l\":5},\"m\":6},\"n\":7}}";
+    if (which == 1) { text = "{\"a\":[[[[[[[[1],2],3],4],5],6],7],8]}"; }
+    var want = _t_cat("\"input\":", _t_cat(text, "}"));
+    var cut = 0;
+    if (which >= 2) {
+        text = "{\"path\":\"a.txt\",\"content\":\"another's, cut sho";
+        want = "\"input\":{}}";
+        cut = 1;
+    }
+    var m = _t2124_msgs(_t2124_str(text));
+    var ml = strlen(m);
+    var wl = strlen(want);
+    var i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0);
+        if (_cmp_substr(b, strlen(b), want, wl) < 0) { atomic_fetch_add(&_t2124_wrong, 1); }
+        if (thread_local_get(SPLICE_WARN_SLOT) != cut) { atomic_fetch_add(&_t2124_wrong, 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _t2124_threads() {
+    test_group("spliced JSON: threads (2.12.4)");
+    var a = thread_create(&_t2124_worker, 0);
+    var b = thread_create(&_t2124_worker, 1);
+    var c = thread_create(&_t2124_worker, 2);
+    var d = thread_create(&_t2124_worker, 3);
+    thread_join(a);
+    thread_join(b);
+    thread_join(c);
+    thread_join(d);
+    assert_eq(_t2124_wrong, 0, "threads: 20,000 bodies, each its own, and each thread's log line its own");
+    return 0;
 }
 
 fn main() {
@@ -9094,6 +9489,12 @@ fn main() {
     _t2122_plan();
     _t2122_render();
     _t2122_routes();
+    _t2124_strict_grammar();
+    _t2124_depth();
+    _t2124_splice_args();
+    _t2124_provider_bodies();
+    _t2124_raw_objects();
+    _t2124_threads();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

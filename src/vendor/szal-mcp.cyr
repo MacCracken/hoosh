@@ -6202,7 +6202,7 @@ fn _file_write_handler(args, claims) {
 }
 
 # One dir entry json: {name, path, type, [size if file]}. `dir_path` is the parent Str.
-fn _fs_entry(dir_path, name) {
+fn _szal_fs_entry(dir_path, name) {
     var full = path_join(dir_path, name);
     var sb = _fs_stat(str_cstr(full), 1);
     var kind = "file";
@@ -6240,7 +6240,7 @@ fn _fs_collect_dir(dir_path, recursive, max, entries, depth) {
         if (sb != 0) {
             if ((_fs_mode(sb) & 0xF000) == 0x4000) { is_dir = 1; }
         }
-        vec_push(entries, _fs_entry(dir_path, name));
+        vec_push(entries, _szal_fs_entry(dir_path, name));
         if (recursive == 1 && is_dir == 1 && vec_len(entries) < max) {
             _fs_collect_dir(full, 1, max, entries, depth + 1);
         }

@@ -4,7 +4,7 @@ version = "${file:VERSION}"
 description = "AI inference gateway — multi-provider LLM routing, token budgets, caching"
 license = "GPL-3.0-only"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 repository = "https://github.com/MacCracken/hoosh"
 
 [build]
@@ -18,11 +18,15 @@ output = "build/hoosh"
 # sys must precede sigil too: since sigil 3.12.18 (cyrius 6.6.4) its
 # agnosys_uname calls lib/sys.cyr's sys_uname. Without sys the build warns
 # `undefined function 'sys_uname'` and that call compiles to a trap.
-# Since sigil 3.13.3 (cyrius 6.7.18 ships 3.13.15) the fold includes its own
+# Since sigil 3.13.3 (cyrius 6.7.24 ships 3.14.9) the fold includes its own
 # leaves (lib/sys.cyr, lib/bayan.cyr, …) and takes uname_release from
 # lib/sys.cyr, so the old benign `duplicate fn 'uname_release'` is gone. The
 # order above is kept: include-once makes the repeats no-ops.
-stdlib = ["string", "fmt", "alloc", "vec", "str", "io", "fs", "args", "hashmap", "freelist", "bayan", "ct", "keccak", "random", "sys", "sigil", "tagged", "http", "net", "chrono", "syscalls", "process", "atomic", "sync", "thread", "thread_local", "sakshi", "patra", "fnptr", "mmap", "dynlib", "fdlopen", "async", "tls", "sandhi", "assert", "bench", "math"]
+# unicode (2.12.4) is lib/unicode/: src/lib/jsonsplice.cyr's strict UTF-8, and
+# the character classes shabda and shabdakosh read, which their sidecars leave
+# out. Without it `cyrius deps` leaves the tracked files at the last pin's
+# bytes and refuses to re-lock.
+stdlib = ["string", "fmt", "alloc", "vec", "str", "io", "fs", "args", "hashmap", "freelist", "bayan", "ct", "keccak", "random", "sys", "sigil", "tagged", "http", "net", "chrono", "syscalls", "process", "atomic", "sync", "thread", "thread_local", "sakshi", "patra", "fnptr", "mmap", "dynlib", "fdlopen", "async", "tls", "sandhi", "assert", "bench", "math", "unicode"]
 
 # Hardware accelerator detection — consumed as the single-file distlib
 # bundle (cyrius deps vendors dist/ai-hwaccel.cyr → lib/ai-hwaccel.cyr,
@@ -60,45 +64,44 @@ modules = ["dist/cmdit.cyr"]
 # asks: svara's maths and DSP (hisab, goonj, naad), svara, varna (phoneme inventories), shabdakosh (the
 # dictionaries), shabda. src/main.cyr includes them in this order. Their sidecars name the stdlib leaves they need
 # (ganita, result, simd, slice), which `cyrius deps` vendors without a line in [deps].stdlib above.
-# - hisab's manifest declares sakshi 2.5.10 as a git dep. The stdlib snapshot's lib/sakshi.cyr is that version, byte
-#   for byte, so `cyrius deps` keeps it and warns "refusing to overwrite stdlib leaf 'sakshi'"; the warning is benign.
-# - Names (checked 2026-11-11 against hoosh, its vendored bundles, tentib's bundles and the stdlib set): goonj's
-#   `var ERR_NONE = 0` is the one shared name, the same 0 as hoosh's enum member (and majra's alias).
-# - Size: the release build grows by 899 KB (2.97 to 3.87 MB). DCE pads what it drops, so that is the cost whether
-#   or not a svara route is configured.
+# - Names (checked 2026-12-20 against hoosh, its vendored bundles, tentib's bundles and the stdlib set): goonj's
+#   `var ERR_NONE = 0`, the same 0 as hoosh's enum member (and majra's alias). Three of the libraries' functions have
+#   the names of new ones in cyrius 6.7.21's lib/math.cyr and the same arity, so the build warns `duplicate fn` and the
+#   library's wins: hisab's f64_fmod (exact, as the stdlib's is) and f64_copysign, and rosnet's f64_is_finite. Each
+#   answers as the stdlib's does.
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.4.1"
+tag = "3.5.0"
 modules = ["dist/hisab.cyr"]
 
 [deps.goonj]
 git = "https://github.com/MacCracken/goonj.git"
-tag = "2.3.1"
+tag = "2.3.2"
 modules = ["dist/goonj.cyr"]
 
 [deps.naad]
 git = "https://github.com/MacCracken/naad.git"
-tag = "2.3.3"
+tag = "2.3.5"
 modules = ["dist/naad.cyr"]
 
 [deps.svara]
 git = "https://github.com/MacCracken/svara.git"
-tag = "3.6.3"
+tag = "3.14.0"
 modules = ["dist/svara.cyr"]
 
 [deps.varna]
 git = "https://github.com/MacCracken/varna.git"
-tag = "2.5.2"
+tag = "2.6.0"
 modules = ["dist/varna.cyr"]
 
 [deps.shabdakosh]
 git = "https://github.com/MacCracken/shabdakosh.git"
-tag = "3.1.1"
+tag = "3.2.0"
 modules = ["dist/shabdakosh.cyr"]
 
 [deps.shabda]
 git = "https://github.com/MacCracken/shabda.git"
-tag = "3.1.1"
+tag = "3.2.0"
 modules = ["dist/shabda.cyr"]
 
 # MCP protocol core (bote) — JSON-RPC 2.0 registry/dispatcher, powers
@@ -143,5 +146,6 @@ modules = ["dist/shabda.cyr"]
 # `# Requires` block names stdlib leaves hoosh lists above, and `math`, added to [deps].stdlib for it (tentib's bundle
 # included it too, so lib/ already had the file). Its one name in common with hoosh's compile set is the enum member
 # REQ_NONE (= 0 in both szál and ai-hwaccel); szál's scripts/consumer-check.sh allow-lists it and passes against hoosh
-# 2.12.3 (its speech libraries included) and its bote-core 3.8.15. Re-sync with `./scripts/sync-szal.sh <tag>`. Powers
-# src/lib/mcp.cyr's tool groups.
+# 2.12.3 (its speech libraries included) and its bote-core 3.8.15. Since 2.12.4 one private function is renamed as the
+# bundle is vendored (`_fs_entry`, which cyrius 6.7.22's lib/fs.cyr has too, with other parameters). Re-sync with
+# `./scripts/sync-szal.sh <tag>`, which does it. Powers src/lib/mcp.cyr's tool groups.

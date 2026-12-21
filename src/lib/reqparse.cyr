@@ -3,7 +3,7 @@
 # They take bytes and return values: no socket, no global state, no lock. That let the test suite include them
 # for real instead of keeping copies, several of which had drifted (2.9.16 CHANGELOG). handlers.cyr itself needs
 # the whole server and cannot be included in the tests.
-#   - request body fields: _req_reasoning_effort, _req_num_milli, _extract_tools, _json_array_count;
+#   - request body fields: _req_reasoning_effort, _req_num_milli, _req_is_nested, _extract_tools, _json_array_count;
 #   - the response cache's key and the warming body: _cache_key, _warming_body;
 #   - the hardware endpoints' inputs: _hoosh_req_from_str, _hw_blank, _hw_num_byte, _hw_whole_bounded,
 #     _hw_json_whole, and add_devices' sizes, _hw_add_devices (2.9.22);
@@ -65,6 +65,25 @@ fn _req_num_milli(body_ptr, body_len, key, keylen) {
     var v = ip * 1000 + frac;
     if (neg == 1) { return 0 - v; }
     return v;
+}
+
+# 1 when the request's top-level `key` is an array or an object. bayan's pairs hold every value as text, so a caller
+# that writes one between quotes has to ask (2.12.4).
+fn _req_is_nested(pairs, key) {
+    var n = vec_len(pairs);
+    var kl = strlen(key);
+    var i = 0;
+    while (i < n) {
+        var p = vec_get(pairs, i);
+        var k = bayan_json_key(p);
+        if (str_len(k) == kl && memeq(str_data(k), key, kl) == 1) {
+            var kind = bayan_json_pair_kind(p);
+            if (kind == JSON_K_ARRAY || kind == JSON_K_OBJECT) { return 1; }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # The raw top-level "messages":[...] array span of a request body: a 16-byte { ptr, len } in `a`, or 0. 2.11.2: from
