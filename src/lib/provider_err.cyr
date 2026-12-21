@@ -242,8 +242,8 @@ fn _mem_keep_a(a, p, n) {
 # 2.10.3: built in `a`, the request arena on the chat path (reqmem.cyr), in a builder with room for the reply, and
 # returned over the builder's own bytes. Through 2.10.2 the builder grew on the heap and its answer was copied twice:
 # 1.7 KB kept for a short reply.
-fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, tool_calls, cost_micro, provider, finish) {
-    var room = 512 + strlen(model) + strlen(resp_text);
+fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, cread, cwrite, tool_calls, cost_micro, provider, finish) {
+    var room = 612 + strlen(model) + strlen(resp_text);
     if (tool_calls != 0) { room = room + strlen(tool_calls); }
     var sb = sb_room_a(a, room);
     # 2.7.0: a fresh id and created time per completion (see provider_err.cyr).
@@ -273,6 +273,7 @@ fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, tool_calls, cost_mic
     str_builder_add_int(sb, ctok);
     str_builder_add_cstr(sb, ",\"total_tokens\":");
     str_builder_add_int(sb, ptok + ctok);
+    outcome_add_cache_usage(sb, cread, cwrite);
     str_builder_add_cstr(sb, ",\"cost_micro_usd\":");
     str_builder_add_int(sb, cost_micro);
     if (provider != 0) {
@@ -285,8 +286,8 @@ fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, tool_calls, cost_mic
 }
 
 fn _chat_completion_body(model, resp_text, ptok, ctok, tool_calls, cost_micro, provider, finish) {
-    return _chat_completion_body_a(default_alloc(), model, resp_text, ptok, ctok, tool_calls, cost_micro, provider,
-      finish);
+    return _chat_completion_body_a(default_alloc(), model, resp_text, ptok, ctok, 0, 0, tool_calls, cost_micro,
+      provider, finish);
 }
 
 # PER-THREAD state (2.6.8). These four slots used to be process globals, which

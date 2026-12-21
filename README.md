@@ -19,7 +19,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~20,600 lines / 50 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.6 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 2833 assertions, 203 groups, 0 failures |
+| **Tests** | 2922 assertions, 209 groups, 0 failures |
 | **Benchmarks** | 47 operations |
 | **Fuzz targets** | 5 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -59,7 +59,8 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
 | **Data Loss Prevention** | PII/secret scanning (8 built-ins + `[[dlp_pattern]]` custom literals) with privacy-aware routing — Restricted blocked, Confidential forced local (opt-in `[dlp]`) |
-| **Cost tracking** | Per-`(provider, base_url)` accumulation with token and request counts; `GET /v1/costs`, audited reset |
+| **Cost tracking** | Per-`(provider, base_url)` accumulation with token and request counts, cached tokens at their own rate (2.13.0); `GET /v1/costs`, audited reset |
+| **Prompt caching** | A top-level `"cache_control": {"type": "ephemeral"}` asks Anthropic and OpenRouter to keep the prompt; what any provider's cache had is in `usage.prompt_tokens_details` (2.13.0, [ADR 017](docs/decisions/017-prompt-caching-is-the-clients-to-ask-for.md)) |
 | **Observability** | Prometheus `/metrics` (incl. per-provider latency histograms), majra event bus + `GET /v1/events/recent`, W3C `traceparent` propagation, opt-in OpenTelemetry OTLP/JSON span export, HMAC-SHA256 audit chain |
 | **Health checks & failover** | Background prober with a 3-strike circuit breaker; `router_select` routes around unhealthy backends. `GET /v1/health/providers` reports tracked state |
 | **Response caching** | Exact-key LRU cache with TTL expiry + opt-in semantic cache (embedding cosine similarity) + startup warming |
@@ -305,7 +306,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 # Run tests (2134 assertions across 181 groups)
 cyrius test tests/hoosh.tcyr
 
-# Run benchmarks (47 operations)
+# Run benchmarks (48 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 

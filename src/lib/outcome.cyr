@@ -99,6 +99,9 @@ fn outcome_finish_final(f, tools) {
 #   +24 tools                1 once a tool call was forwarded
 #   +32 started              bitmask of Anthropic content-block indices whose tool_use START was forwarded (0..62)
 #   +40 orphans              input_json_delta fragments dropped because their block's start never was
+#   +48 cache reads          of the prompt tokens, those read from the provider's cache (2.13.0), 0 until reported
+#   +56 cache writes         ... and those written to it
+#   +64 1-hour writes        ... of which for an hour, at a higher rate (Anthropic)
 enum OutcomeField {
     OC_PTOK    = 0;
     OC_CTOK    = 8;
@@ -106,7 +109,10 @@ enum OutcomeField {
     OC_TOOLS   = 24;
     OC_STARTED = 32;
     OC_ORPHANS = 40;
-    OC_SIZE    = 48;
+    OC_CREAD   = 48;
+    OC_CWRITE  = 56;
+    OC_CWRITEH = 64;
+    OC_SIZE    = 72;
 }
 
 fn outcome_new() { return outcome_new_a(default_alloc()); }
@@ -122,6 +128,9 @@ fn outcome_new_a(a) {
     store64(st + OC_TOOLS, 0);
     store64(st + OC_STARTED, 0);
     store64(st + OC_ORPHANS, 0);
+    store64(st + OC_CREAD, 0);
+    store64(st + OC_CWRITE, 0);
+    store64(st + OC_CWRITEH, 0);
     return st;
 }
 
@@ -130,6 +139,9 @@ fn outcome_ctok(st) { return load64(st + OC_CTOK); }
 fn outcome_finish(st) { return load64(st + OC_FINISH); }
 fn outcome_tools(st) { return load64(st + OC_TOOLS); }
 fn outcome_orphans(st) { return load64(st + OC_ORPHANS); }
+fn outcome_cread(st) { return load64(st + OC_CREAD); }
+fn outcome_cwrite(st) { return load64(st + OC_CWRITE); }
+fn outcome_cwriteh(st) { return load64(st + OC_CWRITEH); }
 fn outcome_note_tools(st) { store64(st + OC_TOOLS, 1); return 0; }
 
 # 1 when the provider reported both token counts.
@@ -152,13 +164,95 @@ fn _oc_set_if(st, off, n) {
     return 0;
 }
 
+# ── the provider's prompt cache (2.13.0) ──
+#
+# Every provider hoosh forwards to can answer a prompt from a cache of the same beginning, at a fraction of the input
+# rate, and each says so in its own words. hoosh read none of them, so a cached prompt was billed as if it were not, and
+# Anthropic's was not even counted: its input_tokens is what is LEFT after the cache. `prompt_tokens` is the whole
+# prompt here, as OpenAI has it, and the cached part of it is told apart.
+#
+#   Anthropic   cache_read_input_tokens, cache_creation_input_tokens (cache_creation.ephemeral_1h_input_tokens of it)
+#               beside input_tokens, which has neither
+#   OpenAI      prompt_tokens_details.cached_tokens and cache_write_tokens, inside prompt_tokens; xAI, Mistral and
+#               OpenRouter the same
+#   DeepSeek    prompt_cache_hit_tokens, inside prompt_tokens
+#   Gemini      cachedContentTokenCount, inside promptTokenCount
+#
+# Fills out[0] reads, out[8] writes, out[16] writes for an hour; a count the body lacks is -1. `kind`: 0 the OpenAI
+# family, 1 Anthropic, 2 Gemini.
+fn outcome_cache_counts(data, dlen, kind, out) {
+    store64(out + 8, 0 - 1);
+    store64(out + 16, 0 - 1);
+    if (kind == 1) {
+        store64(out, _oc_int(data, dlen, "cache_read_input_tokens", 23));
+        store64(out + 8, _oc_int(data, dlen, "cache_creation_input_tokens", 27));
+        store64(out + 16, _oc_int(data, dlen, "ephemeral_1h_input_tokens", 25));
+        return 0;
+    }
+    if (kind == 2) {
+        store64(out, _oc_int(data, dlen, "cachedContentTokenCount", 23));
+        return 0;
+    }
+    var hit = _oc_int(data, dlen, "cached_tokens", 13);
+    if (hit < 0) { hit = _oc_int(data, dlen, "prompt_cache_hit_tokens", 23); }
+    store64(out, hit);
+    store64(out + 8, _oc_int(data, dlen, "cache_write_tokens", 18));
+    return 0;
+}
+
+# Keep three counts inside the prompt they are part of: they are a provider's numbers, and what is left of the prompt is
+# billed at the full rate, which must not go below nothing.
+fn outcome_cache_clamp(ptok, c) {
+    var r = load64(c);
+    var w = load64(c + 8);
+    var h = load64(c + 16);
+    if (r < 0) { r = 0; }
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    if (r > ptok) { r = ptok; }
+    if (w > ptok - r) { w = ptok - r; }
+    if (h > w) { h = w; }
+    store64(c, r);
+    store64(c + 8, w);
+    store64(c + 16, h);
+    return 0;
+}
+
+fn _oc_cache(st, data, dlen, kind) {
+    var c[24];
+    outcome_cache_counts(data, dlen, kind, &c);
+    _oc_set_if(st, OC_CREAD, load64(&c));
+    _oc_set_if(st, OC_CWRITE, load64(&c + 8));
+    _oc_set_if(st, OC_CWRITEH, load64(&c + 16));
+    return 0;
+}
+
+# The usage object's cache part, for both writers: nothing when nothing was cached, so an answer without it is byte for
+# byte what it was.
+fn outcome_add_cache_usage(sb, cread, cwrite) {
+    if (cread <= 0 && cwrite <= 0) { return 0; }
+    str_builder_add_cstr(sb, ",\"prompt_tokens_details\":{\"cached_tokens\":");
+    str_builder_add_int(sb, cread);
+    str_builder_add_cstr(sb, ",\"cache_write_tokens\":");
+    str_builder_add_int(sb, cwrite);
+    str_builder_add_cstr(sb, "}");
+    return 0;
+}
+
 # One Anthropic stream event. message_start carries the input tokens; message_delta the stop_reason and the
 # CUMULATIVE output tokens (newer API versions repeat the input count there too).
 fn outcome_feed_anthropic(st, data, dlen) {
     var is_start = _oc_has(data, dlen, "\"message_start\"");
     var is_delta = _oc_has(data, dlen, "\"message_delta\"");
     if (is_start == 0 && is_delta == 0) { return 0; }
-    _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "input_tokens", 12));
+    # What is left of the prompt, and the cached parts beside it. A later event may repeat any of them, so the part that
+    # was not cached is worked out from the total before the total is made again.
+    var left = _oc_int(data, dlen, "input_tokens", 12);
+    if (left < 0 && load64(st + OC_PTOK) >= 0) {
+        left = load64(st + OC_PTOK) - load64(st + OC_CREAD) - load64(st + OC_CWRITE);
+    }
+    _oc_cache(st, data, dlen, 1);
+    if (left >= 0) { store64(st + OC_PTOK, left + load64(st + OC_CREAD) + load64(st + OC_CWRITE)); }
     _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "output_tokens", 13));
     if (is_delta == 1) {
         var fw[64];                        # 2.11.2: on the stack (ADR 013), as every word below
@@ -177,6 +271,7 @@ fn outcome_feed_openai(st, data, dlen) {
     if (_json_value_pos(data, dlen, "usage", 5) >= 0) {
         _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "prompt_tokens", 13));
         _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "completion_tokens", 17));
+        _oc_cache(st, data, dlen, 0);
     }
     return 0;
 }
@@ -189,6 +284,7 @@ fn outcome_feed_gemini(st, data, dlen) {
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     if (_json_value_pos(data, dlen, "usageMetadata", 13) >= 0) {
         _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "promptTokenCount", 16));
+        _oc_cache(st, data, dlen, 2);
         var c = _oc_int(data, dlen, "candidatesTokenCount", 20);
         var t = _oc_int(data, dlen, "thoughtsTokenCount", 18);
         if (c >= 0) {
@@ -257,11 +353,11 @@ fn outcome_stop_chunk_a(a, model, finish) {
 # cost and the serving provider ride inside usage exactly as on the buffered response (2.5.12), so a client
 # summing either reconciles with /v1/costs.
 fn outcome_usage_chunk(model, ptok, ctok, cost_micro, provider) {
-    return outcome_usage_chunk_a(default_alloc(), model, ptok, ctok, cost_micro, provider);
+    return outcome_usage_chunk_a(default_alloc(), model, ptok, ctok, 0, 0, cost_micro, provider);
 }
 
-fn outcome_usage_chunk_a(a, model, ptok, ctok, cost_micro, provider) {
-    var sb = sb_room_a(a, 320 + strlen(model));
+fn outcome_usage_chunk_a(a, model, ptok, ctok, cread, cwrite, cost_micro, provider) {
+    var sb = sb_room_a(a, 420 + strlen(model));
     sb_add_chat_head(sb, "chat.completion.chunk");
     str_builder_add_cstr(sb, "\"model\":\"");
     str_builder_add_cstr(sb, model);
@@ -271,6 +367,7 @@ fn outcome_usage_chunk_a(a, model, ptok, ctok, cost_micro, provider) {
     str_builder_add_int(sb, ctok);
     str_builder_add_cstr(sb, ",\"total_tokens\":");
     str_builder_add_int(sb, ptok + ctok);
+    outcome_add_cache_usage(sb, cread, cwrite);
     str_builder_add_cstr(sb, ",\"cost_micro_usd\":");
     str_builder_add_int(sb, cost_micro);
     if (provider != 0) {

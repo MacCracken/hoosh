@@ -425,8 +425,8 @@ fn tnt_utf8_finish(u, sb) {
 # ---- replies ---------------------------------------------------------------------------------------------------
 
 # A buffered reply, as provider_forward's result record: text(0, JSON-escaped) 0(8) ptok(16) ctok(24) tool_calls(32)
-# finish(40), in the request arena. 0 when no model is loaded or it was reloaded mid-reply (retryable: the retry
-# serves the new model); provider_err holds why.
+# finish(40) and no cached tokens (48, 56, 64), in the request arena. 0 when no model is loaded or it was reloaded
+# mid-reply (retryable: the retry serves the new model); provider_err holds why.
 fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     var t0 = clock_now_ns();
     var a = req_arena();
@@ -465,7 +465,7 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     metrics_record_latency(PROV_TENTIB, ms);
     event_inference_completed("tentib", model, ms, plen + n);
     otlp_enqueue_inference_span("tentib", model, ms, plen + n, 1);
-    var result = alloc_via(a, 48);
+    var result = alloc_via(a, FWD_RESULT);
     if (result == 0) { return 0; }
     store64(result, text);
     store64(result + 8, 0);
@@ -473,6 +473,9 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     store64(result + 24, n);
     store64(result + 32, 0);
     store64(result + 40, finish);
+    store64(result + 48, 0);                      # 2.13.0: no prompt cache here
+    store64(result + 56, 0);
+    store64(result + 64, 0);
     return result;
 }
 

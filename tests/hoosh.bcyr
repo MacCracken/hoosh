@@ -728,7 +728,7 @@ fn main() {
     i = 0;
     while (i < 100000) {
         req_arena_begin();
-        _chat_completion_body_a(ra, b_llama3, rb_text, 42, 17, 0, 0, rb_prov, FIN_STOP);
+        _chat_completion_body_a(ra, b_llama3, rb_text, 42, 17, 0, 0, 0, 0, rb_prov, FIN_STOP);
         i = i + 1;
     }
     bench_batch_stop(b, 100000);
@@ -773,6 +773,20 @@ fn main() {
     while (i < 5000) {
         req_arena_begin();
         _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, 0, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+
+    # 2.13.0: the same for a client that asks for the prompt cache: its breakpoints, and the messages as blocks.
+    var js_gen = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    gen_set_cache(js_gen, GEN_CACHE_5M);
+    b = bench_new("anthropic_body_cached_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, js_gen, 0);
         i = i + 1;
     }
     bench_batch_stop(b, 5000);

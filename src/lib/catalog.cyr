@@ -77,7 +77,9 @@ enum CatEntryField {
     CAT_E_REASON    = 104;   # takes reasoning_effort on an OpenAI-compatible API: 1 / 0 / -1 unknown (config)
     CAT_E_TOOLS     = 112;   # 2.10.2: takes tools on the API hoosh calls: 1 / 0 / -1 unknown
     CAT_E_KIND      = 120;   # 2.10.2: CAT_KIND_*, -1 unknown
-    CAT_E_SIZE      = 128;
+    CAT_E_CR_PRICE  = 128;   # 2.13.0: micro-USD per 1K input tokens read from the provider's prompt cache, -1 unknown
+    CAT_E_CW_PRICE  = 136;   # ... and written to it
+    CAT_E_SIZE      = 144;
 }
 
 # What a model is for (2.10.2). `other` says it is neither of the first two: speech, images, moderation.
@@ -105,6 +107,8 @@ fn catalog_entry_new(id, source) {
     store64(e + CAT_E_REASON, 0 - 1);
     store64(e + CAT_E_TOOLS, 0 - 1);
     store64(e + CAT_E_KIND, 0 - 1);
+    store64(e + CAT_E_CR_PRICE, 0 - 1);
+    store64(e + CAT_E_CW_PRICE, 0 - 1);
     return e;
 }
 
@@ -123,6 +127,8 @@ fn cat_e_listed(e) { return load64(e + CAT_E_LISTED); }
 fn cat_e_reason(e) { return load64(e + CAT_E_REASON); }
 fn cat_e_tools(e) { return load64(e + CAT_E_TOOLS); }
 fn cat_e_kind(e) { return load64(e + CAT_E_KIND); }
+fn cat_e_cr_price(e) { return load64(e + CAT_E_CR_PRICE); }
+fn cat_e_cw_price(e) { return load64(e + CAT_E_CW_PRICE); }
 
 # ── copying out of the parse arena ──
 # Provider bodies are parsed into a scratch arena that is reset after every route (see handlers.cyr), so nothing
@@ -433,6 +439,10 @@ fn catalog_parse_openai(a, body, len, out, filter) {
                 var pc = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(pr, "completion"));
                 store64(e + CAT_E_IN_PRICE, catalog_usd_per_token_to_micro_1k(pp));
                 store64(e + CAT_E_OUT_PRICE, catalog_usd_per_token_to_micro_1k(pc));
+                var pcr = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(pr, "input_cache_read"));
+                var pcw = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(pr, "input_cache_write"));
+                store64(e + CAT_E_CR_PRICE, catalog_usd_per_token_to_micro_1k(pcr));
+                store64(e + CAT_E_CW_PRICE, catalog_usd_per_token_to_micro_1k(pcw));
             }
             var caps = bayan_json_v_obj_get_by_cstr(m, "capabilities");
             if (caps != 0) {
@@ -800,6 +810,8 @@ fn catalog_merge(cfg, live) {
     if (cat_e_in_price(cfg) >= 0 && cat_e_out_price(cfg) >= 0) {
         store64(e + CAT_E_IN_PRICE, cat_e_in_price(cfg));
         store64(e + CAT_E_OUT_PRICE, cat_e_out_price(cfg));
+        store64(e + CAT_E_CR_PRICE, cat_e_cr_price(cfg));
+        store64(e + CAT_E_CW_PRICE, cat_e_cw_price(cfg));
     }
     if (cat_e_tier(cfg) >= 0) { store64(e + CAT_E_TIER, cat_e_tier(cfg)); }
     if (cat_e_reason(cfg) >= 0) { store64(e + CAT_E_REASON, cat_e_reason(cfg)); }
@@ -1194,6 +1206,26 @@ fn catalog_req_include_usage(body, len) {
     if (k < 0) { return 0; }
     if (j + k + 4 <= len && memeq(body + j + k, "true", 4) == 1) { return 1; }
     return 0;
+}
+
+# The client asked for its prompt to be cached (2.13.0): a top-level "cache_control": {"type": "ephemeral"}, with "ttl":
+# "1h" for the longer life. That is Anthropic's own field for it, and the one OpenRouter takes on this endpoint. Any
+# other value asks for nothing. A cache write costs more than plain input, so nothing is cached for a client that did
+# not ask.
+fn catalog_req_cache(body, len) {
+    var j = _top_key_value(body, len, "\"cache_control\"", 15);
+    if (j < 0 || j >= len) { return GEN_CACHE_OFF; }
+    if (load8(body + j) != 123) { return GEN_CACHE_OFF; }
+    var e = _json_obj_end(body, len, j);
+    var p = body + j;
+    var n = e - j;
+    var k = _json_value_pos(p, n, "type", 4);
+    if (k < 0 || k + 11 > n) { return GEN_CACHE_OFF; }
+    if (memeq(p + k, "\"ephemeral\"", 11) == 0) { return GEN_CACHE_OFF; }
+    var t = _json_value_pos(p, n, "ttl", 3);
+    if (t < 0) { return GEN_CACHE_5M; }
+    if (t + 4 <= n && memeq(p + t, "\"1h\"", 4) == 1) { return GEN_CACHE_1H; }
+    return GEN_CACHE_5M;
 }
 
 # ── the JSON a catalog entry is written as ──

@@ -36,6 +36,7 @@
 - [ADR-014: In-process ternary inference through tentib](decisions/014-in-process-ternary-inference.md) — a `tentib` route, one model per process, bytes as tokens, reloads, the memory a model keeps; 2.11.1: the shared decode cache, the header peek, same-shape reloads; 2.11.2: the serving-only load
 - [ADR-015: The command line through cmdit](decisions/015-command-line-through-cmdit.md) — cmdit verb dispatch, one parse before setup, usage errors exit 2, what changed for scripts
 - [ADR-016: In-process speech through shabda and svara](decisions/016-in-process-speech-through-svara.md) — a `svara` route for `POST /v1/audio/speech`, svara's sequence render as a stream, one lock never across a write, a route that serves no text, what a request still keeps
+- [ADR-017: Prompt caching is the client's to ask for](decisions/017-prompt-caching-is-the-clients-to-ask-for.md) — a client's `cache_control`, the four breakpoints, the whole prompt in `prompt_tokens`, cached rates
 
 ## Reference
 

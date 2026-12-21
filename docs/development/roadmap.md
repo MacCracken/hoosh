@@ -8,14 +8,15 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.12.5 (cyrius 6.7.24). `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
+**Current**: v2.13.0 (cyrius 6.7.24). A client can ask for a provider's prompt cache, and what was cached is counted
+and priced ([ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)); `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
 and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
 an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
 command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-through-cmdit.md)); a packed ternary
 model is served in process through tentib 1.5.1 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: 2.13.x, accounting and capacity.
+**Next**: the rest of 2.13.x, accounting and capacity.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
 - **2.13.x – 2.15.x minors** each take one theme: they add features or change answers, compatibly. They go in order,
@@ -28,9 +29,6 @@ The bands are a plan, not a promise. Every item was checked against the code and
 
 ## 2.13.x — accounting and capacity
 
-- **Cache tokens.** Anthropic reports `cache_creation_input_tokens` / `cache_read_input_tokens`, OpenAI reports
-  `prompt_tokens_details.cached_tokens`, and every provider prices cached input lower. hoosh counts none of them, so
-  a cached prompt is costed at the full input rate.
 - **`POST /v1/cost/recommend` over the live catalog.**
   - **Today:** `handle_cost_recommend` ranks only exact-model route patterns and skips every pattern that ends in
     `*`. So a gateway whose routes are all `claude-*`-style answers 404 ("no capable exact-model route"), and a
@@ -178,8 +176,8 @@ Each gets a band when its gate opens.
   - **`tool_choice` is read by nothing**, so no provider is sent it, the OpenAI-compatible ones included.
   - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
     `{}` (logged since 2.12.4).
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2833 assertions
-  in one file at 2.12.5).
+- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2922 assertions
+  in one file at 2.13.0).
 - **Threaded hardware detector** *(parked)*.
   - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
     the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching

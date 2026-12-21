@@ -194,7 +194,42 @@ fn _sb_add_openai_extras(sb, route, model, gen, stream) {
     }
     var ok = catalog_reasoning_ok(provider_name(prov), model) | gen_has_fix(gen, GEN_FIX_EFFORT);
     catalog_add_openai_extras(sb, gen_effort_name(gen), ok, usage);
+    # 2.13.0: OpenRouter takes the client's cache_control as it is, for the providers behind it that need asking. OpenAI
+    # and the rest cache by themselves, and are not sent a field they do not know.
+    if (prov == PROV_OPENROUTER && gen_cache(gen) != GEN_CACHE_OFF) {
+        str_builder_add_cstr(sb, ",\"cache_control\":");
+        _sb_add_cache_control(sb, gen_cache(gen));
+    }
     return 0;
+}
+
+fn _sb_add_cache_control(sb, mode) {
+    str_builder_add_cstr(sb, "{\"type\":\"ephemeral\"");
+    if (mode == GEN_CACHE_1H) { str_builder_add_cstr(sb, ",\"ttl\":\"1h\""); }
+    str_builder_add_cstr(sb, "}");
+    return 0;
+}
+
+fn _sb_add_cache_mark(sb, mode) {
+    str_builder_add_cstr(sb, ",\"cache_control\":");
+    return _sb_add_cache_control(sb, mode);
+}
+
+# 1 when a JSON string's text says nothing: Anthropic refuses an empty text block, and one that is only white space.
+fn _json_blank(p, n) {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        if (c == 92 && i + 1 < n) {
+            var e = load8(p + i + 1) & 255;
+            if (e != 110 && e != 114 && e != 116) { return 0; }
+            i = i + 1;
+        } elif (c != 32) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
 }
 
 # ── what OpenAI's own endpoint takes (2.12.5) ──
@@ -691,11 +726,23 @@ fn _tools_convert(tools_raw, tools_len, schema_key) {
 # {role,content} turns pass through unchanged. Objects whose content is not a
 # plain string are left in `messages` rather than dropped. `stream` adds the
 # top-level `"stream":true` flag for the incremental SSE path.
+#
+# 2.13.0: for a client that asked for its prompt to be cached (gen_cache), `system` is one block for each of the
+# client's system messages, with a breakpoint on the first and on the last, and the request has the top-level
+# cache_control that keeps one at the end of the conversation. That is three of the four a request may have. A cache is
+# of everything before its breakpoint, tools first, so the first block's survives a change in a later one, and both
+# survive whatever the conversation does.
 # 2.11.2 (ADR 013): built in `a`, the request arena, with every part appended in place and read in place. Through
 # 2.11.1 a forwarded Anthropic request kept about 1 KB on the heap: three builders and their builds, a str_new copy of
 # every part, and a 16-byte record for every field it looked at (scripts/memory-growth.py --provider anthropic).
 fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_raw, tools_len, gen, cat_e) {
-    var sys_sb = sb_room_a(a, messages_len + 16);
+    var cache = gen_cache(gen);
+    var sys_n = 0;                                # system blocks written, when the prompt is to be cached
+    # The cache is looked for 20 blocks back from a breakpoint and no further, and a round of ten calls is 20 blocks.
+    # The request before this one ended just before the last assistant message, so the fourth breakpoint goes there.
+    var tail = 0;                                 # where the last message's own would go, in msgs_sb
+    var mark = 0;                                 # ...and that of the message before the last assistant one
+    var sys_sb = sb_room_a(a, messages_len + 256);
     var msgs_sb = sb_room_a(a, messages_len + 256);
     str_builder_putc(msgs_sb, '[');
     var has_sys = 0;
@@ -720,7 +767,18 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
         var keep = 1;
         if (_obj_is_system(messages_raw + obj_start, obj_len) == 1) {
             var cf = _json_obj_str_field(messages_raw + obj_start, obj_len, "content", 7);
-            if (cf != 0) {
+            if (cf != 0 && cache != GEN_CACHE_OFF) {
+                keep = 0;
+                if (_json_blank(load64(cf), load64(cf + 8)) == 0) {
+                    # the block before this one is not the last after all, and only the first of them keeps its mark
+                    if (sys_n == 1) { _sb_add_cache_mark(sys_sb, cache); }
+                    if (sys_n > 0) { str_builder_add_cstr(sys_sb, "},"); }
+                    str_builder_add_cstr(sys_sb, "{\"type\":\"text\",\"text\":\"");
+                    sb_add_bytes(sys_sb, load64(cf), load64(cf + 8));
+                    str_builder_add_cstr(sys_sb, "\"");
+                    sys_n = sys_n + 1;
+                }
+            } elif (cf != 0) {
                 if (has_sys == 1) {
                     str_builder_putc(sys_sb, 92);
                     str_builder_putc(sys_sb, 110);
@@ -744,6 +802,23 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
             if (rolef != 0) {
                 if (load64(rolef + 8) == 4) {
                     if (memeq(load64(rolef), "tool", 4) == 1) { is_tool = 1; }
+                    if (cache != GEN_CACHE_OFF && memeq(load64(rolef), "user", 4) == 1) {
+                        var uf = _json_obj_str_field(mp, obj_len, "content", 7);
+                        tail = 0;
+                        if (uf != 0 && _json_blank(load64(uf), load64(uf + 8)) == 0) {
+                            if (first == 0) { str_builder_putc(msgs_sb, ','); }
+                            str_builder_add_cstr(msgs_sb, "{\"role\":\"user\",\"content\":[");
+                            str_builder_add_cstr(msgs_sb, "{\"type\":\"text\",\"text\":\"");
+                            sb_add_bytes(msgs_sb, load64(uf), load64(uf + 8));
+                            str_builder_putc(msgs_sb, '"');
+                            tail = sb_len(msgs_sb);
+                            str_builder_add_cstr(msgs_sb, "}]}");
+                            first = 0;
+                            keep = 0;
+                        }
+                    }
+                } elif (load64(rolef + 8) == 9) {
+                    if (memeq(load64(rolef), "assistant", 9) == 1) { mark = tail; }
                 }
             }
             if (tcspan != 0) {
@@ -805,7 +880,10 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
                     if (tidf != 0) { sb_add_bytes(msgs_sb, load64(tidf), load64(tidf + 8)); }
                     str_builder_add_cstr(msgs_sb, "\",\"content\":\"");
                     if (trc != 0) { sb_add_bytes(msgs_sb, load64(trc), load64(trc + 8)); }
-                    str_builder_add_cstr(msgs_sb, "\"}]}");
+                    str_builder_putc(msgs_sb, '"');
+                    tail = 0;
+                    if (trc != 0 && _json_blank(load64(trc), load64(trc + 8)) == 0) { tail = sb_len(msgs_sb); }
+                    str_builder_add_cstr(msgs_sb, "}]}");
                     first = 0;
                     keep = 0;
                 }
@@ -820,7 +898,7 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
     }
     str_builder_putc(msgs_sb, ']');
 
-    var body = sb_room_a(a, sb_len(msgs_sb) + sb_len(sys_sb) + strlen(model) + tools_len + 512);
+    var body = sb_room_a(a, sb_len(msgs_sb) + sb_len(sys_sb) + strlen(model) + tools_len + 640);
     str_builder_add_cstr(body, "{\"model\":\"");
     str_builder_add_cstr(body, model);
     # 2.5.0 extended thinking: `reasoning_effort` -> Anthropic thinking. 2.8.0: the SHAPE comes from the model's own
@@ -869,13 +947,30 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
     if (stream == 1) {
         str_builder_add_cstr(body, "\"stream\":true,");
     }
+    if (cache != GEN_CACHE_OFF) {
+        str_builder_add_cstr(body, "\"cache_control\":");
+        _sb_add_cache_control(body, cache);
+        str_builder_add_cstr(body, ",");
+    }
+    if (sys_n > 0) {
+        _sb_add_cache_mark(sys_sb, cache);
+        str_builder_add_cstr(body, "\"system\":[");
+        sb_add_bytes(body, load64(sys_sb), sb_len(sys_sb));
+        str_builder_add_cstr(body, "}],");
+    }
     if (has_sys == 1) {
         str_builder_add_cstr(body, "\"system\":\"");
         sb_add_bytes(body, load64(sys_sb), sb_len(sys_sb));
         str_builder_add_cstr(body, "\",");
     }
     str_builder_add_cstr(body, "\"messages\":");
-    sb_add_bytes(body, load64(msgs_sb), sb_len(msgs_sb));
+    if (cache != GEN_CACHE_OFF && mark > 0) {
+        sb_add_bytes(body, load64(msgs_sb), mark);
+        _sb_add_cache_mark(body, cache);
+    } else {
+        mark = 0;
+    }
+    sb_add_bytes(body, load64(msgs_sb) + mark, sb_len(msgs_sb) - mark);
     if (tools_raw != 0 && tools_len > 0) {
         str_builder_add_cstr(body, ",\"tools\":");
         str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "input_schema"));
@@ -917,9 +1012,14 @@ fn anthropic_extract_thinking(resp_body, resp_len) {
 }
 
 # Extract token counts from an Anthropic response usage object.
-# Returns packed: input_tokens * 0x100000000 + output_tokens.
+# Returns packed: the whole prompt * 0x100000000 + output_tokens. 2.13.0: the whole, because input_tokens is what is
+# left after the prompt cache (outcome_cache_counts).
 fn extract_anthropic_tokens(body, blen) {
     var prompt = _json_extract_int(body, blen, "input_tokens", 12);
+    var c[24];
+    outcome_cache_counts(body, blen, 1, &c);
+    if (load64(&c) > 0) { prompt = prompt + load64(&c); }
+    if (load64(&c + 8) > 0) { prompt = prompt + load64(&c + 8); }
     var comp = _json_extract_int(body, blen, "output_tokens", 13);
     return _pack_tokens(prompt, comp);
 }
@@ -1543,6 +1643,10 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     var ctok = tokens % 0x100000000;
     var _fwd_ms = (clock_now_ns() - _fwd_t0) / 1000000;
     metrics_record(ptok, ctok);
+    var _cc[24];
+    outcome_cache_counts(rb, rbl, is_anthropic + is_google * 2, &_cc);
+    outcome_cache_clamp(ptok, &_cc);
+    metrics_record_cache(load64(&_cc), load64(&_cc + 8));
     metrics_record_latency(route_provider(route), _fwd_ms);
     event_inference_completed(provider_name(route_provider(route)), model, _fwd_ms, ptok + ctok);
     otlp_enqueue_inference_span(provider_name(route_provider(route)), model, _fwd_ms, ptok + ctok, 1);
@@ -1587,9 +1691,11 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
                 finish = outcome_finish_openai(_json_extract_str_in(rb, rbl, "finish_reason", 13, &fw, 64));
             } } }
 
-    # Result: text(0) 0(8) ptok(16) ctok(24) tool_calls(32) finish(40) — 2.8.0 grew it by the finish slot.
-    var result = alloc_via(a, 48);
+    # Result: text(0) 0(8) ptok(16) ctok(24) tool_calls(32) finish(40) cache_read(48) cache_write(56) 1-hour writes(64),
+    # FWD_RESULT bytes — 2.8.0 grew it by the finish slot, 2.13.0 by the cached part of ptok.
+    var result = alloc_via(a, FWD_RESULT);
     if (result == 0) { return 0; }
+    memcpy(result + 48, &_cc, 24);
     store64(result, text);
     store64(result + 8, 0);
     store64(result + 16, ptok);

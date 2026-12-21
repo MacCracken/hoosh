@@ -32,6 +32,9 @@ provider's shape, so each body builder and extractor is measured (an http:// rou
 --audit N turns on the audit chain with `max_entries = N` (a small N measures it full, evicting per request), and
 --otlp exports a span per request to the fake, which also answers OTLP's POST /v1/traces.
 
+2.13.0: --prompt-cache asks for the provider's prompt cache in every chat (use it with --provider anthropic), behind a
+system message, and the fake says some of the prompt came from it.
+
 2.12.2: --speech sends POST /v1/audio/speech to a `type = "svara"` route instead of chats, each input --input-bytes
 long (default 60) and different from the last, so shabda converts and svara renders every one (ADR 016).
 
@@ -106,7 +109,9 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         if self.provider == "anthropic":
             self._send({"id": "msg_1", "type": "message", "role": "assistant", "model": req.get("model", "claude"),
                         "content": [{"type": "text", "text": reply}], "stop_reason": "end_turn",
-                        "usage": {"input_tokens": 42, "output_tokens": 17}})
+                        "usage": dict({"input_tokens": 42, "output_tokens": 17},
+                                      **({"cache_read_input_tokens": 900, "cache_creation_input_tokens": 40}
+                                         if req.get("cache_control") else {}))})
             return
         if self.provider == "google":
             self._send({"candidates": [{"content": {"role": "model", "parts": [{"text": reply}]},
@@ -182,7 +187,7 @@ def speech_text(i, nbytes):
 
 
 def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hits=False, audit=0, otlp=False,
-        speech=0):
+        speech=0, prompt_cache=False):
     backend = Server(("127.0.0.1", 0), FakeOllama)
     threading.Thread(target=backend.serve_forever, daemon=True).start()
     probe = Server(("127.0.0.1", 0), FakeOllama)
@@ -222,6 +227,9 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 body = {"model": "llama3", "messages": [{"role": "user", "content": text}]}
                 if stream:
                     body["stream"] = True
+                if prompt_cache:
+                    body["cache_control"] = {"type": "ephemeral"}
+                    body["messages"].insert(0, {"role": "system", "content": "be brief"})
                 req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                              headers={"Content-Type": "application/json"}, method="POST")
                 return urllib.request.urlopen(req, timeout=10).read()
@@ -305,6 +313,7 @@ if __name__ == "__main__":
                     help="the route's type, and the shape the fake answers a chat in (2.11.2)")
     ap.add_argument("--audit", type=int, default=0, help="[audit] on with this max_entries (2.11.2)")
     ap.add_argument("--otlp", action="store_true", help="export a span per request to the fake (2.11.2)")
+    ap.add_argument("--prompt-cache", action="store_true", help="ask for the provider's prompt cache (2.13.0)")
     ap.add_argument("--speech", action="store_true", help="POST /v1/audio/speech to a svara route (2.12.2)")
     ap.add_argument("--input-bytes", type=int, default=60, help="the length of each --speech input")
     args = ap.parse_args()
@@ -320,7 +329,8 @@ if __name__ == "__main__":
         run(args.binary, args.requests, True, cache_max=args.cache_max)
     else:
         run(args.binary, args.requests, False, cache_max=args.cache_max, hits=args.hits, audit=args.audit,
-            otlp=args.otlp)
+            otlp=args.otlp, prompt_cache=args.prompt_cache)
         if not args.hits:
             time.sleep(2)
-            run(args.binary, args.requests, True, cache_max=args.cache_max, audit=args.audit, otlp=args.otlp)
+            run(args.binary, args.requests, True, cache_max=args.cache_max, audit=args.audit, otlp=args.otlp,
+                prompt_cache=args.prompt_cache)

@@ -105,6 +105,11 @@ fn _msg_role_is(p, len, i, want, want_len) {
     return 1;
 }
 
+# 1 when the message at `start` is a tool's result. Its role is its first key: that is what the boundary scan looks for.
+fn _msg_is_result(p, len, start) {
+    return _msg_role_is(p, len, _cmp_ws(p, len, start + 1), "tool", 4);
+}
+
 # Compact a messages array to fit within max_tokens.
 # Returns new (ptr, len) packed in a 16-byte struct,
 # or the original if already fits.
@@ -277,6 +282,18 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     if (_ctx_keep_last <= 0) { floor_from = msg_count - 1; }
     if (floor_from < 0) { floor_from = 0; }
     if (keep_from > floor_from) { keep_from = floor_from; }
+
+    # 2.13.0: never begin with a tool's result. Its call is in the message before it, and Anthropic and OpenAI refuse a
+    # result with no call, so a conversation over its threshold in the middle of a round came back as a 400 about a
+    # request nobody sent (seen on both, 2026-12-21). The results that lost their call go too; when they are all there
+    # is, the call is kept with them.
+    var kt = keep_from;
+    while (kt < msg_count && _msg_is_result(msg_ptr, msg_len, load64(offsets + kt * 8)) == 1) { kt = kt + 1; }
+    if (kt == msg_count) {
+        kt = keep_from;
+        while (kt > 0 && _msg_is_result(msg_ptr, msg_len, load64(offsets + kt * 8)) == 1) { kt = kt - 1; }
+    }
+    keep_from = kt;
 
     # Build compacted array: [system_msg, ...recent_msgs]. It is never longer than the array it compacts, so a
     # builder with that much room in `a` never grows (sb_room_a), and each message is appended in place.

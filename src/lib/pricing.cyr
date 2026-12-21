@@ -12,28 +12,44 @@ var _pricing_tbl = 0;
 var _pricing_n = 0;
 var _pricing_ix = 0;     # 2.9.25: keyindex.cyr's index over the table, published last by _pricing_init
 
-# Entry: key(0) in(8) out(16) long_threshold(24) long_in(32) long_out(40) — 48 bytes. A long-context tier
-# (2.8.0) applies when a request's input exceeds long_threshold tokens; 0 = the model has one flat rate.
+# Entry: key(0) in(8) out(16) long_threshold(24) long_in(32) long_out(40) cache_read(48) cache_write(56) — 64 bytes. A
+# long-context tier (2.8.0) applies when a request's input exceeds long_threshold tokens; 0 = the model has one flat
+# rate. The cache rates (2.13.0) are thousandths of the input rate in force, so one pair serves both tiers: every
+# provider scales them together. 1000 is the full rate, which is what a model nobody published one for is billed: a cost
+# hoosh reports may be too high, and never too low.
+var PRICING_ROW = 64;
+
 fn _pricing_add(arr, idx, key, in_s, out_s) {
-    var e = arr + idx * 48;
+    var e = arr + idx * PRICING_ROW;
     store64(e, key);
     store64(e + 8, in_s);
     store64(e + 16, out_s);
     store64(e + 24, 0);
     store64(e + 32, 0);
     store64(e + 40, 0);
+    store64(e + 48, 1000);
+    store64(e + 56, 1000);
+    return 0;
+}
+
+fn _pricing_cache(arr, from, to, read_pm, write_pm) {
+    while (from <= to) {
+        store64(arr + from * PRICING_ROW + 48, read_pm);
+        store64(arr + from * PRICING_ROW + 56, write_pm);
+        from = from + 1;
+    }
     return 0;
 }
 
 fn _pricing_tier(arr, idx, threshold, in_s, out_s) {
-    var e = arr + idx * 48;
+    var e = arr + idx * PRICING_ROW;
     store64(e + 24, threshold);
     store64(e + 32, in_s);
     store64(e + 40, out_s);
     return 0;
 }
 
-var _PRICING_CAP = 81;
+var _PRICING_CAP = 91;
 
 # Built-in pricing table (model id -> input/output $/M x1000). Built once. Returns the table's index.
 #
@@ -45,7 +61,7 @@ var _PRICING_CAP = 81;
 fn _pricing_init() {
     var have = _pricing_ix;
     if (have != 0) { return have; }
-    var arr = alloc(_PRICING_CAP * 48);
+    var arr = alloc(_PRICING_CAP * PRICING_ROW);
     # Anthropic — 2.8.0, Anthropic's published first-party rates (cached 2026-10-06). The 2.7.1 table had one
     # `claude-opus-4` row at $15/$75, which the longest-prefix match applied to EVERY Opus 4.x: Opus 4.5-4.8 cost
     # $5/$25 and were billed at three times that. Claude 5.x models matched no row and fell to the provider
@@ -88,14 +104,14 @@ fn _pricing_init() {
     _pricing_tier(arr, 21, 272000, 4000, 15000);
     _pricing_add(arr, 22, "gpt-6-luna", 100, 500);
     _pricing_tier(arr, 22, 272000, 200, 750);
-    _pricing_add(arr, 23, "gpt-5.6-sol", 4000, 20000);
-    _pricing_tier(arr, 23, 272000, 8000, 30000);
+    _pricing_add(arr, 23, "gpt-5.6-sol", 5000, 30000);
+    _pricing_tier(arr, 23, 272000, 10000, 45000);
     _pricing_add(arr, 24, "gpt-5.6-terra", 2000, 12000);
     _pricing_tier(arr, 24, 272000, 4000, 18000);
     _pricing_add(arr, 25, "gpt-5.6-luna", 200, 1200);
     _pricing_tier(arr, 25, 272000, 400, 1800);
-    _pricing_add(arr, 26, "gpt-5.6", 4000, 20000);
-    _pricing_tier(arr, 26, 272000, 8000, 30000);
+    _pricing_add(arr, 26, "gpt-5.6", 5000, 30000);
+    _pricing_tier(arr, 26, 272000, 10000, 45000);
     _pricing_add(arr, 27, "gpt-5.5", 5000, 30000);
     _pricing_tier(arr, 27, 272000, 10000, 45000);
     _pricing_add(arr, 28, "gpt-5.4", 2500, 15000);
@@ -165,8 +181,46 @@ fn _pricing_init() {
     _pricing_add(arr, 78, "qwen/qwen3.8-27b", 800, 4000);
     _pricing_add(arr, 79, "llama-3.3-70b", 590, 790);
     _pricing_add(arr, 80, "llama-3.1-8b", 50, 80);
+    # 2.13.0, from the same pages on 2026-12-21: models since, and what a cached prompt costs. Without its row Claude
+    # Fable 5.2 was billed at Fable 5's rate, and GPT-6.2 and 6.3 at the provider's guess.
+    _pricing_add(arr, 81, "claude-fable-5-2", 8000, 40000);
+    _pricing_add(arr, 82, "claude-mythos-5-2", 8000, 40000);
+    _pricing_add(arr, 83, "gpt-6.3-astra", 8000, 40000);
+    _pricing_tier(arr, 83, 272000, 16000, 60000);
+    _pricing_add(arr, 84, "gpt-6.2-astra", 8000, 40000);
+    _pricing_tier(arr, 84, 272000, 16000, 60000);
+    _pricing_add(arr, 85, "gpt-6.2-sol", 2000, 10000);
+    _pricing_tier(arr, 85, 272000, 4000, 15000);
+    _pricing_add(arr, 86, "gpt-6.1-terra", 1000, 5000);
+    _pricing_tier(arr, 86, 272000, 2000, 7500);
+    _pricing_add(arr, 87, "gemini-4-carbon", 4000, 20000);
+    _pricing_add(arr, 88, "gemini-4-neon", 3000, 15000);
+    _pricing_add(arr, 89, "gemini-4-hydrogen", 1500, 7500);
+    _pricing_add(arr, 90, "gemini-helium", 1500, 7500);
+    # Cache rates, read and write, in thousandths of input. Anthropic bills a write 1.25 times (twice for an hour,
+    # estimate_cost_cached), OpenAI the same from GPT-5.6 on and nothing extra before it; the others write for nothing.
+    # A model whose page gives no cached rate (the o-series, Mistral, Groq, older Grok) stays at the full one.
+    _pricing_cache(arr, 0, 18, 100, 1250);         # Claude
+    _pricing_cache(arr, 0, 0, 25, 1250);           # Fable 5.1
+    _pricing_cache(arr, 2, 2, 25, 1250);           # Mythos 5.1
+    _pricing_cache(arr, 81, 82, 25, 1250);         # Fable 5.2, Mythos 5.2
+    _pricing_cache(arr, 4, 4, 50, 1250);           # Opus 5.5
+    _pricing_cache(arr, 12, 12, 50, 1250);         # Sonnet 5.5
+    _pricing_cache(arr, 19, 26, 100, 1250);        # GPT-6 and 5.6
+    _pricing_cache(arr, 20, 20, 50, 1250);         # GPT-6.1 Sol
+    _pricing_cache(arr, 83, 86, 50, 1250);         # GPT-6.3 and 6.2 Astra, 6.2 Sol, 6.1 Terra
+    _pricing_cache(arr, 27, 34, 100, 1000);        # GPT-5.5 to 5
+    _pricing_cache(arr, 35, 37, 250, 1000);        # GPT-4.1
+    _pricing_cache(arr, 38, 39, 500, 1000);        # GPT-4o
+    _pricing_cache(arr, 44, 54, 100, 1000);        # Gemini 2.5 and 3
+    _pricing_cache(arr, 87, 90, 50, 1000);         # Gemini 4
+    _pricing_cache(arr, 55, 56, 250, 1000);        # Grok 4.7, 4.6
+    _pricing_cache(arr, 57, 57, 150, 1000);        # Grok 4.5
+    _pricing_cache(arr, 58, 59, 160, 1000);        # Grok 4.3, 4.20
+    _pricing_cache(arr, 66, 66, 20, 1000);         # DeepSeek Flash
+    _pricing_cache(arr, 67, 67, 34, 1000);         # DeepSeek V4 Pro: $0.044 of $1.32
     # 2.9.25: n before the table and the index last, so a worker that sees the index sees a whole table.
-    var ix = keyidx_rows(arr, _PRICING_CAP, 48);
+    var ix = keyidx_rows(arr, _PRICING_CAP, PRICING_ROW);
     _pricing_n = _PRICING_CAP;
     _pricing_tbl = arr;
     _pricing_ix = ix;
@@ -261,6 +315,16 @@ fn pricing_lookup(model, prov, out) {
 # operator's price, else the provider's, else the table's, else the provider-level guess; the table's
 # long-context tier applies unless an operator block names the model. Local providers are free.
 fn estimate_cost_micro(model, prov, in_tok, out_tok) {
+    return estimate_cost_cached(model, prov, in_tok, 0, 0, 0, out_tok);
+}
+
+# The same with the cached part of the input told apart (2.13.0): `cread` tokens of in_tok came from the provider's
+# prompt cache, `cwrite` were written to it, `cwriteh` of those for an hour. The rates are the provider's own when its
+# list has them (OpenRouter), else thousandths of the input rate in force: the table row's, and for a Claude model with
+# no row Anthropic's usual ones. A tier's threshold is the whole prompt, cached or not.
+fn estimate_cost_cached(model, prov, in_tok, cread, cwrite, cwriteh, out_tok) {
+    var rd = 0 - 1;                  # an absolute rate, when the provider's list gave one
+    var wr = 0 - 1;
     if (provider_is_local(prov) == 1) { return 0; }
     var fb[16];
     var in_s = 0 - 1;
@@ -270,6 +334,7 @@ fn estimate_cost_micro(model, prov, in_tok, out_tok) {
         if (cat_e_in_price(ce) >= 0 && cat_e_out_price(ce) >= 0) {
             in_s = cat_e_in_price(ce);
             out_s = cat_e_out_price(ce);
+            rd = cat_e_cr_price(ce);
         }
     }
     if (in_s < 0) {
@@ -278,6 +343,8 @@ fn estimate_cost_micro(model, prov, in_tok, out_tok) {
             if (cat_e_in_price(le) >= 0 && cat_e_out_price(le) >= 0) {
                 in_s = cat_e_in_price(le);
                 out_s = cat_e_out_price(le);
+                rd = cat_e_cr_price(le);
+                wr = cat_e_cw_price(le);
             }
         }
     }
@@ -298,7 +365,23 @@ fn estimate_cost_micro(model, prov, in_tok, out_tok) {
             out_s = load64(row + 40);
         }
     }
-    return in_tok * in_s / 1000 + out_tok * out_s / 1000;
+    if (cread + cwrite <= 0) { return in_tok * in_s / 1000 + out_tok * out_s / 1000; }
+    var rpm = 1000;
+    var wpm = 1000;
+    if (row != 0) {
+        rpm = load64(row + 48);
+        wpm = load64(row + 56);
+    } elif (prov == PROV_ANTHROPIC) {
+        rpm = 100;
+        wpm = 1250;
+    }
+    var hpm = wpm;
+    if (prov == PROV_ANTHROPIC) { hpm = 2000; }
+    var read = cread * rpm * in_s / 1000;
+    if (rd >= 0) { read = cread * rd; }
+    var write = ((cwrite - cwriteh) * wpm + cwriteh * hpm) * in_s / 1000;
+    if (wr >= 0) { write = cwrite * wr; }
+    return ((in_tok - cread - cwrite) * in_s + read + write) / 1000 + out_tok * out_s / 1000;
 }
 
 # ================================================================
@@ -318,17 +401,19 @@ fn estimate_cost_micro(model, prov, in_tok, out_tok) {
 # pointer compares next to a network forward.
 #
 # Record: provider(0) base_url(8) in_tokens(16) out_tokens(24)
-#         cost_micro(32) requests(40)  — 48 bytes.
+#         cost_micro(32) requests(40) cache_read(48) cache_write(56) — 64 bytes (2.13.0: the last two, of in_tokens).
 var _cost_records = 0;
 
 fn _cost_record_new(prov, base_url) {
-    var r = alloc(48);
+    var r = alloc(64);
     store64(r, prov);
     store64(r + 8, base_url);
     store64(r + 16, 0);
     store64(r + 24, 0);
     store64(r + 32, 0);
     store64(r + 40, 0);
+    store64(r + 48, 0);
+    store64(r + 56, 0);
     return r;
 }
 
@@ -361,8 +446,14 @@ fn _cost_find(prov, base_url) {
 # per-response costs reconciles with /v1/costs exactly, and cannot drift if the
 # pricing table ever changes between the two calls.
 fn cost_record(prov, base_url, in_tok, out_tok, model) {
+    return cost_record_cached(prov, base_url, in_tok, 0, 0, 0, out_tok, model);
+}
+
+fn cost_record_cached(prov, base_url, in_tok, cread, cwrite, cwriteh, out_tok, model) {
     var r = _cost_find(prov, base_url);
-    var cost_micro = estimate_cost_micro(model, prov, in_tok, out_tok);
+    var cost_micro = estimate_cost_cached(model, prov, in_tok, cread, cwrite, cwriteh, out_tok);
+    store64(r + 48, load64(r + 48) + cread);
+    store64(r + 56, load64(r + 56) + cwrite);
     store64(r + 16, load64(r + 16) + in_tok);
     store64(r + 24, load64(r + 24) + out_tok);
     store64(r + 32, load64(r + 32) + cost_micro);

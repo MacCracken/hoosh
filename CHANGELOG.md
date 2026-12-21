@@ -5,6 +5,60 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.13.0] — 2026-12-21
+
+**Prompt caching: a client can ask for it, and hoosh counts it.** An agent sends the same front with every request, and
+a provider that has read it before charges a tenth or less for it. Anthropic does that only when asked, which a client
+could not do through hoosh, and what OpenAI, Gemini and the others cache by themselves was billed at the full rate.
+[ADR 017](docs/decisions/017-prompt-caching-is-the-clients-to-ask-for.md). Also: a conversation too long for its model
+no longer loses a tool call and keeps the result.
+
+**2922 assertions** in 209 groups. All gates are clean: fmt, lint, vet, deny, coverage (566/971, 58%), the security scan,
+the five fuzz targets, the shutdown smoke test and the wire smoke test (153 checks, 11 of them new). The x86_64, aarch64
+and AGNOS builds compile, the suite passes on aarch64 under qemu, and a thoth turn ran through this hoosh on AGNOS
+1.58.0. The change was broken on purpose in 17
+ways, and a test fails for each.
+
+⚠ **Not checked on the real API.** The shapes are the providers' published ones, and the stub refuses what their pages
+say is refused. A real Claude has not answered yet.
+
+⚠ **What changes on the wire.**
+- **From a client:** a top-level `"cache_control": {"type": "ephemeral"}`, with `"ttl": "1h"` for the longer life, now
+  means something. It was ignored.
+- **To a client:** `prompt_tokens` is the whole prompt on every route. For a cached prompt Anthropic reports only what is
+  left of it. `usage.prompt_tokens_details` has `cached_tokens` and `cache_write_tokens` when something was cached, and
+  is absent otherwise. `cost_micro_usd` is lower for a cached prompt.
+- **To Anthropic and OpenRouter:** nothing, for a client that does not ask.
+
+### Added
+
+- **Asking for the cache.** hoosh places Anthropic's four breakpoints: the first and the last system message, the message
+  before the last assistant one, where the client's previous request ended, and the end. The third matters in a round of
+  ten calls or more, because Anthropic looks back 20 blocks and no further. OpenRouter is sent the field as it came.
+- **Counting it**, in each provider's words, streamed and buffered: `usage.prompt_tokens_details` to the client;
+  `total_cached_tokens`, `total_cache_write_tokens` and each record's `cached_input_tokens` and `cache_write_tokens` in
+  `GET /v1/costs`; `hoosh_tokens_cached_total{op="read"|"write"}` in `/metrics`.
+- **Costing it** at each provider's published rate: a tenth to a fortieth of the input rate for Claude, with writes at
+  1.25 times (twice for an hour); a tenth to a half for OpenAI, with writes at 1.25 from GPT-5.6 on. A model whose cached
+  rate is not published is billed in full. `[[models]] cached_input_per_mtok` sets an operator's own.
+- `wire-smoke.py`'s `cache`: a stub that keeps a cache by Anthropic's rules. `memory-growth.py --prompt-cache`.
+
+### Fixed
+
+- **A result without its call** (`compact.cyr`). Past 80 % of a model's window hoosh leaves out the oldest messages, and
+  what it kept could begin with a tool's result whose call was gone. Anthropic and OpenAI both answer 400 to that. The
+  results go with their call now, or the call stays with them.
+- **Prices**, read again from the providers' pages on 2026-12-21. GPT-5.6 Sol was billed at $4 and $20 a million, and it
+  is $5 and $30. Claude Fable 5.2 was billed as Fable 5, and GPT-6.2, GPT-6.3 and Gemini 4 at a guess for their
+  provider; each has its row.
+
+### Benchmarks
+
+The machine was busy with other work throughout (load average 14 to 18 on 16 threads), so this run's rows are about twice
+2.12.5's, and 2.12.5's own code, measured beside it, is as slow. Run alternately, three times each, the two are within
+noise but for `cost_record_local_free`, 36 to 43 ns: a record has two more numbers. `anthropic_body_cached_4k`, new, takes
+what `anthropic_body_tool_call_4k` does. A request that asks for the cache keeps no more memory than one that does not.
+
 ## [2.12.5] — 2026-12-20
 
 **OpenAI's current models answer again.** Everything after gpt-4.1 refused what hoosh sent: `max_tokens` by name, tools

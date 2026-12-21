@@ -58,6 +58,21 @@ Citations for the specifications and algorithms hoosh implements, by the module 
   Anderson's *Bit Twiddling Hacks* (*Determine if a word has a zero byte*, *… a byte less than n*).
   <https://graphics.stanford.edu/~seander/bithacks.html>
 
+## Prompt caching — `src/lib/outcome.cyr`, `src/lib/pricing.cyr`, `src/lib/provider.cyr`
+
+- **Anthropic**, *Prompt caching* (read 2026-12-21): the top-level `cache_control`, four breakpoints, the look back of 20
+  blocks, the order tools, system, messages, what a write and a read cost, and that `input_tokens` is what is left after
+  the cache. <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+- **OpenAI**, *Prompt caching* and *Pricing* (2026-12-21): `prompt_tokens_details.cached_tokens` and
+  `cache_write_tokens`, writes billed from GPT-5.6 on. <https://developers.openai.com/api/docs/guides/prompt-caching>, <https://developers.openai.com/api/docs/pricing>
+- **Google**, *Context caching* and *Pricing* (2026-12-21): implicit caching and `cachedContentTokenCount`.
+  <https://aistudio.google.com/docs/caching>, <https://aistudio.google.com/docs/pricing>
+- **DeepSeek**, *Pricing* (2026-12-21): cache-hit rates. <https://api-docs.deepseek.com/quick_start/pricing>
+- **xAI**, *Models* (2026-12-21): cached input rates. <https://docs.grok.com/docs/models>
+- **Mistral**, *Prompt caching* (2026-12-21): it caches; the page gives no rate. <https://docs.mistral.ai/capabilities/prompt_caching>
+- **OpenRouter**, *Prompt caching* and `GET /api/v1/models`: the same top-level field, and `pricing.input_cache_read` and
+  `input_cache_write` for each model. <https://openrouter.ai/docs/features/prompt-caching>
+
 ## Speech — `src/lib/svara_local.cyr`
 
 - **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and

@@ -590,6 +590,10 @@ fn handle_costs(cfd) {
     str_builder_add_int(sb, _met_prompt_tokens);
     str_builder_add_cstr(sb, ",\"total_completion_tokens\":");
     str_builder_add_int(sb, _met_comp_tokens);
+    str_builder_add_cstr(sb, ",\"total_cached_tokens\":");           # 2.13.0: of the prompt tokens
+    str_builder_add_int(sb, _met_cache_read);
+    str_builder_add_cstr(sb, ",\"total_cache_write_tokens\":");
+    str_builder_add_int(sb, _met_cache_write);
     str_builder_add_cstr(sb, ",\"total_cost_micro_usd\":");
     str_builder_add_int(sb, total_micro);
     str_builder_add_cstr(sb, ",\"total_cost_usd\":\"");
@@ -613,6 +617,10 @@ fn handle_costs(cfd) {
         }
         str_builder_add_cstr(sb, ",\"total_input_tokens\":");
         str_builder_add_int(sb, load64(rec + 16));
+        str_builder_add_cstr(sb, ",\"cached_input_tokens\":");
+        str_builder_add_int(sb, load64(rec + 48));
+        str_builder_add_cstr(sb, ",\"cache_write_tokens\":");
+        str_builder_add_int(sb, load64(rec + 56));
         str_builder_add_cstr(sb, ",\"total_output_tokens\":");
         str_builder_add_int(sb, load64(rec + 24));
         str_builder_add_cstr(sb, ",\"request_count\":");
@@ -1697,26 +1705,34 @@ fn _stream_meter(route, model, bpool, est_tokens, st, gen, served) {
     var real = outcome_has_usage(st);
     var ptok = outcome_ptok(st);
     var ctok = outcome_ctok(st);
+    if (real == 1) { outcome_cache_clamp(ptok, st + OC_CREAD); }     # 2.13.0: three counts in a row, inside ptok
     var cost = 0;
     mutex_lock(_chat_lock);
     if (served == 0) {
         if (bpool != 0) { pool_commit(bpool, est_tokens, 0); }
     } elif (real == 1) {
         if (bpool != 0) { pool_commit(bpool, est_tokens, ptok + ctok); }
-        cost = cost_record(route_provider(route), route_base_url(route), ptok, ctok, model);
+        cost = cost_record_cached(route_provider(route), route_base_url(route), ptok, outcome_cread(st),
+          outcome_cwrite(st), outcome_cwriteh(st), ctok, model);
     } else {
         if (bpool != 0) { pool_commit(bpool, est_tokens, est_tokens); }
         cost_record(route_provider(route), route_base_url(route), 0, est_tokens, model);
     }
     mutex_unlock(_chat_lock);
     if (served == 1) {
-        if (real == 1) { metrics_record(ptok, ctok); } else { metrics_record(0, est_tokens); }
+        if (real == 1) {
+            metrics_record(ptok, ctok);
+            metrics_record_cache(outcome_cread(st), outcome_cwrite(st));
+        } else {
+            metrics_record(0, est_tokens);
+        }
     }
     if (outcome_orphans(st) > 0) {
         hlog_warn("chat stream: dropped tool-argument fragments whose call never started (no id/name reached hoosh)");
     }
     if (real == 1 && gen_usage(gen) == 1) {
-        return outcome_usage_chunk_a(req_arena(), model, ptok, ctok, cost, provider_name(route_provider(route)));
+        return outcome_usage_chunk_a(req_arena(), model, ptok, ctok, outcome_cread(st), outcome_cwrite(st), cost,
+          provider_name(route_provider(route)));
     }
     return 0;
 }
@@ -1811,6 +1827,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
                     # 2.8.0: the buffered answer's own counts and finish reason stand for the stream's.
                     store64(oc + OC_PTOK, load64(rresult + 16));
                     store64(oc + OC_CTOK, load64(rresult + 24));
+                    memcpy(oc + OC_CREAD, rresult + 48, 24);
                     if (load64(rresult + 40) != FIN_NONE) { store64(oc + OC_FINISH, load64(rresult + 40)); }
                 } else {
                     served = 0;
@@ -2312,6 +2329,7 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     var gopts = genopts_new_a(a, catalog_req_effort(body_ptr, body_len, eff_word), g_maxt, g_temp, g_topp);
     gen_set_effort_name(gopts, load64(eff_word));        # 2.8.0: verbatim to OpenAI-compatible reasoning models
     gen_set_usage(gopts, catalog_req_include_usage(body_ptr, body_len));   # 2.8.0: the final usage chunk on a stream
+    gen_set_cache(gopts, catalog_req_cache(body_ptr, body_len));           # 2.13.0: the provider's prompt cache
     store64(out + 104, gopts);
     # 2.12.5: what OpenAI's own endpoint takes of this model, before anything is reserved or sent.
     var tools = _extract_tools_a(a, body_ptr, body_len);
@@ -2486,8 +2504,10 @@ fn _chat_assemble(prep, result) {
     # merely ought to agree. A consumer summing per-response costs reconciles
     # with /v1/costs by construction.
     var route_prov = route_provider(route);
-    var resp_cost_micro = cost_record(route_prov, route_base_url(route),
-      resp_ptok, resp_ctok, model_cstr);
+    var resp_cread = load64(result + 48);           # 2.13.0
+    var resp_cwrite = load64(result + 56);
+    var resp_cost_micro = cost_record_cached(route_prov, route_base_url(route),
+      resp_ptok, resp_cread, resp_cwrite, load64(result + 64), resp_ctok, model_cstr);
 
     if (_audit_chain != 0) {
         audit_record(_audit_chain, "inference.request",
@@ -2499,7 +2519,8 @@ fn _chat_assemble(prep, result) {
     # thread's next job, and _chat_produce copies a batch item's out.
     var a = req_arena();
     var body = _chat_completion_body_a(a, model_cstr, resp_text, resp_ptok,
-      resp_ctok, resp_tool_calls, resp_cost_micro, provider_name(route_prov), load64(result + 40));
+      resp_ctok, resp_cread, resp_cwrite, resp_tool_calls, resp_cost_micro, provider_name(route_prov),
+      load64(result + 40));
     var body_cstr = str_data(body);
     var body_clen = str_len(body);
     # ADR 013's boundary: the cache keeps its key and its value, and the semantic index the key, so they are copied

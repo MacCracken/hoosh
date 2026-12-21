@@ -9,17 +9,17 @@
 
 | | |
 |---|---|
-| **Version** | **2.12.5**: OpenAI's current models are sent what they take (cap name, effort, tools, output ceiling), checked on the real API 2026-12-20 |
+| **Version** | **2.13.0**: a client can ask for a provider's prompt cache, and what was cached is counted and priced; not yet checked on the real API |
 | **Toolchain** | Cyrius pin **6.7.24** (`cyrius.cyml`); `ai-hwaccel` **2.5.6**; `tentib` **1.5.1** (since 2.11.2; brings `rosnet` 1.4.1 and `tyche` 1.2.2); `cmdit` **1.5.1** (since 2.12.0); speech since 2.12.2, at 2.12.4's tags: `shabda` **3.2.0**, `shabdakosh` **3.2.0**, `varna` **2.6.0**, `svara` **3.14.0**, `hisab` **3.5.0**, `naad` **2.3.5**, `goonj` **2.3.2**; vendored `bote-core` **3.8.15** (since 2.10.1), `majra` **2.13.0**, `szal-mcp` **2.3.3** (since 2.12.3, on AGNOS too; one private function renamed on the way in since 2.12.4); all of them the latest tag on 2026-12-20 |
 | **Binary** (x86_64 static ELF) | ~2.6 MB under `CYRIUS_DCE=1` (the release build; 3.9 MB in 2.12.3, before cyrius 6.7.21's dead-code elimination) |
-| **Source** | ~20,600 lines / 50 files (`src/main.cyr` + 49 `src/lib/*.cyr`) + 3 vendored distlib bundles |
-| **Tests** | 2833 assertions, 203 groups (`tests/hoosh.tcyr`); 43 of 49 `src/lib` modules are included for real (`scripts/coverage.sh` lists them); no copies of `src/` code remain; `scripts/wire-smoke.py` reads a real gateway as a strict client does (142 checks); `scripts/memory-growth.py` measures what each path and keeper keeps per request (`--speech` since 2.12.2) |
-| **Benchmarks** | 47 (`tests/hoosh.bcyr`, on the real `src/` code since 2.9.24; two live-catalog rows since 2.9.25, `cache_insert_full` since 2.10.0, the listings and `provider_err_set` since 2.10.2, the trace context, the request arena's builders, a stream chunk and a built event since 2.10.3, a tentib reply, load and unchanged reload since 2.11.0, a 22-token reply and a same-shape load since 2.11.1, a whole command-line parse since 2.12.0, a szál tool call since 2.12.1, a speech plan and render since 2.12.2, a body with a 4 KB tool call and its splice since 2.12.4); CSV history + `benchmarks.md` (release gate) |
+| **Source** | ~21,000 lines / 50 files (`src/main.cyr` + 49 `src/lib/*.cyr`) + 3 vendored distlib bundles |
+| **Tests** | 2922 assertions, 209 groups (`tests/hoosh.tcyr`); 43 of 49 `src/lib` modules are included for real (`scripts/coverage.sh` lists them); no copies of `src/` code remain; `scripts/wire-smoke.py` reads a real gateway as a strict client does (153 checks); `scripts/memory-growth.py` measures what each path and keeper keeps per request (`--speech` since 2.12.2, `--prompt-cache` since 2.13.0) |
+| **Benchmarks** | 48 (`tests/hoosh.bcyr`, on the real `src/` code since 2.9.24; two live-catalog rows since 2.9.25, `cache_insert_full` since 2.10.0, the listings and `provider_err_set` since 2.10.2, the trace context, the request arena's builders, a stream chunk and a built event since 2.10.3, a tentib reply, load and unchanged reload since 2.11.0, a 22-token reply and a same-shape load since 2.11.1, a whole command-line parse since 2.12.0, a szál tool call since 2.12.1, a speech plan and render since 2.12.2, a body with a 4 KB tool call and its splice since 2.12.4, that body with cache breakpoints since 2.13.0); CSV history + `benchmarks.md` (release gate) |
 | **Fuzz** | 5 targets (`fuzz/*.fcyr`) — tool-call arguments (the real `jsonsplice.cyr`, 2.12.4), batch split, trace extract (on the real `trace.cyr` since 2.10.3), inference request, message content |
-| **Coverage** | symbol coverage 58% (555/951; `scripts/coverage.sh`, CI floor 30%) |
+| **Coverage** | symbol coverage 58% (566/971; `scripts/coverage.sh`, CI floor 30%) |
 | **Providers** | 19 (9 local incl. vLLM/TensorRT-LLM/ONNX + Whisper, a type no endpoint uses yet; 2 in-process: tentib since 2.11.0, svara (speech only) since 2.12.2; 8 remote) |
-| **ADRs** | 16 (`docs/decisions/`) |
-| **Model catalog** | live per route (Anthropic / Gemini / OpenAI-compatible / Ollama lists), refreshed at startup, on reload, on `POST /v1/models/refresh` and every 6 h; compiled fallback table refreshed 2026-10-09 (107 metadata rows, 81 price rows) |
+| **ADRs** | 17 (`docs/decisions/`) |
+| **Model catalog** | live per route (Anthropic / Gemini / OpenAI-compatible / Ollama lists), refreshed at startup, on reload, on `POST /v1/models/refresh` and every 6 h; compiled fallback table refreshed 2026-10-09 (107 metadata rows, 91 price rows, read again 2026-12-21) |
 | **Concurrency** | unified 7-worker pool (sigil crypto lanes from a pool of 64 since 2.9.1; no per-thread banks); accept loop enqueues — [ADR 011](../decisions/011-multithreaded-accept-loop.md); on a target with no second thread (AGNOS) the accept loop runs each job itself ([ADR 011](../decisions/011-multithreaded-accept-loop.md)'s 2.10.1 addendum) |
 
 ## 2.6.5 — errors stop being laundered into successes

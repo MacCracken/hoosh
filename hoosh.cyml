@@ -39,6 +39,7 @@ health_check_interval_secs = 30
 # id = "claude-opus-5-5"
 # input_per_mtok = "4.00"
 # output_per_mtok = "20.00"
+# cached_input_per_mtok = "0.20"   # input the provider's prompt cache had (2.13.0); without it, the model's usual share
 # context = 1000000
 # max_output = 128000
 # tier = "premium"       # economy | standard | premium | reasoning (for the catalog and /v1/cost/recommend)

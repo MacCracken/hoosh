@@ -1757,7 +1757,7 @@ fn _t2925_lookup_index() {
     var pk = 0;
     var pk_bad = 0;
     while (pk < _pricing_n) {
-        var prow = _pricing_tbl + pk * 48;
+        var prow = _pricing_tbl + pk * PRICING_ROW;
         if (_pricing_row(load64(prow)) != prow) { pk_bad = pk_bad + 1; }
         pk = pk + 1;
     }
@@ -2740,7 +2740,7 @@ fn _t2103_arena_boundary() {
     # The completion body: the same bytes after its fresh head, and nothing on the heap.
     var hb = to_cstr(_chat_completion_body("llama3", "hello there", 3, 4, 0, 12, "ollama", FIN_STOP));
     u0 = alloc_used();
-    var ab = _chat_completion_body_a(a, "llama3", "hello there", 3, 4, 0, 12, "ollama", FIN_STOP);
+    var ab = _chat_completion_body_a(a, "llama3", "hello there", 3, 4, 0, 0, 0, 12, "ollama", FIN_STOP);
     assert_eq(alloc_used() - u0, 0, "completion: in the arena, nothing on the heap (2.10.2 kept 1.7 KB)");
     var hm = _t_find(hb, "\"model\":");
     var am = _t_find(str_data(ab), "\"model\":");
@@ -2889,7 +2889,7 @@ fn _t2103_stream_chunks() {
     var hu = to_cstr(outcome_usage_chunk("llama3", 12, 34, 56, "ollama"));
     u0 = alloc_used();
     var as = outcome_stop_chunk_a(a, "llama3", FIN_LENGTH);
-    var au = outcome_usage_chunk_a(a, "llama3", 12, 34, 56, "ollama");
+    var au = outcome_usage_chunk_a(a, "llama3", 12, 34, 0, 0, 56, "ollama");
     assert_eq(alloc_used() - u0, 0, "stop: the stop and usage chunks take nothing from the heap (2.10.2: 840 bytes)");
     var hsm = _t_find(hs, "\"model\":");
     var a_sm = _t_find(str_data(as), "\"model\":");
@@ -5037,6 +5037,301 @@ fn _t2125_refusals() {
       + openai_refusal_fix(rt, "M", 0, 0), 0, "refusals: another provider's shape, or a request with no options");
     provider_err_reset();
     sakshi_set_level(lvl);
+    return 0;
+}
+
+# ── 2.13.0: the provider's prompt cache ──
+
+fn _t2130_req(body) { return catalog_req_cache(body, strlen(body)); }
+
+fn _t2130_asked() {
+    test_group("prompt cache: only for a client that asks (2.13.0)");
+    assert_eq(_t2130_req("{\"model\":\"m\",\"messages\":[]}"), GEN_CACHE_OFF, "cache: not asked for");
+    assert_eq(_t2130_req("{\"model\":\"m\",\"messages\":[],\"cache_control\":{\"type\":\"ephemeral\"}}"), GEN_CACHE_5M,
+      "cache: asked for, at the top level");
+    assert_eq(_t2130_req("{\"cache_control\": {\"ttl\": \"1h\", \"type\": \"ephemeral\"}, \"model\": \"m\"}"), GEN_CACHE_1H,
+      "cache: ...for an hour, in any order, with spaces");
+    assert_eq(_t2130_req("{\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}"), GEN_CACHE_5M, "cache: ...or five minutes");
+    assert_eq(_t2130_req("{\"messages\":[{\"role\":\"user\",\"content\":\"x\",\"cache_control\":{\"type\":\"ephemeral\"}}]}"),
+      GEN_CACHE_OFF, "cache: a message's own is not the request's");
+    assert_eq(_t2130_req("{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"cache_control\\\":{\\\"type\\\":\\\"ephemeral\\\"}\"}]}"),
+      GEN_CACHE_OFF, "cache: nor is one a user writes about");
+    assert_eq(_t2130_req("{\"cache_control\":null}"), GEN_CACHE_OFF, "cache: null asks for nothing");
+    assert_eq(_t2130_req("{\"cache_control\":\"ephemeral\"}"), GEN_CACHE_OFF, "cache: nor a string");
+    assert_eq(_t2130_req("{\"cache_control\":{\"type\":\"persistent\"}}"), GEN_CACHE_OFF, "cache: nor a type hoosh does not know");
+    assert_eq(_t2130_req("{\"cache_control\":{\"type\":\"eph"), GEN_CACHE_OFF, "cache: nor a body cut short");
+    assert_eq(gen_cache(0), GEN_CACHE_OFF, "cache: no options, no cache");
+    return 0;
+}
+
+fn _t2130_ant(msgs, tools, mode) {
+    var g = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    gen_set_cache(g, mode);
+    var tl = 0;
+    if (tools != 0) { tl = strlen(tools); }
+    return to_cstr(str_from(_build_anthropic_body("claude-opus-5-5", msgs, strlen(msgs), tools, tl, g, 0)));
+}
+
+fn _t2130_body() {
+    test_group("prompt cache: what Anthropic and OpenRouter are sent (2.13.0)");
+    var one = "[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    var b = _t2130_ant(one, 0, GEN_CACHE_OFF);
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 0, "body: nothing for a client that did not ask");
+    assert_eq(_t_has(b, strlen(b), "\"system\":\"be brief\""), 1, "body: ...and the system prompt is the string it was");
+    b = _t2130_ant(one, 0, GEN_CACHE_5M);
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 2, "body: one system message: two breakpoints");
+    assert_eq(_t_has(b, strlen(b), "\"system\":[{\"type\":\"text\",\"text\":\"be brief\",\"cache_control\":{\"type\":\"ephemeral\"}}],"), 1,
+      "body: ...one on it, which covers the tools too");
+    assert_eq(_t_has(b, strlen(b), ",\"cache_control\":{\"type\":\"ephemeral\"},\"system\""), 1, "body: ...and the request's, at the end of the conversation");
+    assert_eq(json_object_strict(b, strlen(b)), 1, "body: strict JSON");
+    var three = "[{\"role\":\"system\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"b\"},{\"role\":\"system\",\"content\":\"c\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    b = _t2130_ant(three, 0, GEN_CACHE_1H);
+    assert_eq(_t_has(b, strlen(b), "[{\"type\":\"text\",\"text\":\"a\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}},{\"type\":\"text\",\"text\":\"b\"},{\"type\":\"text\",\"text\":\"c\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]"), 1,
+      "body: three system messages: the first and the last, and three breakpoints of the four allowed");
+    assert_eq(_t_count_n(b, strlen(b), "\"ttl\":\"1h\""), 3, "body: ...all with one life, or the longer must come first");
+    assert_eq(json_object_strict(b, strlen(b)), 1, "body: strict JSON again");
+    var two = "[{\"role\":\"system\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    b = _t2130_ant(two, 0, GEN_CACHE_5M);
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 3, "body: two: both, each once");
+    var blank = "[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"system\",\"content\":\" \\n\\t\"},{\"role\":\"system\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"hi\"}]";
+    b = _t2130_ant(blank, 0, GEN_CACHE_5M);
+    assert_eq(_t_has(b, strlen(b), "\"system\":[{\"type\":\"text\",\"text\":\"b\",\"cache_control\":{\"type\":\"ephemeral\"}}]"), 1,
+      "body: a blank system message is no block: Anthropic refuses an empty one");
+    b = _t2130_ant("[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}]", 0, GEN_CACHE_5M);
+    assert_eq(_t_has(b, strlen(b), "\"system\""), 0, "body: ...and with nothing else there is no system");
+    # the fourth: where the request before this one ended
+    var cv = "{\"role\":\"system\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"q1\"}";
+    cv = _t_cat(_t_cat("[", cv), ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"}");
+    b = _t2130_ant(_t_cat(cv, "]"), 0, GEN_CACHE_5M);
+    assert_eq(_t_has(b, strlen(b), "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q1\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"assistant\""), 1,
+      "body: a second round: the question, which the first request ended with");
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 4, "body: ...four in all, which is what Anthropic allows");
+    assert_eq(json_object_strict(b, strlen(b)), 1, "body: ...strict JSON");
+    b = _t2130_ant(_t_cat(cv, ",{\"role\":\"assistant\",\"content\":\"a1\"},{\"role\":\"user\",\"content\":\"map\"},{\"role\":\"user\",\"content\":\"q2\"}]"), 0, GEN_CACHE_5M);
+    assert_eq(_t_has(b, strlen(b), "\"content\":\"r1\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"assistant\",\"content\":\"a1\"}"), 1,
+      "body: a second turn: the first one's last result");
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 4, "body: ...and no other");
+    assert_eq(json_object_strict(b, strlen(b)), 1, "body: ...strict JSON");
+    b = _t2130_ant(_t_cat(cv, ",{\"role\":\"assistant\",\"content\":\"a1\"},{\"role\":\"user\",\"content\":\"\"},{\"role\":\"assistant\",\"content\":\"a2\"},{\"role\":\"user\",\"content\":\"q2\"}]"), 0, GEN_CACHE_5M);
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 3, "body: none on an empty message, which cannot carry one");
+    b = _t2130_ant(_t_cat(cv, "]"), 0, GEN_CACHE_OFF);
+    assert_eq(_t_has(b, strlen(b), "{\"role\":\"user\",\"content\":\"q1\"}"), 1, "body: and unasked, the messages are the bytes they were");
+    b = _t2130_ant("[{\"role\":\"user\",\"content\":\"hi\"}]", 0, GEN_CACHE_5M);
+    assert_eq(_t_count_n(b, strlen(b), "cache_control"), 1, "body: no system message: the request's alone");
+    assert_eq(json_object_strict(b, strlen(b)), 1, "body: ...strict JSON");
+    assert_eq(_json_blank("\\u0020", 6), 0, "blank: an escape is taken for text, which is the side a prompt is not lost on");
+
+    var g = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    gen_set_cache(g, GEN_CACHE_1H);
+    var sb = str_builder_new();
+    _sb_add_openai_extras(sb, route_new(PROV_OPENROUTER, 1, "https://openrouter.ai/api"), "anthropic/claude-opus-5.5", g, 0);
+    var o = to_cstr(str_builder_build(sb));
+    assert_eq(_t_has(o, strlen(o), "\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"), 1, "body: OpenRouter is sent it as the client did");
+    sb = str_builder_new();
+    _sb_add_openai_extras(sb, route_new(PROV_OPENAI, 1, "https://api.openai.com"), "gpt-5.4", g, 0);
+    o = to_cstr(str_builder_build(sb));
+    assert_eq(_t_has(o, strlen(o), "cache_control"), 0, "body: OpenAI is not: it caches unasked, and refuses a field it does not know");
+    return 0;
+}
+
+fn _t2130_counts() {
+    test_group("prompt cache: each provider's words for it (2.13.0)");
+    var c[24];
+    var a = "{\"content\":[{\"type\":\"text\",\"text\":\"\\\"cache_read_input_tokens\\\": 7\"}],\"usage\":{\"input_tokens\":21,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":4000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":100,\"ephemeral_1h_input_tokens\":200},\"output_tokens\":9}}";
+    var t = extract_anthropic_tokens(a, strlen(a));
+    assert_eq(t / 0x100000000, 4321, "counts: Anthropic's prompt is what was left, what was read and what was written. It was 21");
+    assert_eq(t % 0x100000000, 9, "counts: ...and the output as it was");
+    outcome_cache_counts(a, strlen(a), 1, &c);
+    assert_eq(load64(&c) * 1000000 + load64(&c + 8) * 1000 + load64(&c + 16), 4000300200, "counts: read, written, and written for an hour");
+    var o = "{\"usage\":{\"prompt_tokens\":2006,\"completion_tokens\":300,\"prompt_tokens_details\":{\"cached_tokens\":1920,\"cache_write_tokens\":80},\"completion_tokens_details\":{\"reasoning_tokens\":0}}}";
+    outcome_cache_counts(o, strlen(o), 0, &c);
+    assert_eq(load64(&c) * 1000 + load64(&c + 8), 1920080, "counts: OpenAI's");
+    assert_eq(load64(&c + 16), 0 - 1, "counts: ...which has no hour");
+    var d = "{\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":64,\"prompt_cache_miss_tokens\":36,\"completion_tokens\":3}}";
+    outcome_cache_counts(d, strlen(d), 0, &c);
+    assert_eq(load64(&c), 64, "counts: DeepSeek's");
+    var g = "{\"usageMetadata\":{\"promptTokenCount\":5000,\"cachedContentTokenCount\":4096,\"candidatesTokenCount\":2}}";
+    outcome_cache_counts(g, strlen(g), 2, &c);
+    assert_eq(load64(&c), 4096, "counts: Gemini's");
+    outcome_cache_counts("{}", 2, 0, &c);
+    assert_eq(load64(&c) + load64(&c + 8) + load64(&c + 16), 0 - 3, "counts: none said, none known");
+
+    store64(&c, 90); store64(&c + 8, 90); store64(&c + 16, 500);
+    outcome_cache_clamp(100, &c);
+    assert_eq(load64(&c) * 10000 + load64(&c + 8) * 100 + load64(&c + 16), 901010, "counts: never more than the prompt they are part of");
+    store64(&c, 500); store64(&c + 8, 0); store64(&c + 16, 0);
+    outcome_cache_clamp(100, &c);
+    assert_eq(load64(&c), 100, "counts: ...the reads neither");
+    store64(&c, 0 - 5); store64(&c + 8, 0 - 1); store64(&c + 16, 0 - 1);
+    outcome_cache_clamp(100, &c);
+    assert_eq(load64(&c) + load64(&c + 8) + load64(&c + 16), 0, "counts: ...nor less than none");
+
+    # streams
+    var oc = outcome_new();
+    var f = "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":21,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":4000,\"output_tokens\":1}}}";
+    outcome_feed_anthropic(oc, f, strlen(f));
+    assert_eq(outcome_ptok(oc), 4321, "stream: Anthropic's whole prompt");
+    f = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}";
+    outcome_feed_anthropic(oc, f, strlen(f));
+    assert_eq(outcome_ptok(oc) * 100 + outcome_ctok(oc), 432150, "stream: ...an event that says only the output changes only that");
+    f = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":21,\"output_tokens\":60}}";
+    outcome_feed_anthropic(oc, f, strlen(f));
+    assert_eq(outcome_ptok(oc), 4321, "stream: ...one that repeats what was left does not lose the rest");
+    f = "{\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":21,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":4000,\"output_tokens\":60}}";
+    outcome_feed_anthropic(oc, f, strlen(f));
+    assert_eq(outcome_ptok(oc), 4321, "stream: ...and one that repeats it all does not count it twice");
+    assert_eq(outcome_cread(oc) * 1000 + outcome_cwrite(oc), 4000300, "stream: the parts");
+    oc = outcome_new();
+    outcome_feed_openai(oc, o, strlen(o));
+    assert_eq(outcome_ptok(oc) * 10000 + outcome_cread(oc), 20061920, "stream: OpenAI's are inside its prompt_tokens");
+    oc = outcome_new();
+    outcome_feed_gemini(oc, g, strlen(g));
+    assert_eq(outcome_ptok(oc) * 10000 + outcome_cread(oc), 50004096, "stream: ...and Gemini's");
+    return 0;
+}
+
+fn _t2130_cost() {
+    test_group("prompt cache: what it costs (2.13.0)");
+    # Opus 5.5: $4 in, $20 out, a read at a twentieth, a write at 1.25 times, or twice for an hour.
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 100000, 0, 0, 0, 1000), 420000, "cost: nothing cached, as before");
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 100000, 100000, 0, 0, 0), 20000, "cost: all read: $0.20 a million");
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 100000, 0, 100000, 0, 0), 500000, "cost: all written: $5");
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 100000, 0, 100000, 100000, 0), 800000, "cost: ...for an hour: $8");
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 100000, 90000, 5000, 0, 1000), 83000, "cost: a turn that adds to a long conversation. It was $0.42");
+    assert_eq(estimate_cost_cached("claude-fable-5-2", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 200000, "cost: Fable 5.2 reads at $0.20");
+    assert_eq(estimate_cost_cached("claude-fable-5-1", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 250000, "cost: Fable 5.1 at $0.25");
+    assert_eq(estimate_cost_cached("claude-fable-5", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 1000000, "cost: Fable 5 at $1");
+    assert_eq(estimate_cost_cached("claude-sonnet-5-5", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 100000, "cost: Sonnet 5.5 at $0.10");
+    assert_eq(estimate_cost_cached("claude-haiku-4-5", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 100000, "cost: Haiku 4.5 at $0.10");
+    # Haiku 5.5's tier is by the whole prompt: $0.01 a million below 100K, $0.05 above.
+    assert_eq(estimate_cost_cached("claude-haiku-5-5", PROV_ANTHROPIC, 100000, 100000, 0, 0, 0), 1000, "cost: Haiku 5.5 at $0.01");
+    assert_eq(estimate_cost_cached("claude-haiku-5-5", PROV_ANTHROPIC, 200000, 200000, 0, 0, 0), 10000, "cost: ...and $0.05 past 100K tokens, cached or not");
+    assert_eq(estimate_cost_cached("gpt-5.4-mini", PROV_OPENAI, 1000000, 1000000, 0, 0, 0), 75000, "cost: GPT-5.4 mini at $0.075");
+    assert_eq(estimate_cost_cached("gpt-4.1", PROV_OPENAI, 1000000, 1000000, 0, 0, 0), 500000, "cost: GPT-4.1 at $0.50, however long");
+    return 0;
+}
+
+fn _t2130_cost_more() {
+    assert_eq(estimate_cost_cached("gpt-4.1", PROV_OPENAI, 100000, 100000, 0, 0, 0), 50000, "cost: GPT-4.1 at $0.50");
+    assert_eq(estimate_cost_cached("gpt-4o", PROV_OPENAI, 100000, 100000, 0, 0, 0), 125000, "cost: GPT-4o at $1.25");
+    assert_eq(estimate_cost_cached("gpt-6.2-sol", PROV_OPENAI, 100000, 50000, 50000, 0, 0), 130000, "cost: GPT-6.2 Sol: a read at $0.10, a write at $2.50");
+    assert_eq(estimate_cost_cached("gemini-3.8-flash", PROV_GOOGLE, 100000, 100000, 0, 0, 0), 7500, "cost: Gemini 3.8 Flash at $0.075");
+    assert_eq(estimate_cost_cached("grok-4.7", PROV_GROK, 100000, 100000, 0, 0, 0), 50000, "cost: Grok 4.7 at $0.50");
+    assert_eq(estimate_cost_cached("deepseek-flash", PROV_DEEPSEEK, 100000, 100000, 0, 0, 0), 600, "cost: DeepSeek Flash at $0.006");
+    assert_eq(estimate_cost_cached("mistral-large-4", PROV_MISTRAL, 100000, 100000, 0, 0, 0), 68000, "cost: a model whose cached rate nobody published is billed in full: too high, never too low");
+    assert_eq(estimate_cost_cached("claude-next-9", PROV_ANTHROPIC, 100000, 100000, 0, 0, 0), 30000, "cost: a Claude hoosh has not heard of reads at a tenth");
+    assert_eq(estimate_cost_cached("llama3", PROV_OLLAMA, 100000, 100000, 0, 0, 0), 0, "cost: local is free");
+    # the operator's price: the model's own share of it, or the rate they gave
+    var v = vec_new();
+    var e = catalog_entry_new("claude-opus-5-5", CATSRC_CONFIG);
+    store64(e + CAT_E_IN_PRICE, 2000); store64(e + CAT_E_OUT_PRICE, 10000);
+    vec_push(v, e);
+    catalog_config_set(v);
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 100000, "cost: the operator's $2: a twentieth of it");
+    store64(e + CAT_E_CR_PRICE, 300);
+    assert_eq(estimate_cost_cached("claude-opus-5-5", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 300000, "cost: ...or cached_input_per_mtok");
+    catalog_config_set(0);
+    # OpenRouter's own
+    var body = "{\"data\":[{\"id\":\"anthropic/claude-x\",\"pricing\":{\"prompt\":\"0.000004\",\"completion\":\"0.00002\",\"input_cache_read\":\"0.0000002\",\"input_cache_write\":\"0.000005\"}},{\"id\":\"meta/plain\",\"pricing\":{\"prompt\":\"0.000001\",\"completion\":\"0.000001\"}}]}";
+    var es = vec_new();
+    catalog_parse_openai(default_alloc(), body, strlen(body), es, 0);
+    var orr = catalog_record_new(PROV_OPENROUTER, "https://openrouter.ai/api");
+    catalog_record_note(orr, 200, es, 9000);
+    var ors = vec_new();
+    vec_push(ors, orr);
+    catalog_publish(ors);
+    assert_eq(estimate_cost_cached("anthropic/claude-x", PROV_OPENROUTER, 1000000, 900000, 50000, 0, 0), 630000, "cost: OpenRouter's list has a rate for each");
+    assert_eq(estimate_cost_cached("meta/plain", PROV_OPENROUTER, 1000000, 1000000, 0, 0, 0), 1000000, "cost: ...or none, and then it is the full one");
+    catalog_publish(vec_new());
+    return 0;
+}
+
+fn _t2130_usage() {
+    test_group("prompt cache: what a client is told (2.13.0)");
+    var a = req_arena_begin();
+    var b = str_data(_chat_completion_body_a(a, "m", "hi", 4321, 9, 4000, 300, 0, 12, "anthropic", FIN_STOP));
+    assert_eq(_t_has(b, strlen(b), "\"usage\":{\"prompt_tokens\":4321,\"completion_tokens\":9,\"total_tokens\":4330,\"prompt_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":300},\"cost_micro_usd\":12"), 1,
+      "usage: OpenAI's words for it, inside the whole prompt");
+    b = str_data(_chat_completion_body_a(a, "m", "hi", 21, 9, 0, 0, 0, 12, "anthropic", FIN_STOP));
+    assert_eq(_t_has(b, strlen(b), "prompt_tokens_details"), 0, "usage: nothing about a cache when there was none");
+    b = str_data(outcome_usage_chunk_a(a, "m", 4321, 9, 0, 300, 12, "anthropic"));
+    assert_eq(_t_has(b, strlen(b), "\"prompt_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":300}"), 1, "usage: the first request only writes, on a stream too");
+    metrics_reset();
+    metrics_record_cache(5, 7); metrics_record_cache(0 - 1, 1);
+    assert_eq(_met_cache_read * 100 + _met_cache_write, 508, "usage: and the gateway counts them");
+    metrics_reset();
+    cost_reset();
+    cost_record_cached(PROV_ANTHROPIC, "https://api.anthropic.com", 4321, 4000, 300, 0, 9, "claude-opus-5-5");
+    assert_eq(load64(cost_record_at(0) + 48) * 1000 + load64(cost_record_at(0) + 56), 4000300, "usage: ...by provider, for /v1/costs");
+    assert_eq(load64(cost_record_at(0) + 16), 4321, "usage: ...beside the whole prompt");
+    cost_reset();
+    return 0;
+}
+
+# A conversation of `rounds` tool rounds of two calls, each message padded.
+fn _t2130_rounds(rounds) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"go\"}");
+    var i = 0;
+    while (i < rounds) {
+        str_builder_add_cstr(sb, ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\"},{\"id\":\"b");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\"}]},{\"role\":\"tool\",\"tool_call_id\":\"a");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\",\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"},{\"role\": \"tool\",\"tool_call_id\":\"b");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\",\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "]");
+    return to_cstr(str_builder_build(sb));
+}
+
+# 1 when every result in p has its call, by id, before it.
+fn _t2130_paired(p, n) {
+    var i = 0;
+    while (i < n) {
+        if (i + 16 < n && memeq(p + i, "\"tool_call_id\":\"", 16) == 1) {
+            var e = i + 16;
+            while (load8(p + e) != 34) { e = e + 1; }
+            var want[24];
+            memcpy(&want, "{\"id\":\"", 7);
+            memcpy(&want + 7, p + i + 16, e - i - 16);
+            store8(&want + 7 + e - i - 16, 0);
+            if (_t_has(p, i, &want) == 0) { return 0; }
+            i = e;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _t2130_pairs() {
+    _t2130_cost_more();
+    test_group("compaction: a result keeps its call (2.13.0)");
+    var bad = 0;
+    var keep = 0;
+    while (keep < 9) {
+        context_configure(1, 0, keep);
+        var budget = 1;
+        while (budget < 400) {
+            var m = _t2130_rounds(6);
+            var r = compact_messages(m, strlen(m), budget, CHARS_PER_TOKEN_X10);
+            if (_t2130_paired(load64(r), load64(r + 8)) == 0) { bad = bad + 1; }
+            if (_t_count_n(load64(r), load64(r + 8), "\"role\"") < 2) { bad = bad + 1000; }
+            budget = budget + 13;
+        }
+        keep = keep + 1;
+    }
+    context_configure(1, 0, 10);
+    assert_eq(bad, 0, "pairs: 279 cuts of a tool conversation: no result without its call, and never only the system prompt");
+    var one = _t2130_rounds(1);
+    context_configure(1, 0, 1);
+    var o = compact_messages(one, strlen(one), 1, CHARS_PER_TOKEN_X10);
+    context_configure(1, 0, 10);
+    assert_eq(_t_has(load64(o), load64(o + 8), "{\"id\":\"a0\"}"), 1, "pairs: when results are all there is room for, their call is kept with them");
     return 0;
 }
 
@@ -9723,6 +10018,12 @@ fn main() {
     _t2124_threads();
     _t2125_rules();
     _t2125_refusals();
+    _t2130_asked();
+    _t2130_body();
+    _t2130_counts();
+    _t2130_cost();
+    _t2130_usage();
+    _t2130_pairs();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

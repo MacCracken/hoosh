@@ -32,6 +32,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   openai    (2.12.5) OpenAI's refusals, in its own words, from a server hoosh knows nothing of: each is answered by one
             more request that says what was asked for, buffered and streamed, and the client gets the reply. A server
             that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself.
+  cache     (2.13.0) a provider's prompt cache, from a stub that keeps one by Anthropic's rules: a client that asks is
+            read from it from the second request on, is told the whole prompt and what of it was cached, and is billed
+            for that. One that does not ask is sent as it was. OpenAI's own caching is counted, buffered and streamed. (An
+            Anthropic stream goes over TLS alone, so the unit tests hold its events.)
 
 Exits non-zero on the first run with a failed check. No network beyond 127.0.0.1.
 
@@ -1161,6 +1165,143 @@ def run_openai(binary):
         stub.shutdown()
 
 
+class CacheStub(http.server.BaseHTTPRequestHandler):
+    """Anthropic's Messages API with its prompt cache, a character to a token, and OpenAI's, which needs no asking."""
+    protocol_version = "HTTP/1.0"
+    bodies = []
+    written = set()
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    @staticmethod
+    def blocks(doc):
+        """The prompt in the order it is rendered, each block with whether a breakpoint is on it."""
+        out = [(json.dumps(t, sort_keys=True), False) for t in doc.get("tools", [])]
+        system = doc.get("system", [])
+        parts = [{"type": "text", "text": system}] if isinstance(system, str) else list(system)
+        for m in doc["messages"]:
+            c = m["content"]
+            parts += [{"type": "text", "text": c}] if isinstance(c, str) else c
+        for p in parts:
+            p = dict(p)
+            mark = p.pop("cache_control", None)
+            out.append((json.dumps(p, sort_keys=True), mark is not None))
+        if doc.get("cache_control") and out:
+            out[-1] = (out[-1][0], True)
+        return out
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        CacheStub.bodies.append(doc)
+        if "/chat/completions" in self.path:
+            usage = {"prompt_tokens": 5000, "completion_tokens": 5, "total_tokens": 5005, "prompt_tokens_details": {"cached_tokens": 4096}}
+            if doc.get("stream"):
+                chunks = ({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]},
+                          {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": usage})
+                return self.answer(b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks) + b"data: [DONE]\n\n", "text/event-stream")
+            return self.answer({"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], "usage": usage})
+        blocks = self.blocks(doc)
+        marks = [i for i, b in enumerate(blocks) if b[1]]
+        text, ends = "", []
+        for b, _ in blocks:
+            text += b
+            ends.append(text)
+        read = 0
+        for i in marks:                               # the longest prefix written before, within 20 blocks of a breakpoint
+            for j in range(i, max(-1, i - 20), -1):
+                if ends[j] in CacheStub.written:
+                    read = max(read, len(ends[j]))
+                    break
+        upto = len(ends[marks[-1]]) if marks else 0
+        CacheStub.written.update(ends[i] for i in marks)
+        usage = {"input_tokens": len(text) - max(upto, read), "cache_creation_input_tokens": max(0, upto - read),
+                 "cache_read_input_tokens": read, "output_tokens": 5,
+                 "cache_creation": {"ephemeral_5m_input_tokens": max(0, upto - read), "ephemeral_1h_input_tokens": 0}}
+        self.answer({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": usage})
+
+    def answer(self, body, kind="application/json"):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def run_cache(binary):
+    print("cache")
+    stub = serve(CacheStub)
+    port = stub.server_address[1]
+    gw = Gateway(binary, "".join(f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{port}"\npriority = 1\n'
+                                 f'models = ["{models}"]\ncatalog = "static"\n\n'
+                                 for kind, models in (("anthropic", "claude-*"), ("openai", "gpt-*"))))
+    tools = [{"type": "function", "function": {"name": "f", "description": "d" * 400, "parameters": {"type": "object"}}}]
+
+    def ask(msgs, model="claude-opus-5-5", stream=False, **more):
+        CacheStub.bodies.clear()
+        more.update({"stream_options": {"include_usage": True}} if stream else {})
+        st, raw = gw.raw("/v1/chat/completions", json.dumps({"model": model, "messages": msgs, "tools": tools, "stream": stream, **more}).encode())
+        if stream:
+            usage = [d["usage"] for d in map(strict, sse_events(raw)) if d and d.get("usage")]
+        else:
+            usage = [strict(raw).get("usage")]
+        return st, usage[-1] if usage else {}, CacheStub.bodies[-1]
+
+    try:
+        CacheStub.written.clear()
+        on = {"cache_control": {"type": "ephemeral"}}
+        msgs = [{"role": "system", "content": "you are s1 " * 40}, {"role": "system", "content": "memory " * 40},
+                {"role": "user", "content": "q1 " * 50}]
+        st, plain, sent = ask(msgs)
+        check(st == 200 and "cache_control" not in json.dumps(sent) and isinstance(sent["system"], str)
+              and "prompt_tokens_details" not in plain, "a client that does not ask is sent as it was")
+        st, one, sent = ask(msgs, **on)
+        n = json.dumps(sent).count("cache_control")
+        check(st == 200 and n == 3 and one["prompt_tokens_details"]["cached_tokens"] == 0
+              and one["prompt_tokens_details"]["cache_write_tokens"] == one["prompt_tokens"],
+              f"the first request writes its whole prompt ({n} breakpoints, {one})")
+        msgs += [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c1", "content": "r" * 300}]
+        _, two, _ = ask(msgs, **on)
+        d = two["prompt_tokens_details"]
+        check(d["cached_tokens"] == one["prompt_tokens"] and d["cached_tokens"] + d["cache_write_tokens"] == two["prompt_tokens"],
+              f"the second reads all of the first and writes only what is new ({two})")
+        full, saved = two["prompt_tokens"] * 4000 / 1000, two["cost_micro_usd"]
+        want = (d["cached_tokens"] * 200 + d["cache_write_tokens"] * 5000) / 1000 + 5 * 20
+        check(abs(saved - want) <= 1 and saved < full, f"and is billed for that ({saved} micro-USD, not {full:.0f})")
+        msgs += [{"role": "assistant", "content": None, "tool_calls": [{"id": f"d{k}", "type": "function", "function": {"name": "f", "arguments": "{}"}} for k in range(15)]}]
+        msgs += [{"role": "tool", "tool_call_id": f"d{k}", "content": f"result {k} " * 9} for k in range(15)]
+        _, wide, sent = ask(msgs, **on)
+        check(wide["prompt_tokens_details"]["cached_tokens"] == two["prompt_tokens"] and json.dumps(sent).count("cache_control") == 4,
+              f"a round of 15 calls, 30 blocks where the cache is looked for 20 back, still reads all before it ({wide['prompt_tokens_details']})")
+        msgs[1] = {"role": "system", "content": "other memory " * 40}
+        _, three, _ = ask(msgs, **on)
+        d = three["prompt_tokens_details"]
+        check(0 < d["cached_tokens"] < two["prompt_tokens_details"]["cached_tokens"],
+              f"a change in the second system message still reads the tools and the first ({d})")
+        for stream in (False, True):
+            how = "streamed" if stream else "buffered"
+            _, gpt, sent = ask(msgs, model="gpt-5.4", stream=stream, **on)
+            check("cache_control" not in json.dumps(sent) and gpt["prompt_tokens"] == 5000
+                  and gpt["prompt_tokens_details"]["cached_tokens"] == 4096 and gpt["cost_micro_usd"] == (904 * 2500 + 4096 * 250) // 1000 + 75,
+                  f"{how}: OpenAI's cache is counted, and nothing is asked of it ({gpt})")
+        costs = strict(gw.req("/v1/costs")[1])
+        rec = {r["provider"]: r for r in costs["records"]}
+        check(costs["total_cached_tokens"] == sum(r["cached_input_tokens"] for r in costs["records"]) > 0
+              and rec["anthropic"]["cache_write_tokens"] > 0 and rec["openai"]["cached_input_tokens"] == 8192,
+              "GET /v1/costs has them, by provider")
+        st, raw = gw.raw("/metrics", None)
+        check(b'hoosh_tokens_cached_total{op="read"} ' + str(costs["total_cached_tokens"]).encode() in raw, "and /metrics")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     run_errors(bin_path)
@@ -1174,6 +1315,7 @@ if __name__ == "__main__":
     run_speech(bin_path)
     run_splice(bin_path)
     run_openai(bin_path)
+    run_cache(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:
