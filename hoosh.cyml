@@ -54,7 +54,8 @@ health_check_interval_secs = 30
 # tools = true           # whether it takes tools (for the catalog and /v1/cost/recommend); true also sends them to an
 #                        # OpenAI model hoosh would refuse them for
 # kind = "chat"          # chat | embedding | other (for the catalog)
-# reasoning = true       # OpenAI-compatible routes: forward reasoning_effort (o-series and GPT-5 take it)
+# reasoning = true       # OpenAI-compatible routes: forward reasoning_effort (o-series and GPT-5 take it); false also
+#                        # keeps a client's reasoning_content from a Mistral or an Anthropic-shaped route (2.13.4)
 # listed = false         # known for lookups and pricing, not offered by the catalog
 
 # Hardware detection + placement. disabled_backends skips named ai-hwaccel
@@ -218,6 +219,14 @@ models = ["ornith*", "llama*", "mistral*", "qwen*", "nemotron*", "phi*", "gemma*
 # base_url = "http://localhost:8080"
 # priority = 2
 # models = ["gguf-*"]
+
+# A proxy on this machine that wants a key and has its API under a path (2.13.4). Any type may be on http:// and is asked
+# in its own API. The key is sent unencrypted there, so only to a server and a network you trust.
+#[[providers]]
+# type = "Anthropic"
+# base_url = "http://localhost:4000/llm"
+# api_key = "$LITELLM_API_KEY"
+# models = ["house-*"]
 
 # In-process ternary (1.58-bit) inference (2.11.0, ADR 014): a packed model tentib's tx_pack_serialize wrote,
 # served in this process with no socket. One tentib route per process. Tokens are bytes (the model's V must be

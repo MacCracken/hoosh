@@ -544,7 +544,8 @@ fn upstream_error_sse_body(a, model, status, message) {
 # Two precise tests, no substring guessing — a model's own prose routinely contains the word "error", and
 # a false positive here would abort a perfectly good stream. Anthropic names the SSE event `error`;
 # OpenAI-compatible backends keep the event unnamed and put `"type":"error"` (or an `error` object) in
-# the data frame, which `_json_obj_str_field` finds structurally.
+# the data frame. 2.13.4: both are the event's own members. The first "type" at any depth was read for it, so a Gemini
+# tool call with an argument {"type":"error"} ended a good reply.
 fn _sse_is_error_event(ev, data, dlen) {
     var nm = sandhi_sse_event_name(ev);
     if (nm != 0) { if (streq(nm, "error") == 1) { return 1; } }
@@ -555,23 +556,147 @@ fn _sse_is_error_event(ev, data, dlen) {
 # one whatever else is there: Ollama sends {"error":"..."}, and vLLM, llama.cpp and OpenRouter {"error":{...}} with no
 # "type":"error" beside it, which was read as an event that says nothing. `"error":null` is none.
 fn _sse_is_error_data(data, dlen) {
-    var e = _top_key_value(data, dlen, "\"error\"", 7);
-    if (e >= 0 && e < dlen && (load8(data + e) == 123 || load8(data + e) == 34)) { return 1; }
-    var tfb[16];                           # 2.11.2: on the stack, as this runs for every event of a stream
-    var tf = _json_obj_str_field_in(data, dlen, "type", 4, &tfb);
-    if (tf != 0) {
-        if (load64(tf + 8) == 5) { if (memeq(load64(tf), "error", 5) == 1) { return 1; } }
-    }
-    return 0;
+    if (_own_error(data, dlen) >= 0) { return 1; }
+    return _sse_type_is(data, dlen, "error");
 }
 
-# _sse_error_message: the provider's own wording out of an error frame, or a plain fallback. Both
-# families nest it as `error.message`, and `_json_extract_str` finds the first `"message"` field at any
-# depth, which is exactly that. 2.10.2: as plain text (_json_extract_text), since it is escaped again on the way out.
+# 1 when the event's own "type" is `word`.
+fn _sse_type_is(data, dlen, word) {
+    var t = _top_key_value(data, dlen, "\"type\"", 6);
+    var n = strlen(word);
+    if (t < 0 || t + n + 2 > dlen) { return 0; }
+    return load8(data + t) == 34 && memeq(data + t + 1, word, n) == 1 && load8(data + t + n + 1) == 34;
+}
+
+# The index of the `error` a body or an event has of its own, an object or a text; else -1.
+fn _own_error(p, len) {
+    var e = _top_key_value(p, len, "\"error\"", 7);
+    if (e < 0 || e >= len) { return 0 - 1; }
+    if (load8(p + e) != 123 && load8(p + e) != 34) { return 0 - 1; }
+    return e;
+}
+
+# What a 2xx answer that is an error stands for (2.13.4): the status it would have had, or 0 for a real answer. Once a
+# provider has taken the request, OpenRouter answers 200 and reports what goes wrong in the body, with the status in
+# `error.code`. Through 2.13.3 that was an empty reply that had gone well. An `error` with nothing in it is no error: a
+# server may have the field on every answer.
+fn body_error_status(p, len) {
+    var e = _own_error(p, len);
+    if (e < 0) { return 0; }
+    var next = _json_ws(p, len, e + 1);
+    var close = 34;
+    if (load8(p + e) == 123) { close = 125; }
+    if (next >= len || load8(p + next) == close) { return 0; }
+    var c = _json_own_value(p, len, e, "code", 4);
+    if (c >= 0 && load8(p + c) == 34) { c = c + 1; }
+    if (c < 0 || c + 3 > len) { return 502; }
+    var st = _digits3(p + c);
+    if (st < 400 || st > 599) { return 502; }
+    return st;
+}
+
+# The number of the three digits at `p`, or 0.
+fn _digits3(p) {
+    var v = 0;
+    var i = 0;
+    while (i < 3) {
+        var d = (load8(p + i) & 255) - 48;
+        if (d < 0 || d > 9) { return 0; }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+# ── what a provider says is wrong (2.13.4) ──
+# `message` is the reason at nearly every provider. Two put a general sentence there, and the reason beside it:
+#   OpenRouter  "message":"Provider returned error","metadata":{"provider_name":"DeepSeek","raw":".."}, where `raw` is
+#               the body the provider behind it answered with
+#   MiMo        "message":"Param Incorrect","param":"The reasoning_content in the thinking mode must be passed back .."
+# Through 2.13.3 only the first `message` was read. A client was told "Provider returned error" and no more, and one
+# that puts its request right by the provider's words, as thoth does, had none to go by.
+
+# The first `message` of p[0..len), and what the error object has beside it, as plain text in `a`: "Provider returned
+# error (DeepSeek): The reasoning_content ..". "" when there is no `message`. Writes a NUL at p[len].
+fn provider_err_text(a, p, len) { return _pe_text(a, p, len, 1); }
+
+# `outer` = 0 for a body that was in another's `raw`, whose own `raw` is not looked into.
+fn _pe_text(a, p, len, outer) {
+    var msg = _json_extract_text_a(a, p, len, "message", 7);
+    if (strlen(msg) == 0) { return msg; }
+    var e = _json_ws(p, len, 0);
+    var own = _json_own_value(p, len, e, "error", 5);
+    if (own >= 0 && load8(p + own) == 123) { e = own; }       # else the body is the error itself, as an older vLLM's is
+    var meta = _json_own_value(p, len, e, "metadata", 8);
+    var who = _pe_clip(_pe_own_text(a, p, len, meta, "provider_name", 13));
+    var param = _pe_clip(_pe_own_text(a, p, len, e, "param", 5));
+    var raw = "";
+    if (outer == 1) {
+        raw = _pe_own_text(a, p, len, meta, "raw", 3);
+        var said = _pe_text(a, raw, strlen(raw), 0);
+        if (strlen(said) > 0) { raw = said; }                  # else what it says is all of it: a proxy's page
+        raw = _pe_clip(raw);
+    }
+    var sb = sb_room_a(a, strlen(msg) + strlen(who) + strlen(raw) + strlen(param) + 24);
+    str_builder_add_cstr(sb, msg);
+    if (_pe_is_new(msg, who) == 1) {
+        str_builder_add_cstr(sb, " (");
+        str_builder_add_cstr(sb, who);
+        str_builder_putc(sb, ')');
+    }
+    if (_pe_is_new(msg, raw) == 1) {
+        str_builder_add_cstr(sb, ": ");
+        str_builder_add_cstr(sb, raw);
+    }
+    if (_pe_is_new(msg, param) == 1 && _pe_is_new(raw, param) == 1) {
+        if (_cmp_substr(param, strlen(param), " ", 1) >= 0) {
+            str_builder_add_cstr(sb, ": ");
+            str_builder_add_cstr(sb, param);
+        } else {                                               # OpenAI's: the name of a field
+            str_builder_add_cstr(sb, " (param: ");
+            str_builder_add_cstr(sb, param);
+            str_builder_putc(sb, ')');
+        }
+    }
+    return sb_cstr(sb);
+}
+
+# The string `name` of the object that opens at p[i], as text in `a`; "" when it has none.
+fn _pe_own_text(a, p, len, i, name, namelen) {
+    var s[16];
+    var v = _json_own_value(p, len, i, name, namelen);
+    if (v < 0 || _oc_str_at(p, len, v, &s) == 0) { return ""; }
+    return _json_text_a(a, load64(&s), load64(&s + 8));
+}
+
+# 1 when `more` says something that `said` does not.
+fn _pe_is_new(said, more) {
+    if (strlen(more) == 0) { return 0; }
+    return _cmp_substr(said, strlen(said), more, strlen(more)) < 0;
+}
+
+# `t` cut to what a message may have, between two characters, and with no white space at its end. A stream's error is
+# sent on with no other bound, and `raw` can be a whole page.
+fn _pe_clip(t) {
+    var had = strlen(t);
+    var n = had;
+    if (n >= PROVIDER_ERR_MSG_CAP) {
+        n = PROVIDER_ERR_MSG_CAP - 1;
+        while (n > 0 && (load8(t + n) & 192) == 128) { n = n - 1; }
+    }
+    while (n > 0 && (load8(t + n - 1) & 255) <= 32) { n = n - 1; }
+    if (n < had) { store8(t + n, 0); }
+    return t;
+}
+
+# _sse_error_message: the provider's own wording out of an error frame, or a plain fallback, as plain text (2.10.2)
+# since it is escaped again on the way out. 2.13.4: all of the reason (provider_err_text), in the request arena.
+# OpenRouter answers 200 once a provider has taken the request, and says here what goes wrong after that.
 fn _sse_error_message(data, dlen) {
-    var m = _json_extract_text(data, dlen, "message", 7);
+    var a = req_arena();
+    var m = provider_err_text(a, data, dlen);
     if (strlen(m) > 0) { return m; }
-    m = _json_extract_text(data, dlen, "error", 5);              # 2.13.2: Ollama's, which is the text itself
+    m = _json_extract_text_a(a, data, dlen, "error", 5);         # 2.13.2: Ollama's, which is the text itself
     if (strlen(m) > 0) { return m; }
     return "the provider reported an error mid-stream but gave no message";
 }

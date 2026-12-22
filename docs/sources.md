@@ -100,6 +100,17 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 
 All read 2026-12-22; none was tried on the provider.
 
+- **Thinking for another server with Anthropic's API** (`thinking_block`). **DeepSeek**, *Using the Anthropic API*: with tools, the
+  whole `content` goes back, its thinking included, or the request can be a 400,
+  <https://api-docs.deepseek.com/guides/anthropic_api>; *Create message*: `signature` is optional in a request, and "the input
+  signature is not validated", <https://api-docs.deepseek.com/api/create-message>. **vLLM** (`entrypoints/anthropic/`), **Ollama**
+  (`anthropic/anthropic.go`) and **llama.cpp** (`tools/server/server-chat.cpp`), their main branches: the block's text goes to the
+  model, and its signature is not read. **MiniMax**, *Anthropic API*: thinking goes back unchanged; its schema does not require the
+  signature.
+- **What a refusal says** (`provider_err_text`, `body_error_status`). **OpenRouter**, *Errors*: a 200 once a provider has taken the
+  request, with a later failure in the body and its status in `error.code`, <https://openrouter.ai/docs/api-reference/errors>.
+  `metadata.raw` and `provider_name` on a provider's refusal, and **MiMo**'s `param`, are from their users' posts (the issue has
+  them).
 - **Thinking on the way back in** (`thinking_in`). **DeepSeek**, *Thinking mode*: with tools, `reasoning_content` must come back,
   <https://api-docs.deepseek.com/guides/thinking_mode>. **Mistral**, *Reasoning*: the whole message goes back, its thinking part
   included, <https://docs.mistral.ai/capabilities/reasoning>. **Groq** refuses the field by its users' reports; its documentation

@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "2.13.3";
+var HOOSH_VERSION = "2.13.4";
 
 # ================================================================
 # Error types
@@ -202,7 +202,7 @@ enum Strategy {
 #   +32 effort_name the client's reasoning_effort word when hoosh knows it ("minimal", "none", "low" ... "max"),
 #                   else 0 — forwarded verbatim to an OpenAI-compatible reasoning model (2.8.0)
 #   +40 usage       1 = the client asked for stream_options.include_usage (2.8.0)
-#   +48 fixes       GEN_FIX_* bits (2.12.5): what this request's OpenAI-shaped body has to say differently
+#   +48 fixes       GEN_FIX_* bits (2.12.5): what this request's body has to say differently
 #   +56 cache       GEN_CACHE_*: the client asked for its prompt to be cached, and for how long (2.13.0)
 #   +64 temp asked, +72 top_p asked: as at +16 and +24, and never changed (2.13.1)
 #   +80 tool_choice, its raw JSON value, and +88 its length; 0 when the client sent none, or no tools (2.13.2)
@@ -220,6 +220,7 @@ enum GenFix {
     GEN_FIX_EFFORT    = 2;   # reasoning_effort goes whatever catalog_reasoning_ok says of the model
     GEN_FIX_TOOLS_OFF = 4;   # reasoning is off for the tools' sake (effort "none")
     GEN_FIX_NO_NONE   = 8;   # the model refused "none"
+    GEN_FIX_NO_THINK  = 16;  # an Anthropic-shaped server refused a thinking block with no signature (2.13.4)
 }
 
 enum GenCache {

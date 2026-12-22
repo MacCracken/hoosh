@@ -19,7 +19,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~24,400 lines / 58 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 3598 assertions, 238 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 3758 assertions, 246 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 54 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -57,7 +57,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
 | **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1) |
-| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; and to Gemini as its level or budget (2.13.2); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2) |
+| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; and to Gemini as its level or budget (2.13.2); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2), as does another server with Anthropic's API, such as DeepSeek's (2.13.4) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
@@ -188,7 +188,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "2.13.3"
+tag = "2.13.4"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -259,7 +259,7 @@ enabled = true
 
 [[providers]]
 type = "Ollama"
-# base_url = "http://localhost:11434"   # default
+# base_url = "http://localhost:11434"   # default; an api_key for an http:// server is sent unencrypted
 priority = 1
 models = ["llama*", "mistral*", "qwen*"]
 
@@ -323,7 +323,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (3598 assertions across 238 groups, and 74 for the client bundle)
+# Run tests (3758 assertions across 246 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

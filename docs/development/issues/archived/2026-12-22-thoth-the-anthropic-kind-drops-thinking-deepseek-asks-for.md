@@ -1,11 +1,14 @@
-# On the `Anthropic` kind a client's thinking is dropped, and DeepSeek's Anthropic address can refuse the request for it — OPEN
+# On the `Anthropic` kind a client's thinking is dropped, and DeepSeek's Anthropic address can refuse the request for it — RESOLVED
 
-**Status:** 🟡 **OPEN.** Reproduced on 2026-12-22 on hoosh 2.13.2 with a stub that refuses. The code is the same in the 2.13.3 working
-tree. Not run on DeepSeek.
-**Placement:** unpinned — backlog. The roadmap has the Claude half under *Fields hoosh does not carry* (Anthropic's signed thinking blocks).
+**Status:** ✅ **RESOLVED** in hoosh 2.13.4 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — thinking on an Anthropic-shaped route*).
+Point 1 is in. The question it left open is answered: DeepSeek's reference has the block's `signature` as optional on the way in, and
+"the input signature is not validated"; vLLM's, Ollama's and llama.cpp's code does not read it. A server that does want one is asked
+again without the thinking, and hoosh remembers. `scripts/wire-smoke.py`'s `reasons` run has a stub with DeepSeek's rule and one with
+Claude's. **Not run on DeepSeek.** Point 2, Claude's own signed blocks, stays on the roadmap under *Fields hoosh does not carry*.
+**Placement:** 2.13.4.
 **Discovered:** 2026-12-22, in the review of thoth 0.63.1.
 **Severity:** Medium. A turn with tools can end, and the `DeepSeek` kind is a way round.
-**Affects:** hoosh 2.13.2 and earlier.
+**Affects:** hoosh 2.13.3 and earlier.
 
 ## Summary
 

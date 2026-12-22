@@ -71,6 +71,13 @@ fn _ollama_embed_to_openai(model, rb, rl) {
     return str_builder_build_a(a, sb);
 }
 
+# What the operator's `[[models]] reasoning` says of the model: 1, 0, or -1 when it says nothing.
+fn _model_reasons(model) {
+    var ce = catalog_config_find(model);
+    if (ce == 0) { return 0 - 1; }
+    return cat_e_reason(ce);
+}
+
 # Append the messages array in the shape the route takes (turns.cyr): Ollama's /api/chat (`ollama` = 1), or OpenAI's
 # with the thinking where this provider has it (2.13.2). The client's own bytes when nothing in them needs changing, and
 # for no route at all.
@@ -82,12 +89,9 @@ fn _sb_add_messages(a, sb, model, messages_raw, messages_len, ollama, route) {
         conv = _ollama_messages_convert_a(a, messages_raw, messages_len);
     } elif (route != 0) {
         var base = route_base_url(route);
-        var reasons = 0 - 1;
-        var ce = catalog_config_find(model);
-        if (ce != 0) { reasons = cat_e_reason(ce); }
         # Google's own OpenAI-shaped endpoint is the one that reads a signature from the call.
         conv = _openai_messages_convert_a(a, messages_raw, messages_len,
-          thinking_in(route_provider(route), base, reasons), _cat_has(base, "googleapis.com"));
+          thinking_in(route_provider(route), base, _model_reasons(model)), _cat_has(base, "googleapis.com"));
     }
     if (conv != 0) {
         str_builder_add_cstr(sb, conv);
@@ -222,7 +226,7 @@ fn model_thinks_unseen(prov, model, gen, st) {
 # It is left out or trimmed, so the request is answered, and the log says so once per model: a client that sends a
 # temperature sends it on every chat. What was said is kept as a hash in a fixed table, because a model's name is the
 # client's to choose: past SAMPLING_TAB_MAX of them nothing more is said. A second table has what was refused
-# (_sampling_refused), which is asked again once it is full.
+# (_sampling_refused, _thinking_goes), which is asked again once it is full.
 var SAMPLING_TAB_MAX = 64;
 var _sampling_said[64];
 var _sampling_no[64];
@@ -410,14 +414,40 @@ fn _openai_shape_effort(model, gen, tools) {
     return 0;
 }
 
+# ── a client's thinking on an Anthropic-shaped route (2.13.4) ──
+
+fn _thinking_key(route, model) {
+    return (hash_str(route_base_url(route)) * 31 + hash_str(model)) * 31 + hash_str("thinking");
+}
+
+# 1 when this request's thinking goes to the provider, as thinking_block has it (turns.cyr), and the server has not
+# refused it.
+fn _thinking_goes(route, model, gen) {
+    if (thinking_block(route_base_url(route), model, _model_reasons(model)) == 0) { return 0; }
+    if (gen_has_fix(gen, GEN_FIX_NO_THINK) == 1) { return 0; }
+    return _sampling_tab_has(&_sampling_no, _thinking_key(route, model)) == 0;
+}
+
+# After a 400 with the words `m`: 1 when it is over a thinking block's signature, from a server that checks it after
+# all (Claude by another name, behind a proxy). The request goes again without the thinking, and so do the next ones.
+fn _thinking_refused(route, model, gen, m) {
+    if (_cat_has(m, "thinking") == 0 || _cat_has(m, "signature") == 0) { return 0; }
+    if (_thinking_goes(route, model, gen) == 0) { return 0; }
+    gen_add_fix(gen, GEN_FIX_NO_THINK);
+    _sampling_tab_add(&_sampling_no, _thinking_key(route, model));
+    _sampling_note(model, "refuses thinking with no signature: a client's is left out");
+    return 1;
+}
+
 # After a 400: when it is one of the refusals above, from a model or a server openai_shape did not know, change the
 # options to what it asks for and return 1, so the forward sends the request again (FWD_AGAIN). 0 otherwise. The
 # refusals are matched on OpenAI's own sentences, which a proxy in front of it passes on.
 fn openai_refusal_fix(route, model, gen, tools) {
     var prov = route_provider(route);
     if (gen == 0 || provider_last_error_status() != 400) { return 0; }
-    if (prov == PROV_ANTHROPIC || prov == PROV_GOOGLE || prov == PROV_OLLAMA) { return 0; }
+    if (prov == PROV_GOOGLE || prov == PROV_OLLAMA) { return 0; }
     var m = provider_last_error_msg();
+    if (prov == PROV_ANTHROPIC) { return _thinking_refused(route, model, gen, m); }
     if (_cat_has(m, "'max_tokens' is not supported with this model. Use 'max_completion_tokens'") == 1) {
         if (gen_has_fix(gen, GEN_FIX_MAXC) == 1) { return 0; }
         gen_add_fix(gen, GEN_FIX_MAXC);
@@ -676,7 +706,7 @@ fn _remote_stream_opts(route) {
 
 # route_is_remote moved to route.cyr (2.9.10): it is a route predicate, and health.cyr needed nothing else from here.
 
-# Chat-completion HTTP path for a provider.
+# Chat-completion HTTP path for a provider. Not Google's, which has the model in it (_gemini_url, _local_path).
 fn _provider_path(route) {
     if (route_provider(route) == PROV_OLLAMA) { return "/api/chat"; }
     if (route_provider(route) == PROV_ANTHROPIC) { return "/v1/messages"; }
@@ -937,27 +967,41 @@ fn _anthropic_user(sb, t, cache) {
 # An assistant's message: a string as a string, and with tool calls (or a list) its text and a tool_use block for each
 # call, whose `arguments` string becomes the `input` object (_sb_add_call_args). Returns 0 when there is nothing in it
 # to send and there was thinking, which is all it said.
-fn _anthropic_assistant(sb, t) {
+#
+# 2.13.4: `blocks` = 1 for a server that takes the client's thinking (_thinking_goes): it is the first block then,
+# unless the content has its own. A message that only thought is still left out: no server asks for that one.
+fn _anthropic_assistant(sb, t, blocks) {
     var s[16];
     var tail[8];
     var blank = 1;
     var list = turn_has_list(t);
+    var thought = load64(t + TURN_THINK + 8) > 0;
+    if (thought == 0 || turn_has_block(t) == 1) { blocks = 0; }
     if (turn_string(t, &s) == 1) { blank = _json_blank(load64(&s), load64(&s + 8)); }
     str_builder_add_cstr(sb, "{\"role\":\"assistant\",\"content\":");
     if (list == 0 && load64(t + TURN_CALLS) < 0) {
-        if (blank == 1 && load64(t + TURN_THINK + 8) > 0) { return 0; }
-        _sb_add_quoted(sb, &s);
-        str_builder_putc(sb, '}');
-        return 1;
+        if (blank == 1 && thought == 1) { return 0; }
+        if (blocks == 0) {
+            _sb_add_quoted(sb, &s);
+            str_builder_putc(sb, '}');
+            return 1;
+        }
     }
     var n = 0;
     str_builder_putc(sb, '[');
-    if (list == 1) { n = _anthropic_blocks(sb, t, 0, &tail); }
+    if (blocks == 1) {
+        str_builder_add_cstr(sb, "{\"type\":\"thinking\",\"thinking\":");
+        _sb_add_quoted(sb, t + TURN_THINK);
+        str_builder_putc(sb, '}');
+        n = 1;
+    }
+    if (list == 1) { n = _anthropic_blocks(sb, t, n, &tail); }
     if (blank == 0) {
+        if (n > 0) { str_builder_putc(sb, ','); }
         str_builder_add_cstr(sb, "{\"type\":\"text\",\"text\":");
         _sb_add_quoted(sb, &s);
         str_builder_putc(sb, '}');
-        n = 1;
+        n = n + 1;
     }
     if (load64(t + TURN_CALLS) >= 0) {
         var call[CALL_SIZE];
@@ -979,7 +1023,7 @@ fn _anthropic_assistant(sb, t) {
         }
     }
     str_builder_add_cstr(sb, "]}");
-    if (n == 0 && load64(t + TURN_THINK + 8) > 0) { return 0; }
+    if (n == blocks && thought == 1) { return 0; }
     return 1;
 }
 
@@ -1037,7 +1081,7 @@ fn _sb_add_anthropic_choice(sb, model, gen, pmode) {
 # 2.13.2: every message is written from what turns.cyr reads of it. Its role and its content are all Anthropic takes on
 # one, and it refuses a field it does not know, so a client that sent a model's thinking back (reasoning_content) had
 # its request refused, and an image in OpenAI's shape was refused with it. The thinking is left out: Anthropic wants
-# its own signed blocks, or none.
+# its own signed blocks, or none. 2.13.4: that is Claude. Another server with this API is given it (`blocks` = 1).
 #
 # 2.13.0: for a client that asked for its prompt to be cached (gen_cache), `system` is one block for each of the
 # client's system messages, with a breakpoint on the first and on the last, and the request has the top-level
@@ -1047,7 +1091,7 @@ fn _sb_add_anthropic_choice(sb, model, gen, pmode) {
 # 2.11.2 (ADR 013): built in `a`, the request arena, with every part appended in place and read in place. Through
 # 2.11.1 a forwarded Anthropic request kept about 1 KB on the heap: three builders and their builds, a str_new copy of
 # every part, and a 16-byte record for every field it looked at (scripts/memory-growth.py --provider anthropic).
-fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_raw, tools_len, gen, cat_e) {
+fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_raw, tools_len, gen, cat_e, blocks) {
     var cache = gen_cache(gen);
     var sys_n = 0;                                # system blocks written, when the prompt is to be cached
     # The cache is looked for 20 blocks back from a breakpoint and no further, and a round of ten calls is 20 blocks.
@@ -1101,7 +1145,7 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
                 tail = _anthropic_result(msgs_sb, &t);
             } elif (role == TR_ASSISTANT) {
                 # nothing left of one that only thought: Anthropic refuses an empty message
-                if (_anthropic_assistant(msgs_sb, &t) == 0) {
+                if (_anthropic_assistant(msgs_sb, &t, blocks) == 0) {
                     store64(msgs_sb + 8, from);
                     first = from == 1;
                 }
@@ -1193,8 +1237,9 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
 
 # Non-streaming Anthropic body (the common case). `gen` = the per-request
 # generation options (thinking effort + sampling, 2.5.2; was a bare effort i64). In the request arena (2.11.2).
-fn _build_anthropic_body(model, messages_raw, messages_len, tools_raw, tools_len, gen, cat_e) {
-    return _build_anthropic_body_x(req_arena(), model, messages_raw, messages_len, 0, tools_raw, tools_len, gen, cat_e);
+fn _build_anthropic_body(model, messages_raw, messages_len, tools_raw, tools_len, gen, cat_e, blocks) {
+    return _build_anthropic_body_x(req_arena(), model, messages_raw, messages_len, 0, tools_raw, tools_len, gen, cat_e,
+      blocks);
 }
 
 # Anthropic /v1/messages body from a bare prompt (no messages array), in the request arena (2.11.2).
@@ -1254,14 +1299,35 @@ fn extract_gemini_tokens(body, blen) {
     return _pack_tokens(prompt, comp);
 }
 
+# A model's name in a URL's path (2.13.4). It is the client's: a `?` in it began a query, and a space ends the path in
+# the request line hoosh writes to an http server itself.
+fn _sb_add_path(sb, s) {
+    var hex = "0123456789ABCDEF";
+    var i = 0;
+    var c = load8(s) & 255;
+    while (c != 0) {
+        # "  #  %  <  >  ?  \ and whatever is not printable ASCII
+        if (c <= 32 || c >= 127 || c == 34 || c == 35 || c == 37 || c == 60 || c == 62 || c == 63 || c == 92) {
+            str_builder_putc(sb, 37);
+            str_builder_putc(sb, load8(hex + c / 16));
+            str_builder_putc(sb, load8(hex + c % 16));
+        } else {
+            str_builder_putc(sb, c);
+        }
+        i = i + 1;
+        c = load8(s + i) & 255;
+    }
+    return 0;
+}
+
 # base + "/v1beta/models/<model>:generateContent?key=<key>" -> fresh cstr, in the request arena (2.11.2, as the other
 # URLs and headers below: a remote request kept each on the heap through 2.11.1).
 # Gemini authenticates via the key query param (no Authorization header).
 fn _gemini_url(base, model, key) {
     var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model) + _cstr_len0(key));
-    str_builder_add_cstr(sb, base);
+    sb_add_bytes(sb, base, url_base_len(base, "/v1beta/models/"));
     str_builder_add_cstr(sb, "/v1beta/models/");
-    str_builder_add_cstr(sb, model);
+    _sb_add_path(sb, model);
     str_builder_add_cstr(sb, ":generateContent");
     if (key != 0) {
         str_builder_add_cstr(sb, "?key=");
@@ -1274,9 +1340,9 @@ fn _gemini_url(base, model, key) {
 # an SSE stream of candidate deltas (key stays in the query string).
 fn _gemini_url_stream(base, model, key) {
     var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model) + _cstr_len0(key));
-    str_builder_add_cstr(sb, base);
+    sb_add_bytes(sb, base, url_base_len(base, "/v1beta/models/"));
     str_builder_add_cstr(sb, "/v1beta/models/");
-    str_builder_add_cstr(sb, model);
+    _sb_add_path(sb, model);
     str_builder_add_cstr(sb, ":streamGenerateContent?alt=sse");
     if (key != 0) {
         str_builder_add_cstr(sb, "&key=");
@@ -1285,16 +1351,25 @@ fn _gemini_url_stream(base, model, key) {
     return sb_cstr(sb);
 }
 
+# The path a chat is asked on at an http server. 2.13.4: Gemini's too, which was sent its own body on OpenAI's path. Its
+# key is not in it: http_client.cyr adds a route's key to whatever it asks.
+fn _local_path(route, model, stream) {
+    if (route_provider(route) != PROV_GOOGLE) { return _provider_path(route); }
+    if (stream == 1) { return _gemini_url_stream("", model, 0); }
+    return _gemini_url("", model, 0);
+}
+
 # strlen, or 0 for a null pointer.
 fn _cstr_len0(s) {
     if (s == 0) { return 0; }
     return strlen(s);
 }
 
-# base_url + path -> fresh cstr (e.g. "https://api.openai.com/v1/chat/completions")
+# base_url + path -> fresh cstr (e.g. "https://api.openai.com/v1/chat/completions"). 2.13.4: a "/v1" or '/' at the end
+# of base_url is not doubled (urlparse.cyr url_base_len).
 fn _provider_url(base, path) {
     var sb = sb_room_a(req_arena(), 16 + strlen(base) + strlen(path));
-    str_builder_add_cstr(sb, base);
+    sb_add_bytes(sb, base, url_base_len(base, path));
     str_builder_add_cstr(sb, path);
     return sb_cstr(sb);
 }
@@ -1591,11 +1666,24 @@ fn _extract_openai_tool_calls(rb, rbl) {
 # 2.10.2: `message` is decoded here, so what provider_err_set clips and every writer escapes is plain text. It was
 # stored escaped: a clip could leave a `\` that swallowed the closing quote, and an SSE error reached the client
 # with its backslashes doubled.
+#
+# 2.13.4: the reason is more than `message` at OpenRouter and MiMo (provider_err.cyr provider_err_text).
 fn _provider_err_capture(status, body, blen) {
     if (body == 0 || blen <= 0) { return provider_err_set(status, 0, 0); }
-    var msg = _json_extract_text(body, blen, "message", 7);
+    var msg = provider_err_text(req_arena(), body, blen);
     if (strlen(msg) > 0) { return provider_err_set(status, msg, strlen(msg)); }
     return provider_err_set(status, body, blen);
+}
+
+# A provider's refusal of status `st` (2.13.4: one function for each way it comes). Its reason is kept for the log and
+# the client (2.6.5). Returns what the forward answers: FWD_AGAIN when the options now have right what was refused
+# (2.12.5), FWD_PERMANENT for a 4xx that is not 408/429, which fails the same on every attempt (2.5.3), or 0.
+fn _forward_refused(route, model, gen, tools, st, body, len) {
+    _provider_err_capture(st, body, len);
+    if (status_retryable(st) == 1) { return 0; }
+    if (openai_refusal_fix(route, model, gen, tools) == 1) { return FWD_AGAIN; }
+    hlog_warn(provider_err_log_line());
+    return FWD_PERMANENT;
 }
 
 fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw, tools_len, gen) {
@@ -1615,7 +1703,8 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         if (messages_raw != 0) {
             # 2.8.0: the model's live catalog entry on THIS route shapes the thinking fields (catalog.cyr).
             body = _build_anthropic_body(model, messages_raw, messages_len,
-              tools_raw, tools_len, gen, catalog_find_on(PROV_ANTHROPIC, base, model));
+              tools_raw, tools_len, gen, catalog_find_on(PROV_ANTHROPIC, base, model),
+              _thinking_goes(route, model, gen));
         } else {
             body = _build_anthropic_body_prompt(model, prompt);
         }
@@ -1639,7 +1728,6 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     }
     body = images_put_back(a, body, gen_images(gen));      # 2.13.2 (images.cyr)
     var blen = strlen(body);
-    var path = _provider_path(route);
     provider_err_reset();           # 2.6.5: this attempt's provider error, if any
 
     var rb = 0;
@@ -1652,7 +1740,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         if (is_google == 1) {
             url = _gemini_url(base, model, route_api_key(route));
         } else {
-            url = _provider_url(base, path);
+            url = _provider_url(base, _provider_path(route));
         }
         var hdrs = _provider_headers(route);
         # 2.9.3: in this thread's scratch arena; the body is copied out below (rb).
@@ -1665,15 +1753,8 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
             # fixed sentence, so the single most useful fact in the whole failure — what the provider
             # actually said — reached neither the log nor the caller. An operator watching thoth get
             # an empty completion had `provider: permanent error, not retrying` and nothing else.
-            _provider_err_capture(sst, sandhi_http_body(sresp), sandhi_http_body_len(sresp));
-            # 2.5.3: a 4xx that is not 408/429 will fail identically on every
-            # attempt — report it as permanent so retry_forward stops now.
-            if (status_retryable(sst) == 0) {
-                if (openai_refusal_fix(route, model, gen, tools_len > 0) == 1) { return FWD_AGAIN; }    # 2.12.5
-                hlog_warn(provider_err_log_line());
-                return FWD_PERMANENT;
-            }
-            return 0;
+            return _forward_refused(route, model, gen, tools_len > 0, sst, sandhi_http_body(sresp),
+              sandhi_http_body_len(sresp));
         }
         # Copy into a buffer with 1 byte of slack: the extractors below
         # null-terminate in place (store8(buf+len, 0)), and sandhi's body
@@ -1686,21 +1767,18 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         store8(rb + rbl, 0);
     } else {
         # Local path: raw socket to the URL's host:port, plaintext.
-        var resp = http_post_local(base, path, body, blen);
+        var resp = http_req_route(route, "POST", _local_path(route, model, 0), body, blen);
         if (resp == 0) { return 0; }
         var lst = http_status(resp);
         if (lst < 200 || lst >= 300) {
-            _provider_err_capture(lst, http_body(resp), http_body_len(resp));   # 2.6.5
-            if (status_retryable(lst) == 0) {
-                if (openai_refusal_fix(route, model, gen, tools_len > 0) == 1) { return FWD_AGAIN; }    # 2.12.5
-                hlog_warn(provider_err_log_line());
-                return FWD_PERMANENT;
-            }
-            return 0;
+            return _forward_refused(route, model, gen, tools_len > 0, lst, http_body(resp), http_body_len(resp));
         }
         rb = http_body(resp);
         rbl = http_body_len(resp);
     }
+    # 2.13.4: a refusal that came as a 200
+    var est = body_error_status(rb, rbl);
+    if (est != 0) { return _forward_refused(route, model, gen, tools_len > 0, est, rb, rbl); }
 
     # 2.11.2 (ADR 013): the reply text in the request arena, as the record that carries it; the completion body copies
     # it, and nothing else keeps it. Through 2.11.1 it was a heap copy per forward. 2.13.2: and the thinking, both from
@@ -1793,6 +1871,29 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     return result;
 }
 
+# The body of a streamed request, in its provider's shape, tools included, and in the request arena (reqmem.cyr): it has
+# been sent before the stream's first read. 2.13.4: from relay.cyr, for both ways a stream is asked for. Over http every
+# provider but Ollama was sent OpenAI's. Ollama's own shape is for /api/chat, which is asked only over http
+# (_remote_stream_url).
+fn _stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
+    var a = req_arena();
+    var prov = route_provider(route);
+    var body = 0;
+    if (prov == PROV_ANTHROPIC) {
+        body = _build_anthropic_body_x(a, model, msg_raw, msg_len, 1, tools_raw, tools_len, gen,
+          catalog_find_on(PROV_ANTHROPIC, route_base_url(route), model), _thinking_goes(route, model, gen));
+    } elif (prov == PROV_GOOGLE) {
+        body = _build_gemini_body(model, msg_raw, msg_len, tools_raw, tools_len, gen);
+    } else {
+        var native = prov == PROV_OLLAMA && route_is_remote(route) == 0;
+        body = _build_chat_body_raw_x(a, model, msg_raw, msg_len, tools_raw, tools_len, gen, native, route, 1);
+    }
+    return images_put_back(a, body, gen_images(gen));      # 2.13.2 (images.cyr)
+}
+
+# What is read of a local stream's refusal: OpenRouter's has another provider's whole answer in it.
+const REFUSAL_MAX = 16383;
+
 # Open a streaming connection to provider.
 # Returns backend fd (caller reads chunks + closes).
 # Returns -1 on a failure worth retrying, FWD_PERMANENT (2.10.2) on one that is not, or FWD_AGAIN, as provider_forward
@@ -1800,7 +1901,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
 # 2.6.1: `tools_raw/tools_len` were added. They had never existed on this path — the local
 # streaming body was built with a hardcoded `0, 0`, so a locally-served model was asked WITHOUT
 # the caller's tools and answered, correctly, that it had none. Remote providers were unaffected
-# (handle_chat_stream's remote branch forwards them via _remote_stream_body), which is why the
+# (handle_chat_stream's remote branch has always forwarded them), which is why the
 # symptom read as "only cloud models can use tools". Since `[hoosh].stream` defaults on in
 # clients, this was the default local experience.
 fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, tools_len, gen) {
@@ -1813,15 +1914,8 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
     # providers stream incrementally via sandhi_http_stream in the handler
     # (handle_chat_stream's remote branch) and never reach here.
     if (route_is_remote(route) == 1) { return 0 - 1; }
-    var base = route_base_url(route);
-    # 2.10.3: in the request arena (reqmem.cyr), and sent before this returns.
-    var body = _build_chat_body_raw_x(req_arena(),
-      model, messages_raw, messages_len, tools_raw, tools_len, gen,
-      (route_provider(route) == PROV_OLLAMA), route, 1);
-    body = images_put_back(req_arena(), body, gen_images(gen));      # 2.13.2 (images.cyr)
-    var blen = strlen(body);
-    var path = _provider_path(route);
-    var fd = http_post_stream(base, path, body, blen);
+    var body = _stream_body(route, model, messages_raw, messages_len, tools_raw, tools_len, gen);
+    var fd = http_stream_route(route, _local_path(route, model, 1), body, strlen(body));
     if (fd < 0) { return 0 - 1; }
     # Read and CHECK the response head. stream_skip_headers already pulls the
     # whole header block into hdr_buf, so the status line was sitting there and
@@ -1840,12 +1934,9 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
     if (sst < 200 || sst >= 300) {
         # Capture a bounded prefix of the error body so the caller can report
         # WHY, then stop — the caller's _sse_error_chunk path takes over.
-        var ebuf = alloc_via(req_arena(), 1024);   # 2.11.2: in the request arena (provider_err_set copies it)
+        var ebuf = alloc_via(req_arena(), REFUSAL_MAX + 1);   # 2.11.2: in the request arena, and copied out of it
         var elen = 0;
-        if (ebuf != 0) {
-            var er = upstream_read(fd, ebuf, 1023);
-            if (er > 0) { elen = er; }
-        }
+        if (ebuf != 0) { elen = stream_refusal_body(fd, hdr_buf, skip, ebuf, REFUSAL_MAX); }
         _provider_err_capture(sst, ebuf, elen);
         sys_close(fd);
         if (openai_refusal_fix(route, model, gen, tools_len > 0) == 1) { return FWD_AGAIN; }    # 2.12.5

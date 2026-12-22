@@ -62,16 +62,56 @@ fn url_host(url) {
     return h;
 }
 
+# Where the path of a base url begins: at its '/', or at its end when it has none.
+fn _url_path_at(url) {
+    if (url == 0) { return 0; }
+    var i = _url_host_start(url);
+    var c = load8(url + i);
+    while (c != 0 && c != 47 && c != 63 && c != 35) {      # / ? #
+        i = i + 1;
+        c = load8(url + i);
+    }
+    return i;
+}
+
+# How much of a base url goes before `path`, one of hoosh's own ("/v1/models"). 2.13.4: a '/' at its end is not doubled,
+# nor is "/v1", which many clients want there and hoosh's paths have themselves.
+# An http server's path was dropped until then, so one behind a proxy, at http://host/llm, could not be reached. What
+# worked by its being dropped still does, so there the part that `path` begins with is not doubled either ("/api" of
+# Ollama's). Over https it always was: a proxy at https://host/api that passes on what follows is asked /api/api/chat.
+fn url_base_len(url, path) {
+    var at = _url_path_at(url);
+    var e = at;
+    if (url == 0) { return 0; }
+    while (load8(url + e) != 0 && load8(url + e) != 63 && load8(url + e) != 35) { e = e + 1; }
+    while (e > at && load8(url + e - 1) == 47) { e = e - 1; }
+    if (e - at >= 3 && memeq(url + e - 3, "/v1", 3) == 1) { return e - 3; }
+    if (_url_host_start(url) == 8) { return e; }
+    var n = 1;                                              # the path's first part, with its '/'
+    while (load8(path + n) != 0 && load8(path + n) != 47) { n = n + 1; }
+    if (e - at >= n && memeq(url + e - n, path, n) == 1) { return e - n; }
+    return e;
+}
+
 # 1 when the url's host is OpenAI's own API: api.openai.com, or a regional name under it (eu.api.openai.com). What its
 # current models refuse is that endpoint's rule, not the wire format's: another server behind an `openai` route may
 # know only the older names (2.12.5, provider.cyr openai_shape).
-fn url_is_openai(url) {
+fn url_is_openai(url) { return _url_host_in(url, "api.openai.com"); }
+
+# 1 when it is Anthropic's own, where the model is always Claude (2.13.4, turns.cyr thinking_block).
+fn url_is_anthropic(url) { return _url_host_in(url, "anthropic.com"); }
+
+fn url_is_deepseek(url) { return _url_host_in(url, "deepseek.com"); }
+
+# 1 when the url's host is `name`, or a name under it.
+fn _url_host_in(url, name) {
     var start = _url_host_start(url);
     var n = _url_host_len(url, start);
-    if (n < 14) { return 0; }
+    var k = strlen(name);
+    if (n < k) { return 0; }
     var h = url + start;
-    if (memeq(h + n - 14, "api.openai.com", 14) == 0) { return 0; }
-    if (n == 14 || load8(h + n - 15) == 46) { return 1; }
+    if (memeq(h + n - k, name, k) == 0) { return 0; }
+    if (n == k || load8(h + n - k - 1) == 46) { return 1; }
     return 0;
 }
 

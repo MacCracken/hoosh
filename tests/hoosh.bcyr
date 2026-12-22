@@ -796,7 +796,7 @@ fn main() {
     i = 0;
     while (i < 5000) {
         req_arena_begin();
-        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, 0, 0);
+        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, 0, 0, 0);
         i = i + 1;
     }
     bench_batch_stop(b, 5000);
@@ -846,7 +846,7 @@ fn main() {
     while (i < 100) {
         req_arena_begin();
         images_set_aside(ra, im_msgs, im_len, &im_out);
-        var im_body = _build_anthropic_body_x(ra, b_llama3, load64(&im_out), load64(&im_out + 8), 0, 0, 0, 0, 0);
+        var im_body = _build_anthropic_body_x(ra, b_llama3, load64(&im_out), load64(&im_out + 8), 0, 0, 0, 0, 0, 0);
         images_put_back(ra, im_body, load64(&im_out + 16));
         i = i + 1;
     }
@@ -886,7 +886,7 @@ fn main() {
     i = 0;
     while (i < 5000) {
         req_arena_begin();
-        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, js_gen, 0);
+        _build_anthropic_body_x(ra, b_llama3, js_msgs, js_mlen, 0, js_tools, js_tlen, js_gen, 0, 0);
         i = i + 1;
     }
     bench_batch_stop(b, 5000);
@@ -917,6 +917,52 @@ fn main() {
         i = i + 1;
     }
     bench_batch_stop(b, 100000);
+    bench_report(b);
+
+    # 2.13.4: the head of a request to an http server, with its route's key and the path of its base_url (http_client.cyr).
+    var hd_base = _b_s("http://127.0.0.1:4000/llm");
+    var hd_path = _b_s("/v1/chat/completions");
+    var hd_host = _b_s("127.0.0.1");
+    var hd_rt = route_new(PROV_VLLM, 1, hd_base);
+    store64(hd_rt + ROUTE_API_KEY, _b_s("sk-0123456789abcdef0123456789abcdef"));
+    var hd_buf[2048];
+    b = bench_new("http_request_head");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100000) {
+        _build_req_header(&hd_buf, "POST", hd_base, hd_path, hd_host, hd_rt, 5000, 2048);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100000);
+    bench_report(b);
+
+    # 2.13.4: one event of a local server's stream, from its line to the client's chunk (relay.cyr _local_stream_line).
+    var sl_ev = _b_s("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" token\"},\"finish_reason\":null}]}");
+    var sl_av = _b_s("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" token\"}}");
+    var sl_oc = outcome_new();
+    var sl_oa[STREAM_CTX];
+    var sl_an[STREAM_CTX];
+    stream_ctx(&sl_oa, dn, b_llama3, route_new(PROV_VLLM, 1, "http://127.0.0.1:1"), sl_oc);
+    stream_ctx(&sl_an, dn, b_llama3, route_new(PROV_ANTHROPIC, 1, "http://127.0.0.1:1"), sl_oc);
+    b = bench_new("stream_line_openai");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 20000) {
+        req_arena_begin();
+        _local_stream_line(&sl_oa, sl_ev, strlen(sl_ev));
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20000);
+    bench_report(b);
+    b = bench_new("stream_line_anthropic");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 20000) {
+        req_arena_begin();
+        _local_stream_line(&sl_an, sl_av, strlen(sl_av));
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20000);
     bench_report(b);
     sys_close(dn);
 

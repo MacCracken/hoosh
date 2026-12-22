@@ -290,6 +290,36 @@ fn thinking_in(prov, base, reasons) {
     return THINK_AS_IS;
 }
 
+# The same for an Anthropic-shaped body (2.13.4): 1 when it goes as a block of Anthropic's own, first in its message.
+# DeepSeek's Anthropic address wants the thinking of a round of tool calls back, and can refuse the request without it;
+# vLLM, Ollama and llama.cpp give it to the model. None of them looks at the block's signature, which hoosh does not
+# have (docs/sources.md). Claude's own servers do, and refuse a block without one, so it is left out there, and for a
+# Claude model at any other address, which is a proxy for them. DeepSeek takes a Claude name for a model of its own.
+# Through 2.13.3 it was left out everywhere.
+fn thinking_block(base, model, reasons) {
+    if (base == 0 || reasons == 0 || url_is_anthropic(base) == 1) { return 0; }
+    if (_cat_has(model, "claude") == 1) { return url_is_deepseek(base); }
+    return 1;
+}
+
+# 1 when a list content has a thinking block in it already, from a client that speaks Anthropic's own.
+fn turn_has_block(t) {
+    if (turn_has_list(t) == 0) { return 0; }
+    var part[PART_SIZE];
+    var type[16];
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        if (load64(&part + PART_KIND) == PART_OTHER) {
+            var v = _json_own_value(load64(t), load64(&part + PART_END), load64(&part + PART_AT), "type", 4);
+            if (v >= 0 && _oc_str_at(load64(t), load64(t + TURN_LEN), v, &type) == 1) {
+                if (_span_is(&type, "thinking") == 1 || _span_is(&type, "redacted_thinking") == 1) { return 1; }
+            }
+        }
+        i = part_next(t, i, &part);
+    }
+    return 0;
+}
+
 fn _sb_add_quoted(sb, span) {
     str_builder_putc(sb, 34);
     sb_add_bytes(sb, load64(span), load64(span + 8));

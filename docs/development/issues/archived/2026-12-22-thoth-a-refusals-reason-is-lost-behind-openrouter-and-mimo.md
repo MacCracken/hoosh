@@ -1,11 +1,15 @@
-# A provider's reason for refusing is lost when it is not in the first `message` — OPEN
+# A provider's reason for refusing is lost when it is not in the first `message` — RESOLVED
 
-**Status:** 🟡 **OPEN.** Reproduced on 2026-12-22 on hoosh 2.13.2 with a stub provider. The code is the same in the 2.13.3 working tree.
-Not run on the real providers.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.4 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — all of a provider's reason*).
+Both points are in, buffered and in a stream: `Provider returned error (DeepSeek): The reasoning_content …` and
+`Param Incorrect: The reasoning_content …`. MiMo's behind OpenRouter is read too. One more way it was lost was found on the way:
+OpenRouter answers 200 once a provider has taken the request and puts a later refusal in the body, which a buffered request
+read as an empty reply. `scripts/wire-smoke.py`'s `reasons` run has stubs that refuse in each of these ways. **Not run on the real
+providers.** thoth needs no change.
+**Placement:** 2.13.4.
 **Discovered:** 2026-12-22, in the review of thoth 0.63.1.
 **Severity:** Medium. A turn with tools ends, and the way round is another provider kind.
-**Affects:** hoosh 2.13.2 and earlier.
+**Affects:** hoosh 2.13.3 and earlier.
 
 ## Summary
 

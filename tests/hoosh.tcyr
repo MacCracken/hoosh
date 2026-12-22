@@ -1345,7 +1345,7 @@ fn _t2102_error_capture() {
     # An SSE frame's message goes through the same decode.
     assert_streq(_json_text("a\\\"b\\\\c"), "a\"b\\c", "text: a value on its way into a sentence");
     assert_streq(_json_text(""), "", "text: empty");
-    assert_streq(_json_extract_text(_t_copy("{\"other\":1}"), 11, "message", 7), "", "text: no such key");
+    assert_streq(_json_extract_text_a(req_arena(), _t_copy("{\"other\":1}"), 11, "message", 7), "", "text: no such key");
     var fr = _t_copy("{\"type\":\"error\",\"error\":{\"message\":\"no \\\"such\\\" model\"}}");
     assert_streq(_sse_error_message(fr, strlen(fr)), "no \"such\" model", "sse: the frame's message is plain text");
     return 0;
@@ -2334,18 +2334,15 @@ fn _t_skip_pipe(text, buf_sz) {
     return off;
 }
 
-# Bytes past `cap` the header builder wrote, over every cap from 0 to 400 (0 = it never overran).
-# `post` 1 drives _build_post_header, 0 _build_req_header("GET", ...).
-fn _t_hdr_overruns(post) {
+# Bytes past `cap` the header builder wrote, over every cap from 0 to 400 (0 = it never overran), with the key of `route`.
+fn _t_hdr_overruns(route) {
     var bad = 0;
     var buf = alloc(512);
     var cap = 0;
     while (cap <= 400) {
         var i = 0;
         while (i < 512) { store8(buf + i, 170); i = i + 1; }
-        var r = 0;
-        if (post == 1) { r = _build_post_header(buf, "/p", "h", 7, cap); }
-        else { r = _build_req_header(buf, "GET", "/p", "h", 7, cap); }
+        var r = _build_req_header(buf, "GET", "http://h/b", "/p", "h", route, 7, cap);
         if (r > cap) { bad = bad + 1; }
         i = cap;
         while (i < 512) {
@@ -2560,10 +2557,10 @@ fn _t2103_trace_wire() {
     trace_begin(req, strlen(req));
     var own = _t2103_copy(trace_current_or_new());
     var hb = alloc(2048);
-    var hl = _build_post_header(hb, "/api/chat", "127.0.0.1", 2, 2048);
+    var hl = _build_req_header(hb, "POST", "http://127.0.0.1", "/api/chat", "127.0.0.1", 0, 2, 2048);
     assert_eq(_t_has(hb, hl, _t_cat("\r\ntraceparent: ", own)), 1, "wire: a local backend is sent hoosh's own");
     assert_eq(_t_has(hb, hl, "00f067aa0ba902b7"), 0, "wire: and not the caller's span id (2.10.2 forwarded it)");
-    hl = _build_req_header(hb, "GET", "/api/tags", "127.0.0.1", 0, 2048);
+    hl = _build_req_header(hb, "GET", "http://127.0.0.1", "/api/tags", "127.0.0.1", 0, 0, 2048);
     assert_eq(_t_has(hb, hl, _t_cat("\r\ntraceparent: ", own)), 1, "wire: on every method");
     var rt = route_new(PROV_OPENAI, 1, "https://api.example");
     var h = _provider_headers(rt);
@@ -3593,11 +3590,11 @@ fn _t2112_provider_paths() {
     var tl = strlen(tools);
     var g = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);   # on the heap: the arena is released below
     req_arena_begin();
-    _build_anthropic_body_x(req_arena(), "claude", msgs, ml, 0, tools, tl, g, 0);
+    _build_anthropic_body_x(req_arena(), "claude", msgs, ml, 0, tools, tl, g, 0, 0);
     _build_gemini_body_a(req_arena(), "gemini-2.0-flash", msgs, ml, tools, tl, 0);
     req_arena_begin();
     var u0 = alloc_used();
-    var ab = _build_anthropic_body_x(req_arena(), "claude", msgs, ml, 0, tools, tl, g, 0);
+    var ab = _build_anthropic_body_x(req_arena(), "claude", msgs, ml, 0, tools, tl, g, 0, 0);
     var gb = _build_gemini_body_a(req_arena(), "gemini-2.0-flash", msgs, ml, tools, tl, 0);
     assert_eq(alloc_used() - u0, 0, "bodies: an Anthropic and a Gemini body take nothing from the heap (2.11.1: ~1 KB)");
     var abl = strlen(ab);
@@ -4447,7 +4444,7 @@ fn _t2124_parses(body) {
 fn _t2124_bodies(args, an, ol, what) {
     var m = _t2124_msgs(args);
     var ml = strlen(m);
-    var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0);
+    var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0, 0);
     assert_eq(_t2124_parses(b), 1, _t_cat("anthropic body parses: ", what));
     var w = _t_cat("{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"write_file\",\"input\":", an);
     w = _t_cat(w, "},{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"g\",\"input\":{\"z\":1}}]}");
@@ -4721,7 +4718,7 @@ fn _t2124_provider_bodies() {
     # No `arguments` at all is a call with none, and nothing to log.
     splice_warn_begin();
     var none = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}]";
-    var nb = _build_anthropic_body("m", none, strlen(none), 0, 0, 0, 0);
+    var nb = _build_anthropic_body("m", none, strlen(none), 0, 0, 0, 0, 0);
     assert_eq(_t_has(nb, strlen(nb), "\"name\":\"f\",\"input\":{}}"), 1, "anthropic: no arguments, {}");
     nb = _build_chat_body_raw("m", none, strlen(none), 0, 0, 0, 1, 0);
     assert_eq(_t_has(nb, strlen(nb), "\"name\":\"f\",\"arguments\":{}}"), 1, "ollama: no arguments, {}");
@@ -4753,7 +4750,7 @@ fn _t2124_raw_objects() {
     while (i < vec_len(bads)) {
         var t = vec_get(bads, i);
         splice_warn_begin();
-        b = _build_anthropic_body("m", hi, strlen(hi), t, strlen(t), 0, 0);
+        b = _build_anthropic_body("m", hi, strlen(hi), t, strlen(t), 0, 0, 0);
         assert_eq(_t2124_parses(b) * 10 + _t_has(b, strlen(b), "\"input_schema\":{}}]"), 11, _t_cat("anthropic: {} for ", t));
         b = _build_gemini_body("m", hi, strlen(hi), t, strlen(t), 0);
         assert_eq(_t2124_parses(b) * 10 + _t_has(b, strlen(b), "\"parameters\":{}}]"), 11, _t_cat("gemini: {} for ", t));
@@ -4787,7 +4784,7 @@ fn _t2124_worker(which) {
     var i = 0;
     while (i < 5000) {
         req_arena_begin();
-        var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0);
+        var b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0, 0);
         if (_cmp_substr(b, strlen(b), want, wl) < 0) { atomic_fetch_add(&_t2124_wrong, 1); }
         if (thread_local_get(SPLICE_WARN_SLOT) != cut) { atomic_fetch_add(&_t2124_wrong, 1); }
         i = i + 1;
@@ -5064,7 +5061,7 @@ fn _t2130_ant(msgs, tools, mode) {
     gen_set_cache(g, mode);
     var tl = 0;
     if (tools != 0) { tl = strlen(tools); }
-    return to_cstr(str_from(_build_anthropic_body("claude-opus-5-5", msgs, strlen(msgs), tools, tl, g, 0)));
+    return to_cstr(str_from(_build_anthropic_body("claude-opus-5-5", msgs, strlen(msgs), tools, tl, g, 0, 0)));
 }
 
 fn _t2130_body() {
@@ -5755,7 +5752,7 @@ fn _t2131_forget() {
 fn _t2131_fields(model, temp, topp, effort, e) {
     var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
     var g = genopts_new(effort, 64, temp, topp);
-    var b = _build_anthropic_body_x(default_alloc(), model, m, strlen(m), 0, 0, 0, g, e);
+    var b = _build_anthropic_body_x(default_alloc(), model, m, strlen(m), 0, 0, 0, g, e, 0);
     assert_eq(gen_temp(g) == temp && gen_top_p(g) == topp, 1, "the request's options are as they were");
     var head = _t_find(b, "\"max_tokens\":64,") + 16;
     var c = _t_copy(b + head);
@@ -6110,28 +6107,39 @@ fn _t2132_keepalive() {
     return 0;
 }
 
-# One local stream, `sent` by the provider and then closed, relayed: the StreamEnd, with what the client was sent at out.
-fn _t2132_relay(sent, ollama, out) {
+# One stream of a local provider of this kind, `sent` and then closed, relayed: the StreamEnd, with what the client was
+# sent at out, its finish at out + 8, and the outcome at out + 16. 2.13.4: `open` = 1 leaves the provider's end open.
+fn _t_relay(prov, sent, open, out) {
     var u[16];
     var c[16];
     _t2132_pair(&u);
     _t2132_pair(&c);
+    sock_set_recv_timeout(load64(&u), 3, 0);
     sys_write(load64(&u + 8), sent, strlen(sent));
-    sys_close(load64(&u + 8));
+    if (open == 0) { sys_close(load64(&u + 8)); }
     var oc = outcome_new_a(default_alloc());
+    var ctx[STREAM_CTX];
+    stream_ctx(&ctx, load64(&c), "m", route_new(prov, 1, "http://127.0.0.1:1"), oc);
     chat_id_new();
-    var end = _local_stream_run(load64(&u), load64(&c), "m", ollama, oc);
+    var end = _local_stream_run(load64(&u), &ctx);
     store64(out, _t2132_got(load64(&c + 8)));
     store64(out + 8, outcome_finish(oc));
+    store64(out + 16, oc);
+    if (open == 1) { sys_close(load64(&u + 8)); }
     sys_close(load64(&u));
     sys_close(load64(&c));
     sys_close(load64(&c + 8));
     return end;
 }
 
+fn _t2132_relay(sent, ollama, out) {
+    if (ollama == 1) { return _t_relay(PROV_OLLAMA, sent, 0, out); }
+    return _t_relay(PROV_VLLM, sent, 0, out);
+}
+
 fn _t2132_local_ends() {
     test_group("a local stream that is cut (2.13.2)");
-    var o[16];
+    var o[24];
     var tok = "{\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"done\":false}\n";
     assert_eq(_t2132_relay(tok, 1, &o), STREAM_CUT, "ollama: closed in the middle of an answer");
     assert_eq(_t_find(load64(&o), "half an ans") >= 0, 1, "ollama: what came went out");
@@ -6242,7 +6250,7 @@ fn _t2132_turn() {
         store8(c + i, 0);
         _ollama_messages_convert(c, i);
         _build_gemini_body_a(default_alloc(), "gemini-3.8-flash", c, i, 0, 0, 0);
-        _build_anthropic_body_x(default_alloc(), "claude", c, i, 0, 0, 0, 0, 0);
+        _build_anthropic_body_x(default_alloc(), "claude", c, i, 0, 0, 0, 0, 0, 0);
         i = i + 7;
     }
     return 0;
@@ -6283,12 +6291,12 @@ fn _t2132_thinking_in() {
     var far = route_new(PROV_OLLAMA, 1, "https://ollama.example.net");
     b = _build_chat_body_raw_stream("m", m, strlen(m), 0, 0, 0, 0, far);
     assert_eq(_t_has(b, strlen(b), "\"reasoning\":\"r\\n\"}"), 1, "ollama's /v1: as reasoning");
-    b = _build_anthropic_body("m", m, strlen(m), 0, 0, 0, 0);
+    b = _build_anthropic_body("m", m, strlen(m), 0, 0, 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]"), 1, "anthropic: left out");
-    b = _build_anthropic_body("m", c, strlen(c), 0, 0, 0, 0);
+    b = _build_anthropic_body("m", c, strlen(c), 0, 0, 0, 0, 0);
     assert_eq(_t_find(b, "reasoning_content"), 0 - 1, "anthropic: with tool calls too");
     var only = _t_cat(hd, ",\"content\":\"\",\"reasoning_content\":\"r\"},{\"role\":\"user\",\"content\":\"b\"}]");
-    b = _build_anthropic_body("m", only, strlen(only), 0, 0, 0, 0);
+    b = _build_anthropic_body("m", only, strlen(only), 0, 0, 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "[{\"role\":\"user\",\"content\":\"reasoning\"},{\"role\":\"user\",\"content\":\"b\"}]"), 1, "anthropic: a message that only thought is no message");
     b = _build_gemini_body("gemini-3.8-flash", m, strlen(m), 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}"), 1, "gemini: left out");
@@ -6439,7 +6447,7 @@ fn _t2132_choice(prov, base, model, v, effort) {
     var t = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]";
     var g = genopts_new(effort, 0, GEN_UNSET, GEN_UNSET);
     gen_set_tool_choice(g, v, strlen(v));
-    if (prov == PROV_ANTHROPIC) { return _build_anthropic_body(model, m, strlen(m), t, strlen(t), g, 0); }
+    if (prov == PROV_ANTHROPIC) { return _build_anthropic_body(model, m, strlen(m), t, strlen(t), g, 0, 0); }
     if (prov == PROV_GOOGLE) { return _build_gemini_body(model, m, strlen(m), t, strlen(t), g); }
     return _build_chat_body_raw(model, m, strlen(m), t, strlen(t), g, prov == PROV_OLLAMA, route_new(prov, 1, base));
 }
@@ -6549,7 +6557,7 @@ fn _t2132_vision_bodies() {
     var ml = strlen(m);
     var b = _build_chat_body_raw("m", m, ml, 0, 0, 0, 1, route_new(PROV_OLLAMA, 1, "http://127.0.0.1:11434"));
     assert_streq(b, "{\"model\":\"m\",\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"s1\\ns2\"},{\"role\":\"user\",\"content\":\"what is this?\",\"images\":[\"QUJD\"]}]}", "ollama: a string, and the images beside it");
-    b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0);
+    b = _build_anthropic_body("m", m, ml, 0, 0, 0, 0, 0);
     assert_streq(b, "{\"model\":\"m\",\"max_tokens\":4096,\"system\":\"s1\\ns2\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is this?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"QUJD\"}}]}]}", "anthropic: an image block");
     b = _build_gemini_body("gemini-3.8-flash", m, ml, 0, 0, 0);
     assert_streq(b, "{\"systemInstruction\":{\"parts\":[{\"text\":\"s1\\ns2\"}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"what is this?\"},{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"QUJD\"}}]}]}", "gemini: an inlineData part");
@@ -6557,17 +6565,17 @@ fn _t2132_vision_bodies() {
     assert_eq(_t_has(b, strlen(b), m), 1, "openai's shape: the client's own");
     # by url, a client's own blocks, and a cached prompt
     var u = "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://e.com/a.png\"}},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"document\",\"source\":{\"type\":\"text\"}},{\"type\":\"text\",\"text\":\"q\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]";
-    b = _build_anthropic_body("m", u, strlen(u), 0, 0, 0, 0);
+    b = _build_anthropic_body("m", u, strlen(u), 0, 0, 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://e.com/a.png\"}},{\"type\":\"document\",\"source\":{\"type\":\"text\"}},{\"type\":\"text\",\"text\":\"q\",\"cache_control\":{\"type\":\"ephemeral\"}}]"), 1, "anthropic: a url, its own block, no blank text");
     var g = genopts_new(0, 0, GEN_UNSET, GEN_UNSET);
     gen_set_cache(g, GEN_CACHE_5M);
     var two = _t_cat(_t2121_cut(m), ",{\"role\":\"assistant\",\"content\":\"a dog\"},{\"role\":\"user\",\"content\":\"sure?\"}]");
-    b = _build_anthropic_body("m", two, strlen(two), 0, 0, g, 0);
+    b = _build_anthropic_body("m", two, strlen(two), 0, 0, g, 0, 0);
     assert_eq(_t_has(b, strlen(b), "\"data\":\"QUJD\"},\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"assistant\""), 1, "anthropic: a breakpoint after an image");
     assert_eq(_t2124_strict(b), 1, "anthropic: parses with it");
     # a screenshot a tool took
     var t = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shot\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}]";
-    b = _build_anthropic_body("m", t, strlen(t), 0, 0, 0, 0);
+    b = _build_anthropic_body("m", t, strlen(t), 0, 0, 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "\"tool_use_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"QUJD\"}}]}]}"), 1, "anthropic: in a tool's result");
     b = _build_gemini_body("gemini-2.5-flash", t, strlen(t), 0, 0, 0);
     assert_eq(_t_has(b, strlen(b), "\"response\":{\"result\":\"done\"}}},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]}]"), 1, "gemini: after the result");
@@ -6903,6 +6911,389 @@ fn _t2133_workers() {
     assert_eq(wq_outstanding(), 1, "wait: its job is outstanding until it is done");
     wq_done();
     assert_eq(wq_outstanding(), 0, "wait: done");
+    return 0;
+}
+
+# ── 2.13.4: all of a refusal's reason, and thinking for an Anthropic-shaped server that is not Claude's ──
+
+var T2134_ASKS = "The `reasoning_content` in the thinking mode must be passed back to the API.";
+
+fn _t2134_text(body) { return provider_err_text(req_arena(), _t_copy(body), strlen(body)); }
+
+fn _t2134_reason() {
+    test_group("the reason beside the message (2.13.4)");
+    # OpenRouter's, as its users have posted it, and Xiaomi's
+    var raw = "{\"error\":{\"message\":\"Provider returned error\",\"code\":400,\"metadata\":{\"raw\":\"{\\\"error\\\":{\\\"message\\\":\\\"The `reasoning_content` in the thinking mode must be passed back to the API.\\\",\\\"type\\\":\\\"invalid_request_error\\\"}}\",\"provider_name\":\"DeepSeek\",\"is_byok\":false}}}";
+    var want = _t_cat("Provider returned error (DeepSeek): ", T2134_ASKS);
+    assert_streq(_t2102_capture(raw), want, "openrouter: the provider's name and its own message");
+    assert_streq(_sse_error_message(_t_copy(raw), strlen(raw)), want, "openrouter: in a stream too");
+    var mimo = "{\"error\":{\"code\":\"400\",\"message\":\"Param Incorrect\",\"param\":\"The reasoning_content in the thinking mode must be passed back to the API.\",\"type\":\"\"}}";
+    assert_streq(_t2102_capture(mimo), "Param Incorrect: The reasoning_content in the thinking mode must be passed back to the API.", "mimo: its param");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"provider_name\":\"Xiaomi\",\"raw\":\"{\\\"error\\\":{\\\"message\\\":\\\"Param Incorrect\\\",\\\"param\\\":\\\"no \\\\\\\"x\\\\\\\" here\\\"}}\"}}}"),
+      "Provider returned error (Xiaomi): Param Incorrect: no \"x\" here", "one behind the other");
+    # `raw` that is no JSON, or is JSON with no message
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"upstream is busy\\n\\n\"}}}"),
+      "Provider returned error: upstream is busy", "raw: a text, without its line breaks");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"{\\\"detail\\\":\\\"no\\\"}\"}}}"),
+      "Provider returned error: {\"detail\":\"no\"}", "raw: JSON with no message is shown as it is");
+    # nothing beside it, or nothing new
+    var alone = "{\"error\":{\"message\":\"m\",\"param\":null,\"metadata\":{\"raw\":null,\"provider_name\":null}},\"user_id\":\"u\"}";
+    assert_streq(_t2134_text(alone), "m", "null is nothing");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"m\",\"param\":\"\",\"metadata\":{\"raw\":\"\",\"provider_name\":\"\"}}}"), "m", "nor is an empty string");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"m\",\"param\":7,\"metadata\":[\"raw\",\"x\"]}}"), "m", "nor another type");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"it is busy\",\"metadata\":{\"raw\":\"{\\\"message\\\":\\\"it is busy\\\"}\"}}}"), "it is busy", "said once");
+    assert_streq(_t2134_text("{\"message\":\"m\",\"detail\":{\"param\":\"not its own\",\"metadata\":{\"raw\":\"nor this\"}}}"), "m", "only from the error's own object");
+    assert_streq(_t2134_text("{\"error\":{\"type\":\"x\"}}"), "", "no message: none");
+    # OpenAI's param is the name of a field
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model.\",\"param\":\"max_tokens\"}}"),
+      "Unsupported parameter: 'max_tokens' is not supported with this model.", "openai: a field the message names");
+    assert_streq(_t2134_text("{\"error\":{\"message\":\"Invalid value\",\"type\":\"invalid_request_error\",\"param\":\"messages[1].content\",\"code\":null}}"),
+      "Invalid value (param: messages[1].content)", "openai: one it does not");
+    assert_streq(_t2134_text("{\"object\":\"error\",\"message\":\"bad\",\"param\":\"top_p\",\"code\":400}"), "bad (param: top_p)", "a body that is the error itself");
+    # a page of an answer is cut, between two characters
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"error\":{\"message\":\"m\",\"metadata\":{\"raw\":\"");
+    var i = 0;
+    while (i < 4000) { str_builder_add_cstr(sb, "\xe4\xb8\xad"); i = i + 1; }
+    str_builder_add_cstr(sb, "\"}}}");
+    var long = _t2134_text(sb_cstr(sb));
+    assert_eq(strlen(long), 3 + 510, "a long raw is cut to what a message may have");
+    assert_eq(_pe_utf8_seq(long + strlen(long) - 3, 3), 3, "...and its last character is whole");
+    # read inside itself, however it is cut, and nothing stays on the heap
+    var bad = 0;
+    var n = strlen(raw);
+    req_arena_begin();
+    provider_err_text(req_arena(), _t_copy(raw), n);
+    i = 0;
+    while (i <= n) {
+        var c = alloc(i + 1);
+        memcpy(c, raw, i);
+        store8(c + i, 0);
+        var had = alloc_used();
+        var got = provider_err_text(req_arena(), c, i);
+        if (alloc_used() != had) { bad = bad + 1; }
+        if (strlen(got) > 0 && _t_has(got, strlen(got), "Provider returned") == 0) { if (strlen(got) > 23) { bad = bad + 1; } }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every prefix of it: read inside itself, and nothing kept");
+    return 0;
+}
+
+fn _t2134_status(b) { return body_error_status(b, strlen(b)); }
+fn _t2134_is_error(b) { return _sse_is_error_data(b, strlen(b)); }
+
+fn _t2134_body_error() {
+    test_group("a refusal that comes as a 200 (2.13.4)");
+    assert_eq(_t2134_status("{\"error\":{\"code\":400,\"message\":\"m\"},\"user_id\":\"u\"}"), 400, "status: the code it names");
+    assert_eq(_t2134_status(" \n {\"id\":\"x\", \"error\" : { \"message\":\"m\", \"code\" : \"429\" } }"), 429, "status: quoted, and after white space");
+    assert_eq(_t2134_status("{\"error\":{\"code\":\"rate_limited\",\"message\":\"m\"}}"), 502, "status: a word is no status");
+    assert_eq(_t2134_status("{\"error\":{\"code\":200}}"), 502, "status: nor is one that went well");
+    assert_eq(_t2134_status("{\"error\":\"it broke\"}"), 502, "status: a text");
+    assert_eq(_t2134_status("{\"error\":{\"code\":4"), 502, "status: read inside itself");
+    assert_eq(_t2134_status("{\"error\":null,\"choices\":[]}") + _t2134_status("{\"error\":\"\"}") + _t2134_status("{\"error\":{ }}")
+      + _t2134_status("{\"error\":false}") + _t2134_status("{\"error\":") + _t2134_status(""), 0, "status: an error with nothing in it is an answer");
+    assert_eq(_t2134_status("{\"choices\":[{\"message\":{\"content\":\"\\\"error\\\":{\"},\"error\":{\"code\":400}}]}"), 0, "status: only its own");
+    # an event of a stream
+    assert_eq(_t2134_is_error("{\"type\":\"error\",\"message\":\"m\"}") + _t2134_is_error("{ \"type\" : \"error\" }")
+      + _t2134_is_error("{\"error\":{\"message\":\"m\"},\"choices\":[]}"), 3, "event: by its type, or its error");
+    assert_eq(_t2134_is_error("{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"log\",\"args\":{\"type\":\"error\",\"error\":\"x\"}}}]}}]}"), 0,
+      "event: a tool's argument is not the event's type");
+    assert_eq(_t2134_is_error("{\"type\":\"errors\"}") + _t2134_is_error("{\"type\":\"err"), 0, "event: nor is another word");
+    return 0;
+}
+
+fn _t2134_anthropic(m, blocks) { return _build_anthropic_body("m", m, strlen(m), 0, 0, 0, 0, blocks); }
+
+fn _t2134_blocks() {
+    test_group("thinking for an Anthropic-shaped server (2.13.4)");
+    var ds = "https://api.deepseek.com/anthropic";
+    assert_eq(thinking_block(ds, "deepseek-flash", 0 - 1) + thinking_block("http://127.0.0.1:8000", "qwen3", 0 - 1)
+      + thinking_block("https://notanthropic.com", "m", 0 - 1), 3, "block: to a server that is not Anthropic's");
+    assert_eq(thinking_block("https://api.anthropic.com", "m", 0 - 1) + thinking_block("https://eu.api.anthropic.com:443/x", "m", 0 - 1), 0, "block: not to Anthropic's");
+    assert_eq(thinking_block("https://proxy.example/anthropic", "claude-opus-5-5", 0 - 1)
+      + thinking_block("https://openrouter.ai/api", "anthropic/claude-sonnet-5", 0 - 1), 0, "block: nor to Claude behind another address");
+    assert_eq(thinking_block(ds, "claude-opus-5-5", 0 - 1), 1, "block: DeepSeek has Claude's names for its own models");
+    assert_eq(thinking_block(0, "m", 0 - 1), 0, "block: a route with no address");
+    assert_eq(thinking_block(ds, "deepseek-flash", 0), 0, "block: not to a model the operator says does not think");
+    # the body
+    var hd = "[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\"";
+    var end = ",{\"role\":\"user\",\"content\":\"b\"}]";
+    var call = "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"}}]}";
+    var called = "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"f\",\"input\":{\"p\":1}}]}";
+    var think = ",\"content\":[{\"type\":\"thinking\",\"thinking\":\"r \\\"q\\\"\\n\"}";
+    var m = _t_cat(_t_cat(_t_cat(hd, ",\"reasoning_content\":\"r \\\"q\\\"\\n\",\"content\":null,"), call), end);
+    var b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(_t_cat(_t_cat(hd, think), ","), called), end)), 1, "a call: the thinking is the first block, as the client's own bytes");
+    b = _t2134_anthropic(m, 0);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(_t_cat(hd, ",\"content\":["), called), end)), 1, "...and is left out where it does not go");
+    m = _t_cat(_t_cat(_t_cat(hd, ",\"content\":\"text\",\"reasoning\":\"r \\\"q\\\"\\n\","), call), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(_t_cat(hd, think), ",{\"type\":\"text\",\"text\":\"text\"},"), called)), 1, "a call with text: thinking, text, call");
+    m = _t_cat(_t_cat(hd, ",\"content\":\"text\",\"reasoning_content\":\"r \\\"q\\\"\\n\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(_t_cat(hd, think), ",{\"type\":\"text\",\"text\":\"text\"}]}"), end)), 1, "no call: thinking and text");
+    m = _t_cat(_t_cat(hd, ",\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"reasoning_content\":\"r \\\"q\\\"\\n\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(hd, think), ",{\"type\":\"text\",\"text\":\"x\"}]}")), 1, "a list: thinking, then its parts");
+    var signed = ",\"content\":[{\"type\":\"thinking\",\"thinking\":\"own\",\"signature\":\"S\"},{\"type\":\"text\",\"text\":\"x\"}]";
+    m = _t_cat(_t_cat(_t_cat(hd, signed), ",\"reasoning_content\":\"r\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), _t_cat(_t_cat(hd, signed), "}")), 1, "a list with a thinking block of its own: that one, signed, and no other");
+    m = _t_cat(_t_cat(hd, ",\"content\":\"plain\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), m), 1, "no thinking: a string stays one");
+    var none = "[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"user\",\"content\":\"b\"}]";
+    m = _t_cat(_t_cat(hd, ",\"content\":\" \",\"reasoning_content\":\"r\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), none), 1, "a message that only thought is no message here either");
+    m = _t_cat(_t_cat(hd, ",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"reasoning_content\":\"r\"}"), end);
+    b = _t2134_anthropic(m, 1);
+    assert_eq(_t_has(b, strlen(b), none), 1, "...nor with a list of nothing");
+    return 0;
+}
+
+# A server that checks the signature after all.
+fn _t2134_refused() {
+    test_group("a refused thinking block (2.13.4)");
+    var rt = route_new(PROV_ANTHROPIC, 1, "https://proxy.example");
+    var other = route_new(PROV_ANTHROPIC, 1, "https://api.deepseek.com/anthropic");
+    var g = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    assert_eq(_thinking_goes(rt, "house-model", g), 1, "goes: at first");
+    var ask = "The `content[].thinking` in the thinking mode must be passed back to the API.";
+    provider_err_set(400, ask, strlen(ask));
+    assert_eq(openai_refusal_fix(rt, "house-model", g, 1), 0, "refused: a server that asks for it is not one that refuses it");
+    var no = "messages.1.content.0.thinking.signature: Field required";
+    provider_err_set(500, no, strlen(no));
+    assert_eq(openai_refusal_fix(rt, "house-model", g, 1), 0, "refused: only a 400 is one");
+    provider_err_set(400, no, strlen(no));
+    assert_eq(openai_refusal_fix(rt, "house-model", 0, 1), 0, "refused: a request with no options is not sent again");
+    assert_eq(openai_refusal_fix(rt, "house-model", g, 1), 1, "refused: the request goes again");
+    assert_eq(_thinking_goes(rt, "house-model", g), 0, "refused: ...without it");
+    assert_eq(openai_refusal_fix(rt, "house-model", g, 1), 0, "refused: ...once");
+    var next = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    assert_eq(_thinking_goes(rt, "house-model", next), 0, "refused: nor does the next one have it");
+    assert_eq(_thinking_goes(rt, "another", next) + _thinking_goes(other, "house-model", next), 2, "refused: by that model at that address");
+    var cl = genopts_new(0, 100, GEN_UNSET, GEN_UNSET);
+    assert_eq(openai_refusal_fix(rt, "claude-opus-5-5", cl, 1), 0, "refused: nothing to leave out for Claude, which had none");
+    provider_err_reset();
+    return 0;
+}
+
+# One of Anthropic's events, with its name before it.
+fn _t2134_ev(name, rest) {
+    var e = _t_cat(_t_cat("event: ", name), "\ndata: {\"type\":\"");
+    return _t_cat(_t_cat(_t_cat(e, name), "\""), _t_cat(rest, "}\n\n"));
+}
+
+# An http server with Anthropic's API, or Gemini's.
+fn _t2134_local_shapes() {
+    test_group("a local stream in Anthropic's shape, and in Gemini's (2.13.4)");
+    var o[24];
+    var b = _t2134_ev("message_start", ",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":5,\"output_tokens\":1}}");
+    b = _t_cat(b, _t2134_ev("content_block_start", ",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}"));
+    b = _t_cat(b, _t2134_ev("content_block_delta", ",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\\n\"}"));
+    b = _t_cat(b, "event: ping\ndata: {\"type\": \"ping\"}\n\n");
+    var half = _t_cat(b, _t2134_ev("content_block_delta", ",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}"));
+    b = _t_cat(half, _t2134_ev("content_block_start", ",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{}}"));
+    b = _t_cat(b, _t2134_ev("content_block_delta", ",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"type\\\":\\\"message_stop\\\"}\"}"));
+    var told = _t_cat(b, _t2134_ev("message_delta", ",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}"));
+    assert_eq(_t_relay(PROV_ANTHROPIC, told, 0, &o), STREAM_WHOLE, "anthropic: a stop_reason is an end");
+    var got = load64(&o);
+    assert_eq(_t_find(got, "\"delta\":{\"reasoning_content\":\"hm\\n\"}") > 0, 1, "anthropic: the thinking");
+    assert_eq(_t_find(got, "\"delta\":{\"content\":\"half\"}") > 0, 1, "anthropic: the text");
+    assert_eq(_t_find(got, "\"id\":\"toolu_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}") > 0, 1, "anthropic: a call");
+    assert_eq(_t_find(got, "\"arguments\":\"{\\\"type\\\":\\\"message_stop\\\"}\"") > 0, 1, "anthropic: and its arguments");
+    assert_eq(load64(&o + 8), FIN_TOOL_CALLS, "anthropic: why it ended");
+    assert_eq(outcome_ptok(load64(&o + 16)) * 100 + outcome_ctok(load64(&o + 16)), 1209, "anthropic: its counts, the cached part too");
+    var t0 = _t2132_ms();
+    assert_eq(_t_relay(PROV_ANTHROPIC, _t_cat(told, _t2134_ev("message_stop", "")), 1, &o), STREAM_WHOLE, "anthropic: message_stop");
+    assert_eq(_t2132_ms() - t0 < 1500, 1, "anthropic: ends it, on a connection the server leaves open");
+    assert_eq(_t_relay(PROV_ANTHROPIC, half, 0, &o), STREAM_CUT, "anthropic: closed in the middle");
+    var bad = _t2134_ev("error", ",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}");
+    assert_eq(_t_relay(PROV_ANTHROPIC, _t_cat(half, bad), 0, &o), STREAM_WHOLE, "anthropic: its own error is an end");
+    assert_eq(_t_find(load64(&o), "\"message\":\"Overloaded\"") > 0, 1, "anthropic: and the client is told");
+    _t_relay(PROV_ANTHROPIC, _t_cat(half, "event:error\ndata:{\"message\":\"it broke\"}\n\n"), 0, &o);
+    assert_eq(_t_find(load64(&o), "\"message\":\"it broke\"") > 0, 1, "anthropic: an error by its event's name");
+    _t_relay(PROV_ANTHROPIC, "event: error\n\ndata: {\"message\":\"it broke\"}\n\n", 0, &o);
+    assert_eq(_t_find(load64(&o), "it broke"), 0 - 1, "anthropic: which is that event's only");
+    # Gemini: whole parts, and calls numbered over the whole stream
+    var g = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hm\",\"thought\":true},{\"text\":\"one\"}]}}]}\r\n\r\n";
+    var call = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"type\":\"error\"}}}]}}]}\r\n\r\n";
+    assert_eq(_t_relay(PROV_GOOGLE, _t_cat(g, call), 0, &o), STREAM_CUT, "gemini: closed in the middle");
+    got = load64(&o);
+    assert_eq(_t_find(got, "\"reasoning_content\":\"hm\"") > 0 && _t_find(got, "\"content\":\"one\"") > 0, 1, "gemini: the thinking and the text");
+    var last = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":2}}\r\n\r\n";
+    assert_eq(_t_relay(PROV_GOOGLE, _t_cat(_t_cat(g, call), _t_cat(call, last)), 0, &o), STREAM_WHOLE, "gemini: a finishReason is an end");
+    got = load64(&o);
+    assert_eq(_t_find(got, "[{\"index\":0,") > 0 && _t_find(got, "[{\"index\":1,") > 0, 1, "gemini: two calls, each its own");
+    assert_eq(load64(&o + 8), FIN_LENGTH, "gemini: why it ended");
+    assert_eq(outcome_ptok(load64(&o + 16)) * 100 + outcome_ctok(load64(&o + 16)), 705, "gemini: its counts, the thinking too");
+    assert_eq(_t_relay(PROV_GOOGLE, _t_cat(g, "data: {\"error\":{\"code\":503,\"message\":\"The model is overloaded.\"}}\r\n\r\n"), 0, &o), STREAM_WHOLE, "gemini: its own error is an end");
+    assert_eq(_t_find(load64(&o), "The model is overloaded.") > 0, 1, "gemini: and the client is told");
+    return 0;
+}
+
+# What a streamed request is sent as, and where, whichever way it goes.
+fn _t2134_stream_asked() {
+    test_group("a streamed request's body and path (2.13.4)");
+    var m = "[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning_content\":\"why\"},{\"role\":\"user\",\"content\":\"on\"}]";
+    var tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]";
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    var near = route_new(PROV_ANTHROPIC, 1, "http://127.0.0.1:4000");
+    var b = _stream_body(near, "house-model", m, strlen(m), tools, strlen(tools), g);
+    assert_streq(b, _stream_body(route_new(PROV_ANTHROPIC, 1, "https://gateway.example"), "house-model", m, strlen(m), tools, strlen(tools), g),
+      "anthropic: over http as over https");
+    assert_eq(_t_has(b, strlen(b), "\"max_tokens\":64,\"stream\":true"), 1, "anthropic: max_tokens, and a stream");
+    assert_eq(_t_has(b, strlen(b), "\"input_schema\":{\"type\":\"object\"}"), 1, "anthropic: its own shape of a tool");
+    assert_eq(_t_has(b, strlen(b), "{\"type\":\"thinking\",\"thinking\":\"why\"}"), 1, "anthropic: a client's thinking, to a server that is not Claude's");
+    b = _stream_body(near, "claude-opus-5-5", m, strlen(m), 0, 0, g);
+    assert_eq(_t_find(b, "why"), 0 - 1, "anthropic: and not to Claude");
+    var goog = route_new(PROV_GOOGLE, 1, "http://127.0.0.1:4000");
+    b = _stream_body(goog, "gemini-3.8-flash", m, strlen(m), 0, 0, g);
+    assert_eq(_t_find(b, "{\"contents\":[") == 0 && _t_find(b, "\"messages\"") < 0, 1, "gemini: its own body");
+    var c = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}]}]";
+    b = _stream_body(route_new(PROV_OLLAMA, 1, "http://127.0.0.1:11434"), "q", c, strlen(c), 0, 0, 0);
+    assert_eq(_t_find(b, "\"arguments\":{\"a\":1}") > 0, 1, "ollama: over http, its own API's");
+    b = _stream_body(route_new(PROV_OLLAMA, 1, "https://ollama.example.net"), "q", c, strlen(c), 0, 0, 0);
+    assert_eq(_t_find(b, "\"arguments\":\"{\\\"a\\\":1}\"") > 0, 1, "ollama: over https, OpenAI's");
+    # where to
+    assert_streq(_local_path(near, "m", 1), "/v1/messages", "path: Anthropic's");
+    assert_streq(_local_path(route_new(PROV_VLLM, 1, "http://h"), "m", 1), "/v1/chat/completions", "path: OpenAI's");
+    assert_streq(_local_path(goog, "gemini-3.8-flash", 0), "/v1beta/models/gemini-3.8-flash:generateContent", "path: Gemini's");
+    assert_streq(_local_path(goog, "gemini-3.8-flash", 1), "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", "path: Gemini's, for a stream");
+    assert_streq(_local_path(goog, "a b?c=1#%\\\xc3\xa9", 0), "/v1beta/models/a%20b%3Fc=1%23%25%5C%C3%A9:generateContent", "path: a model's name stays in it");
+    assert_streq(_gemini_url("https://h", "a?key=x", "k"), "https://h/v1beta/models/a%3Fkey=x:generateContent?key=k", "url: over https too");
+    # the event that ends Anthropic's, by its own type
+    var e = "{\"type\":\"message_stop\"}";
+    assert_eq(_sse_type_is(e, strlen(e), "message_stop") * 2 + _sse_type_is(e, strlen(e), "message"), 2, "type: the whole word");
+    assert_eq(_sse_type_is(e, strlen(e) - 2, "message_stop"), 0, "type: read inside the event");
+    e = "{\"delta\":{\"type\":\"message_stop\"}}";
+    assert_eq(_sse_type_is(e, strlen(e), "message_stop"), 0, "type: the event's own");
+    return 0;
+}
+
+# The head of a request to an http server, for a route of `prov` at `base` with `key`: its request line and what of its
+# key is in it, as "<line>|<auth lines>".
+fn _t2134_head(prov, base, key, path) {
+    var rt = route_new(prov, 1, base);
+    store64(rt + ROUTE_API_KEY, key);
+    var b = alloc(4096);
+    var n = _build_req_header(b, "GET", base, path, "h", rt, 0, 4096);
+    if (n < 0) { return "refused"; }
+    store8(b + n, 0);
+    var from = _t_find(b, "Content-Length: 0\r\n") + 19;
+    var to = _t_find(b, "traceparent: ");
+    var eol = _t_find(b, "\r\n");
+    var out = alloc(4096);
+    memcpy(out, b, eol);
+    store8(out + eol, 124);
+    memcpy(out + eol + 1, b + from, to - from);
+    store8(out + eol + 1 + to - from, 0);
+    return out;
+}
+
+# What of `base` goes before `path`.
+fn _t2134_base(base, path) {
+    var n = url_base_len(base, path);
+    var b = alloc(n + 1);
+    memcpy(b, base, n);
+    store8(b + n, 0);
+    return b;
+}
+
+fn _t2134_http_key() {
+    test_group("an http route's key and path (2.13.4)");
+    var c = "/v1/chat/completions";
+    assert_streq(_t2134_base("http://h:4000", c), "http://h:4000", "base: with no path");
+    assert_streq(_t2134_base("http://h:4000/llm", c), "http://h:4000/llm", "base: its path is kept");
+    assert_streq(_t2134_base("http://h/a/b/", c), "http://h/a/b", "base: and a '/' at its end is not doubled");
+    assert_streq(_t2134_base("http://h:8000/v1", c), "http://h:8000", "base: nor /v1");
+    assert_streq(_t2134_base("http://h/llm/v1//", c), "http://h/llm", "base: nor both, after a path");
+    assert_streq(_t2134_base("http://h/v1", "/api/chat"), "http://h", "base: /v1 is not before Ollama's own API");
+    assert_streq(_t2134_base("http://h/api", "/api/chat"), "http://h", "base: nor /api twice");
+    assert_streq(_t2134_base("http://h/api", c), "http://h/api", "base: and is kept before another");
+    assert_streq(_t2134_base("http://h/v1beta", "/v1beta/models"), "http://h", "base: nor Gemini's version");
+    assert_streq(_t2134_base("http://h/xv1", c), "http://h/xv1", "base: a name that ends in v1 is a name");
+    assert_streq(_t2134_base("http://h/myapi", "/api/chat"), "http://h/myapi", "base: as is one in api");
+    assert_streq(_t2134_base("http://h/llm?x=/v1", c), "http://h/llm", "base: a query is none of it");
+    assert_streq(_t2134_base("h:80/llm", c), "h:80/llm", "base: without a scheme");
+    assert_eq(url_base_len(0, c) + _url_path_at(0), 0, "base: none");
+    # over https: neither a '/' nor /v1 is doubled, and what a proxy there may pass on is left as it was
+    assert_streq(_t2134_base("https://h", c), "https://h", "https base: with no path");
+    assert_streq(_t2134_base("https://h/v1", c), "https://h", "https base: /v1");
+    assert_streq(_t2134_base("https://h:8443/llm/v1/", c), "https://h:8443/llm", "https base: /v1/ after a path");
+    assert_streq(_t2134_base("https://openrouter.ai/api", c), "https://openrouter.ai/api", "https base: OpenRouter's");
+    assert_streq(_t2134_base("https://api.groq.com/openai/", c), "https://api.groq.com/openai", "https base: Groq's, with a '/'");
+    assert_streq(_t2134_base("https://h/api", "/api/chat"), "https://h/api", "https base: a proxy's /api");
+    assert_streq(_provider_url("https://h/v1", c), "https://h/v1/chat/completions", "https url: a chat's");
+    assert_streq(_gemini_url("https://h/v1/", "m", "K"), "https://h/v1beta/models/m:generateContent?key=K", "https url: Gemini's");
+    assert_streq(_remote_stream_url(route_new(PROV_ANTHROPIC, 1, "https://h/llm/v1"), "m"), "https://h/llm/v1/messages", "https url: a stream's");
+    assert_streq(_remote_stream_url(route_new(PROV_GOOGLE, 1, "https://h/"), "m"),
+      "https://h/v1beta/models/m:streamGenerateContent?alt=sse", "https url: a Gemini stream's");
+
+    assert_streq(_t2134_head(PROV_VLLM, "http://h/llm", "K", c), "GET /llm/v1/chat/completions HTTP/1.0|Authorization: Bearer K\r\n", "key: a bearer token");
+    assert_streq(_t2134_head(PROV_OLLAMA, "http://h", "K", "/api/tags"), "GET /api/tags HTTP/1.0|Authorization: Bearer K\r\n", "key: Ollama's too");
+    assert_streq(_t2134_head(PROV_ANTHROPIC, "http://h", "K", "/v1/messages"),
+      _t_cat(_t_cat("GET /v1/messages HTTP/1.0|x-api-key: K\r\nanthropic-version: ", anthropic_api_version()), "\r\n"), "key: Anthropic's, with its version");
+    assert_streq(_t2134_head(PROV_GOOGLE, "http://h", "K", "/v1beta/models/m:generateContent"), "GET /v1beta/models/m:generateContent?key=K HTTP/1.0|", "key: Gemini's, in the query");
+    assert_streq(_t2134_head(PROV_GOOGLE, "http://h", "K", "/v1beta/models/m:streamGenerateContent?alt=sse"),
+      "GET /v1beta/models/m:streamGenerateContent?alt=sse&key=K HTTP/1.0|", "key: after what is in it");
+    assert_streq(_t2134_head(PROV_VLLM, "http://h", 0, c), "GET /v1/chat/completions HTTP/1.0|", "key: none, and none is sent");
+    assert_streq(_t2134_head(PROV_VLLM, "http://h", "", c), "GET /v1/chat/completions HTTP/1.0|", "key: an empty one is none");
+    assert_streq(_t2134_head(PROV_GOOGLE, "http://h", 0, "/v1beta/models"), "GET /v1beta/models HTTP/1.0|", "key: nor in the query");
+    assert_streq(_t2134_head(PROV_VLLM, "http://h", "K\r\nX-Other: 1", c), "GET /v1/chat/completions HTTP/1.0|", "key: one with a line's end in it is not sent");
+    assert_streq(_t2134_head(PROV_GOOGLE, "http://h", "K 1", "/v1beta/models"), "GET /v1beta/models HTTP/1.0|", "key: nor one with a space, in the query");
+    # over https, the same words
+    var far = route_new(PROV_ANTHROPIC, 1, "https://h");
+    store64(far + ROUTE_API_KEY, "K");
+    assert_streq(sandhi_headers_get(_provider_headers(far), "x-api-key"), "K", "key: as https has it");
+    # a long one, a signed token
+    var tok = alloc(3001);
+    memset(tok, 97, 3000);
+    store8(tok + 3000, 0);
+    assert_eq(_t_has(_t2134_head(PROV_VLLM, "http://h", tok, c), 3100, _t_cat("Bearer ", tok)), 1, "key: 3000 bytes of it");
+    assert_eq(LH_BUF, LH_HDR + LH_HDR_CAP, "scratch: the reply starts where the head's room ends");
+    # the prober's thread asks this every 30 s, and has no request to release anything with
+    var room[512];
+    trace_current_or_new();
+    var u0 = alloc_used();
+    var i = 0;
+    while (i < 100) { _build_req_header(&room, "GET", "http://h/llm", "/v1/models", "h", far, 0, 512); i = i + 1; }
+    assert_eq(alloc_used() - u0, 0, "key: a head keeps nothing");
+    return 0;
+}
+
+# A refusal over http, on the stream itself: `lfd` listens at `port`.
+fn _t2134_stream_refused(lfd, port) {
+    test_group("a refused thinking block on a local stream (2.13.4)");
+    # a body in two pieces: a pair of sockets where a read takes one piece
+    var f[8];
+    var eb[64];
+    assert_eq(sys_socketpair(1, 5, 0, &f), 0, "a pair of sockets");
+    var rd = load64(&f) & 0xFFFFFFFF;
+    var wr = (load64(&f) >> 32) & 0xFFFFFFFF;
+    var i = 0;
+    while (i < 3) { sys_write(wr, "{\"mess", 6); sys_write(wr, "age\"}", 5); i = i + 1; }
+    var hd = "HTTP/1.0 400 Bad Request\r\nContent-Length: 11\r\n\r\n";
+    assert_eq(stream_refusal_body(rd, hd, strlen(hd), &eb, 63), 11, "refusal: both pieces, and no more than its length");
+    assert_eq(memeq(&eb, "{\"message\"}", 11), 1, "refusal: joined");
+    assert_eq(stream_refusal_body(rd, hd, strlen(hd), &eb, 6), 6, "refusal: within its room");
+    sys_close(wr);
+    hd = "HTTP/1.0 400 Bad Request\r\n\r\n";
+    assert_eq(stream_refusal_body(rd, hd, strlen(hd), &eb, 63), 16, "refusal: with no length, to the end");
+    sys_close(rd);
+    var rt = route_new(PROV_ANTHROPIC, 1, _t_base_url(port));
+    var m = "[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":\"a\",\"reasoning_content\":\"why\"},{\"role\":\"user\",\"content\":\"on\"}]";
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    var th = _t_ms_start(lfd, "HTTP/1.0 400 Bad Request\r\n\r\n{\"type\":\"error\",\"error\":{\"message\":\"messages.1.content.0.thinking.signature: Field required\"}}");
+    var first = provider_forward_stream(rt, "refuses-it", m, strlen(m), 0, 0, g);
+    var next = provider_forward_stream(rt, "refuses-it", m, strlen(m), 0, 0, g);
+    _t_ms_stop_wait(th, port);
+    assert_eq(first, FWD_AGAIN, "refused: it goes again");
+    assert_eq(_thinking_goes(rt, "refuses-it", g), 0, "refused: without the thinking");
+    assert_eq(next, FWD_PERMANENT, "refused: and once");
+    assert_eq(_cat_has(provider_last_error_msg(), "signature: Field required"), 1, "refused: with the server's reason");
+    provider_err_reset();
     return 0;
 }
 
@@ -7831,21 +8222,21 @@ fn main() {
     # Anthropic system-message hoist: role:"system" turns lift to top-level
     # "system"; the rest pass through unchanged.
     var hm1 = "[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":\"hi\"}]";
-    var hb1 = _build_anthropic_body("claude", hm1, strlen(hm1), 0, 0, 0, 0);
+    var hb1 = _build_anthropic_body("claude", hm1, strlen(hm1), 0, 0, 0, 0, 0);
     assert_streq(hb1,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"system\":\"Be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "anthropic hoist: system lifted, user kept");
 
     # No system turn → no "system" field, messages pass straight through.
     var hm2 = "[{\"role\":\"user\",\"content\":\"hi\"}]";
-    var hb2 = _build_anthropic_body("claude", hm2, strlen(hm2), 0, 0, 0, 0);
+    var hb2 = _build_anthropic_body("claude", hm2, strlen(hm2), 0, 0, 0, 0, 0);
     assert_streq(hb2,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "anthropic hoist: no system, passthrough");
 
     # Multiple system turns join with \n in declaration order.
     var hm3 = "[{\"role\":\"system\",\"content\":\"A\"},{\"role\":\"system\",\"content\":\"B\"},{\"role\":\"user\",\"content\":\"hi\"}]";
-    var hb3 = _build_anthropic_body("claude", hm3, strlen(hm3), 0, 0, 0, 0);
+    var hb3 = _build_anthropic_body("claude", hm3, strlen(hm3), 0, 0, 0, 0, 0);
     assert_streq(hb3,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"system\":\"A\\nB\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "anthropic hoist: two system turns joined with newline");
@@ -7857,7 +8248,7 @@ fn main() {
     # user turn passes through. Before 2.4.12 these were emitted verbatim, which
     # Anthropic rejects (400) — surfaced as a misclassified 502.
     var tm1 = "[{\"role\":\"user\",\"content\":\"read probe.txt\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"path\\\":\\\"probe.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"hello\"}]";
-    var tb1 = _build_anthropic_body("claude", tm1, strlen(tm1), 0, 0, 0, 0);
+    var tb1 = _build_anthropic_body("claude", tm1, strlen(tm1), 0, 0, 0, 0, 0);
     assert_streq(tb1,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"read probe.txt\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"fs_read\",\"input\":{\"path\":\"probe.txt\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"hello\"}]}]}",
       "anthropic tool-continuation: tool_calls->tool_use (args unescaped), role:tool->tool_result");
@@ -7865,7 +8256,7 @@ fn main() {
     # Assistant text preamble + tool_call: the non-empty `content` becomes a text
     # block before the tool_use; an empty-object `arguments` stays {}.
     var tm2 = "[{\"role\":\"assistant\",\"content\":\"Let me check\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{}\"}}]}]";
-    var tb2 = _build_anthropic_body("claude", tm2, strlen(tm2), 0, 0, 0, 0);
+    var tb2 = _build_anthropic_body("claude", tm2, strlen(tm2), 0, 0, 0, 0, 0);
     assert_streq(tb2,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Let me check\"},{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"ping\",\"input\":{}}]}]}",
       "anthropic tool-continuation: assistant text preamble + tool_use, empty args -> {}");
@@ -7900,7 +8291,7 @@ fn main() {
 
     # Incremental streaming: request shaping for the SSE path.
     var sm1 = "[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":\"hi\"}]";
-    var sb1 = _build_anthropic_body_x(req_arena(), "claude", sm1, strlen(sm1), 1, 0, 0, 0, 0);
+    var sb1 = _build_anthropic_body_x(req_arena(), "claude", sm1, strlen(sm1), 1, 0, 0, 0, 0, 0);
     assert_streq(sb1,
       "{\"model\":\"claude\",\"max_tokens\":4096,\"stream\":true,\"system\":\"Be brief\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "anthropic stream body: stream:true flag set");
@@ -8024,14 +8415,14 @@ fn main() {
 
     # ── http_client: generic method header (GET/POST/DELETE) ──────
     var hdr_buf = alloc(2048);
-    var hdr_len = _build_req_header(hdr_buf, "DELETE", "/api/delete",
-      "localhost", 19, 2048);
+    var hdr_len = _build_req_header(hdr_buf, "DELETE", "http://localhost", "/api/delete",
+      "localhost", 0, 19, 2048);
     assert_eq(memeq(hdr_buf, "DELETE /api/delete HTTP/1.0", 27), 1,
       "req header: DELETE method + path line");
     assert_eq(memeq(hdr_buf + hdr_len - 4, "\r\n\r\n", 4), 1,
       "req header: terminates with blank line");
     var ghdr = alloc(2048);
-    _build_req_header(ghdr, "GET", "/v1/training/job-1", "localhost", 0, 2048);
+    _build_req_header(ghdr, "GET", "http://localhost", "/v1/training/job-1", "localhost", 0, 0, 2048);
     assert_eq(memeq(ghdr, "GET /v1/training/job-1 HTTP/1.0", 31), 1,
       "req header: GET method + path line");
     # 2.6.6: the literal is 30 bytes; both builders copied 29 and then wrote CR
@@ -8048,7 +8439,7 @@ fn main() {
     while (tl_i < 4000) { store8(toolong + tl_i, 97); tl_i = tl_i + 1; }
     store8(toolong + 4000, 0);
     var obuf = alloc(2048);
-    assert_eq(_build_req_header(obuf, "GET", toolong, "localhost", 0, 2048), 0 - 1,
+    assert_eq(_build_req_header(obuf, "GET", "http://localhost", toolong, "localhost", 0, 0, 2048), 0 - 1,
       "req header: over-capacity path is refused, not overflowed");
 
     # ── 2.9.8: http_client.cyr for real — headers, loopback round trips ──
@@ -8059,13 +8450,13 @@ fn main() {
     trace_set(hc_tp);
     var hc_tail = _t_cat("traceparent: ", hc_tp);
     var hc_buf = alloc(2048);
-    var hc_len = _build_req_header(hc_buf, "DELETE", "/api/delete", "localhost", 19, 2048);
+    var hc_len = _build_req_header(hc_buf, "DELETE", "http://localhost", "/api/delete", "localhost", 0, 19, 2048);
     assert_eq(_t_has(hc_buf, hc_len, "\r\nContent-Length: 19\r\n"), 1, "req header: Content-Length is the body length");
     assert_eq(_t_has(hc_buf, hc_len, "\r\nHost: localhost\r\n"), 1, "req header: Host line");
     assert_eq(memeq(hc_buf + hc_len - strlen(hc_tail) - 4, hc_tail, strlen(hc_tail)), 1,
       "req header: traceparent is the thread's current trace id, last before the blank line");
     var hc_pbuf = alloc(2048);
-    var hc_plen = _build_post_header(hc_pbuf, "/api/chat", "127.0.0.1", 42, 2048);
+    var hc_plen = _build_req_header(hc_pbuf, "POST", "http://127.0.0.1", "/api/chat", "127.0.0.1", 0, 42, 2048);
     assert_eq(memeq(hc_pbuf, "POST /api/chat HTTP/1.0\r\nHost: 127.0.0.1\r\n", 42), 1,
       "post header: request line + Host");
     assert_eq(_t_has(hc_pbuf, hc_plen, "\r\nContent-Type: application/json\r\nConnection: close\r\n"), 1,
@@ -8077,10 +8468,11 @@ fn main() {
     # The capacity check must count every byte the builder writes, the traceparent included: sweep every cap
     # and require -1 or a header that stayed inside it.
     assert_eq(_t_hdr_overruns(0), 0, "req header: no cap from 0 to 400 lets it write past the buffer");
-    assert_eq(_t_hdr_overruns(1), 0, "post header: no cap from 0 to 400 lets it write past the buffer");
+    var hc_kr = route_new(PROV_ANTHROPIC, 1, "http://h/b");
+    store64(hc_kr + ROUTE_API_KEY, "a-key");
+    assert_eq(_t_hdr_overruns(hc_kr), 0, "req header: nor with a key in it");
     var hc_small = alloc(512);
-    assert_eq(_build_req_header(hc_small, "GET", "/p", "h", 7, 400) > 0, 1, "req header: a roomy cap succeeds");
-    assert_eq(_build_post_header(hc_small, "/p", "h", 7, 400) > 0, 1, "post header: a roomy cap succeeds");
+    assert_eq(_build_req_header(hc_small, "GET", "http://h/b", "/p", "h", hc_kr, 7, 400) > 0, 1, "req header: a roomy cap succeeds");
 
     # host_addr: network-order IPv4 for sockaddr_in, with no DNS lookup for the local and literal cases.
     assert_eq(host_addr(0), 0x0100007F, "host_addr: no host -> loopback");
@@ -8842,7 +9234,7 @@ fn main() {
     var ab_msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
     var ab_tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_w\",\"parameters\":{\"type\":\"object\"}}}]";
     var ab = _build_anthropic_body("claude-sonnet-4", ab_msgs, strlen(ab_msgs), ab_tools, strlen(ab_tools),
-      genopts_new(0, 1000, GEN_UNSET, GEN_UNSET), 0);
+      genopts_new(0, 1000, GEN_UNSET, GEN_UNSET), 0, 0);
     assert_eq(_t_has(ab, strlen(ab), "\"max_tokens\":1000"), 1, "provider: Anthropic max_tokens from the request");
     assert_eq(_t_has(ab, strlen(ab), "\"tools\":[{\"name\":\"get_w\""), 1,
       "provider: OpenAI tools become Anthropic tools");
@@ -9683,6 +10075,7 @@ fn main() {
     retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(_t_ms_count, 3, "retry stream: a 429 is retried too");
+    _t2134_stream_refused(rf_lfd, rf_p);
     sys_close(rf_lfd);
     var rfs_dead = route_new(PROV_OLLAMA, 1, _t_base_url(rf_p));
     # 2.10.2: the error state is per thread, and a worker's last refusal must not answer for the next request.
@@ -9713,6 +10106,7 @@ fn main() {
     assert_streq(_health_probe_path(route_new(PROV_LMSTUDIO, 1, "http://p")), "/v1/models",
       "probe: openai-compat path");
     assert_streq(_health_probe_path(route_new(PROV_ANTHROPIC, 1, "https://p")), "/v1/models", "probe: default path");
+    assert_streq(_health_probe_path(route_new(PROV_GOOGLE, 1, "http://p")), "/v1beta/models?pageSize=1", "probe: Gemini's list");
 
     test_group("health_probe");
     # Local routes get a real GET on their liveness path; 2xx and 3xx count as serving.
@@ -9725,6 +10119,10 @@ fn main() {
     assert_eq(memeq(_t_srv_req, "GET /api/tags HTTP/1.0\r\n", 24), 1, "probe: ollama gets GET /api/tags");
     assert_eq(_t_probe_rt(hp_lfd, hp_vl, "HTTP/1.0 301 Moved\r\n\r\n"), 1, "probe: a 3xx is up");
     assert_eq(memeq(_t_srv_req, "GET /v1/models HTTP/1.0\r\n", 25), 1, "probe: vllm gets GET /v1/models");
+    var hp_gm = route_new(PROV_GOOGLE, 1, _t_cat(hp_base, "/llm"));       # 2.13.4: where the chats go, and with the key
+    store64(hp_gm + ROUTE_API_KEY, "k1");
+    assert_eq(_t_probe_rt(hp_lfd, hp_gm, "HTTP/1.0 200 OK\r\n\r\n{}"), 1, "probe: a google route on http is up");
+    assert_eq(_t_has(_t_srv_req, _t_srv_req_len, "GET /llm/v1beta/models?pageSize=1&key=k1 HTTP/1.0\r\n"), 1, "probe: asked under its path, with its key");
     assert_eq(_t_probe_rt(hp_lfd, hp_vl, "HTTP/1.0 404 Not Found\r\n\r\n"), 0, "probe: a 404 is down");
     assert_eq(_t_probe_rt(hp_lfd, hp_vl, "HTTP/1.0 503 Unavailable\r\n\r\n"), 0, "probe: a 503 is down");
     assert_eq(_t_probe_rt(hp_lfd, hp_vl, ""), 0, "probe: no answer is down");
@@ -11597,6 +11995,13 @@ fn main() {
     _t2133_recommend_routes();
     _t2133_price_sure();
     _t2133_workers();
+    _t2134_reason();
+    _t2134_body_error();
+    _t2134_blocks();
+    _t2134_refused();
+    _t2134_local_shapes();
+    _t2134_stream_asked();
+    _t2134_http_key();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

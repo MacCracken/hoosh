@@ -8,7 +8,7 @@
 # _models_scan and _cat_literal; the _models_emit copy had lost the id's JSON escaping.
 #
 # Requires: types.cyr (provider_name), route.cyr, metadata.cyr, catalog.cyr (the live snapshot), jsonlite.cyr
-# (_json_value_pos, _json_escape_into), http_client.cyr (http_req_local, for a local backend's list), pricing.cyr.
+# (_json_value_pos, _json_escape_into), http_client.cyr (http_req_route, for a local backend's list), pricing.cyr.
 
 # 2.10.2: `a` on the functions below is where a listing's memory comes from. None of it outlives the response, so
 # handlers.cyr passes this thread's scratch arena, and what a GET kept on the heap that never frees (ADR 013) is gone.
@@ -90,7 +90,7 @@ fn _models_live_local(a, sb, seen, r) {
     var path = "/v1/models";
     var key = "id";
     if (route_provider(r) == PROV_OLLAMA) { path = "/api/tags"; key = "name"; }
-    var resp = http_req_local("GET", route_base_url(r), path, 0, 0);
+    var resp = http_req_route(r, "GET", path, 0, 0);
     if (resp == 0) { return 0; }
     if (http_status(resp) < 200 || http_status(resp) >= 300) { return 0; }
     return _models_scan(a, sb, seen, r, http_body(resp), http_body_len(resp), key, strlen(key));

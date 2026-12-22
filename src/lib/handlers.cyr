@@ -109,9 +109,9 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
             _sb_add_span(osb, load64(input), load64(input + 8));
             str_builder_add_cstr(osb, "}");
             var obl = sb_len(osb);
-            resp = http_post_local(base, "/api/embed", sb_cstr(osb), obl);
+            resp = http_req_route(route, "POST", "/api/embed", sb_cstr(osb), obl);
         } else {
-            resp = http_post_local(base, "/v1/embeddings", body_ptr, body_len);
+            resp = http_req_route(route, "POST", "/v1/embeddings", body_ptr, body_len);
         }
         if (resp != 0) {
             st = http_status(resp);
@@ -349,7 +349,7 @@ fn handle_model_pull(cfd, body_ptr, body_len) {
         return http_error(cfd, "404", "Not Found", "no ollama provider configured");
     }
     var fb = _build_name_body(model_cstr);
-    var resp = http_req_local("POST", route_base_url(route), "/api/pull",
+    var resp = http_req_route(route, "POST", "/api/pull",
       load64(fb), load64(fb + 8));
     return _lifecycle_reply(cfd, resp, "ollama pull failed");
 }
@@ -368,7 +368,7 @@ fn handle_model_delete(cfd, body_ptr, body_len) {
         return http_error(cfd, "404", "Not Found", "no ollama provider configured");
     }
     var fb = _build_name_body(model_cstr);
-    var resp = http_req_local("DELETE", route_base_url(route), "/api/delete",
+    var resp = http_req_route(route, "DELETE", "/api/delete",
       load64(fb), load64(fb + 8));
     return _lifecycle_reply(cfd, resp, "ollama delete failed");
 }
@@ -407,7 +407,7 @@ fn handle_synapse_training(cfd, body_ptr, body_len) {
     str_builder_add_cstr(psb, "/v1/training/");
     str_builder_add_cstr(psb, job_cstr);
     var path = to_cstr(str_builder_build(psb));
-    var resp = http_req_local("GET", route_base_url(route), path, 0, 0);
+    var resp = http_req_route(route, "GET", path, 0, 0);
     return _lifecycle_reply(cfd, resp, "synapse training status failed");
 }
 
@@ -417,7 +417,7 @@ fn handle_synapse_sync(cfd) {
     if (route == 0) {
         return http_error(cfd, "404", "Not Found", "no synapse provider configured");
     }
-    var resp = http_req_local("POST", route_base_url(route), "/v1/catalog/sync", 0, 0);
+    var resp = http_req_route(route, "POST", "/v1/catalog/sync", 0, 0);
     return _lifecycle_reply(cfd, resp, "synapse catalog sync failed");
 }
 
@@ -1537,14 +1537,9 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
     # stream token-by-token below.
     if (route_is_remote(route) == 1) {
         http_sse_begin(cfd);
-        var ctxb[REMOTE_CTX];
+        var ctxb[STREAM_CTX];
         var ctx = &ctxb;
-        store64(ctx, cfd);            # relay.cyr has the layout
-        store64(ctx + 8, model);
-        store64(ctx + 16, route_provider(route));
-        store64(ctx + 24, SENT_NONE);
-        store64(ctx + 32, oc);        # 2.8.0: the stream's outcome state
-        store64(ctx + 40, 0);
+        stream_ctx(ctx, cfd, model, route, oc);
         var end = _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
         # Ask again, buffered, but only when none of the answer has gone out, or it would be in the reply twice. Its
         # thinking may have (2.13.1): the buffered answer's is left out then, so nothing is there twice, and a model
@@ -1621,15 +1616,16 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
     # waited for the provider's, so a client had nothing to read while a model loaded, and hoosh nothing to write that
     # would have shown it the client was gone. A refusal, a 502 until then, now comes in the stream, as a remote one's.
     http_sse_begin(cfd);
-    # 2.6.1: forward the caller's tools here too. This branch used to drop them on the floor —
-    # the remote branch above has always passed them to _remote_stream_body.
+    # 2.6.1: forward the caller's tools here too. This branch used to drop them on the floor.
     var bfd = retry_forward_stream(
       _retry_cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
     var lserved = SERVED_NONE;
     if (bfd < 0) {
         _stream_unserved(cfd, route, model);
     } else {
-        var lend = _local_stream_run(bfd, cfd, model, route_provider(route) == PROV_OLLAMA, oc);
+        var lctx[STREAM_CTX];
+        stream_ctx(&lctx, cfd, model, route, oc);
+        var lend = _local_stream_run(bfd, &lctx);
         sys_close(bfd);
         if (lend == STREAM_WHOLE || lend == STREAM_CUT) { lserved = SERVED_STREAM; }
         if (lend == STREAM_CUT || lend == STREAM_NONE) { _stream_was_cut(cfd, model); }
@@ -1699,14 +1695,13 @@ fn _embed_query_body(body_ptr, body_len) {
         memcpy(rb, sandhi_http_body(sresp), rbl);
         store8(rb + rbl, 0);
     } else {
-        var base = route_base_url(route);
         # 2.7.0: Ollama's legacy /api/embeddings reads `prompt`, not `input`, so
         # this OpenAI-shaped body got no vector back and the semantic cache never
         # matched on an Ollama embedding model. /api/embed takes `input`; its
         # answer goes through the same normalizer as /v1/embeddings.
         var epath = "/v1/embeddings";
         if (route_provider(route) == PROV_OLLAMA) { epath = "/api/embed"; }
-        var resp = http_post_local(base, epath, body, blen);
+        var resp = http_req_route(route, "POST", epath, body, blen);
         if (resp == 0) { return 0; }
         if (http_status(resp) < 200 || http_status(resp) >= 300) { return 0; }
         rb = http_body(resp);

@@ -50,8 +50,9 @@ within 14 days of confirmation.
   (`x-api-key` for Anthropic, `Authorization: Bearer` for the rest) or, for
   Gemini, in the `key` query parameter Google's API takes. Keys are not written
   to the log or into any response. A route whose `base_url` is plain `http://`
-  sends its key unencrypted; give keys only to `https://` routes or to local
-  backends you trust.
+  sends its key unencrypted, with every request and health probe since 2.13.4
+  (before that, only when it asked for the model list); give keys only to
+  `https://` routes or to local backends you trust.
 - **Authentication**: each configured token is compared with the presented one
   in constant time (stdlib `ct_eq_bytes_lens`), so a wrong token costs the same
   whether it differs early or late; the bench's `auth_verify_wrong_*` rows watch

@@ -73,16 +73,29 @@ fn _cat_get(route, url, resp) {
     return sandhi_http_status(r);
 }
 
-fn _cat_url(base, path) {
+# What goes before `path`, as before a chat's: base_url, less what `path` has itself (urlparse.cyr url_base_len,
+# 2.13.4).
+fn _cat_base(route, path) {
+    var base = route_base_url(route);
+    var n = url_base_len(base, path);
+    if (load8(base + n) == 0) { return base; }
+    var b = alloc_via(req_arena(), n + 1);
+    if (b == 0) { return base; }
+    memcpy(b, base, n);
+    store8(b + n, 0);
+    return b;
+}
+
+fn _cat_url(route, path) {
     var sb = str_builder_new();
-    str_builder_add_cstr(sb, base);
+    str_builder_add_cstr(sb, _cat_base(route, path));
     str_builder_add_cstr(sb, path);
     return to_cstr(str_builder_build(sb));
 }
 
 # Anthropic: GET /v1/models?limit=1000, following has_more / last_id.
 fn _cat_fetch_anthropic(route, es) {
-    var base = route_base_url(route);
+    var base = _cat_base(route, "/v1/models");
     var more = alloc(8);
     var last = alloc(8);
     var resp = alloc(8);
@@ -111,7 +124,7 @@ fn _cat_fetch_anthropic(route, es) {
 # Google: GET /v1beta/models?pageSize=1000&key=K, following nextPageToken. The key rides the query string, as on
 # every Gemini call hoosh makes — so this URL is never logged.
 fn _cat_fetch_google(route, es) {
-    var base = route_base_url(route);
+    var base = _cat_base(route, "/v1beta/models");
     var key = route_api_key(route);
     var next = alloc(8);
     var resp = alloc(8);
@@ -146,7 +159,7 @@ fn _cat_fetch_google(route, es) {
 # holds the whole template and license, so each goes in the scratch arena, reset before the next. A tag that is
 # refused stays as it was, and a server that stops answering ends the round: each try could take CAT_TOTAL_MS.
 fn _cat_ollama_show(route, es) {
-    var url = _cat_url(route_base_url(route), "/api/show");
+    var url = _cat_url(route, "/api/show");
     var hdrs = _provider_headers(route);
     var opts = _cat_opts_for(route);
     var n = vec_len(es);
@@ -177,7 +190,7 @@ fn _cat_fetch_simple(route, es, fam) {
     var path = "/v1/models";
     if (fam == CATFAM_OLLAMA) { path = "/api/tags"; }
     var resp = alloc(8);
-    var st = _cat_get(route, _cat_url(route_base_url(route), path), resp);
+    var st = _cat_get(route, _cat_url(route, path), resp);
     if (st != 200) { return st; }
     var r = load64(resp);
     var n = 0;

@@ -42,9 +42,10 @@ fn health_interval() { return _health_interval_s; }
 
 # The liveness path for a route's provider. Ollama serves its native API, so
 # /api/tags is the honest "are you up" check; everything OpenAI-compatible
-# answers /v1/models.
+# answers /v1/models. 2.13.4: Gemini's API does not, and a google route on http was withdrawn as unhealthy.
 fn _health_probe_path(route) {
     if (route_provider(route) == PROV_OLLAMA) { return "/api/tags"; }
+    if (route_provider(route) == PROV_GOOGLE) { return "/v1beta/models?pageSize=1"; }
     return "/v1/models";
 }
 
@@ -71,7 +72,7 @@ fn health_probe(route) {
     }
     # Local: a real GET. 2xx-3xx counts as serving; anything else (or no
     # response at all) is a failure.
-    var resp = http_req_local("GET", base, _health_probe_path(route), 0, 0);
+    var resp = http_req_route(route, "GET", _health_probe_path(route), 0, 0);
     if (resp == 0) { return 0; }
     var st = http_status(resp);
     if (st >= 200 && st < 400) { return 1; }

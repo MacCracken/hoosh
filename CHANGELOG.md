@@ -5,6 +5,91 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.13.4] — 2026-12-22
+
+**Two issues closed: a client is told all of a provider's reason for refusing, and its thinking goes back to a server that has
+Anthropic's API and is not Anthropic. And such a server can be streamed from over plain http, as one with Gemini's can,
+with its key and under its path.**
+
+**3758 assertions** in 246 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(654/1180, 55%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (919 checks, 601 in
+2.13.3). The x86_64, aarch64 and AGNOS builds compile.
+
+⚠ **Not checked on a real provider.** The stubs refuse by what each provider publishes, and OpenRouter's and MiMo's bodies are as
+their users have posted them. The aarch64 and AGNOS builds were not run.
+
+⚠ **What changes for a client.**
+- **An upstream error's message can be longer:** what it was, and then the reason. It is still 511 bytes at most, and in a stream
+  what is added is.
+- **A buffered request can be a 502 where it was a 200** with an empty reply: when the provider's 200 was an error.
+- **A `google` route on `http://` is asked on Gemini's paths,** `/v1beta/models/..`. It was asked on `/v1/chat/completions`.
+
+⚠ **What changes for an operator with a route on `http://`.**
+- **Its `api_key` is sent, and is not encrypted.** Until now only the live model list sent it. Take the key out of a route whose
+  server does not need it.
+- **The path of its `base_url` is used.** It was ignored, so a wrong one did no harm: `http://host:8000/v1/chat/completions` has
+  to be `http://host:8000` now. What clients commonly end one with still works: `/`, `/v1`, Ollama's `/api`, Gemini's `/v1beta`.
+
+### Fixed — all of a provider's reason (`provider_err.cyr`, `provider.cyr`)
+
+[Issue](docs/development/issues/archived/2026-12-22-thoth-a-refusals-reason-is-lost-behind-openrouter-and-mimo.md).
+
+- **OpenRouter and MiMo put the reason beside `message`,** and only `message` was passed on. "Provider returned error" is now
+  "Provider returned error (DeepSeek): The `reasoning_content` in the thinking mode must be passed back to the API.", and
+  "Param Incorrect" has its reason after it. The same goes for a stream and for the log. A client that puts a request right by the
+  provider's words, as thoth does, can.
+- **A field OpenAI names in `param`** is there too, unless the message names it: "Invalid value (param: messages[1].content)".
+- **A 200 that is an error is one.** OpenRouter answers 200 once a provider has taken a request, and reports a later refusal in the
+  body. Buffered, that was an empty reply that had gone well. It is a refusal now, with the status the body gives.
+- **A tool's argument no longer ends a stream.** On Gemini, a call with an argument `"type":"error"` was read as the provider
+  reporting one.
+
+### Fixed — thinking on an Anthropic-shaped route (`turns.cyr`, `provider.cyr`)
+
+[Issue](docs/development/issues/archived/2026-12-22-thoth-the-anthropic-kind-drops-thinking-deepseek-asks-for.md).
+
+- **A client's `reasoning_content` goes back as a `thinking` block,** first in its message. DeepSeek's Anthropic address asks for it
+  in a round of tool calls, and can refuse the request without it.
+- **Not to Claude,** at Anthropic's address or behind another: its blocks have to be signed, and hoosh does not have the signature.
+- **A server that refuses the block for its signature is asked again without it,** at once, and is sent none after that. For one
+  that refuses it in other words, `[[models]] reasoning = false` leaves the thinking out.
+
+### Fixed — Anthropic's and Gemini's APIs over plain http (`relay.cyr`, `provider.cyr`, `http_client.cyr`)
+
+A proxy, vLLM, llama.cpp or Ollama on this machine or the next, through its Anthropic API. Over `https://` all of this worked.
+
+- **A stream from an `anthropic` route on `http://` never worked.** The server was sent OpenAI's body, with no `max_tokens`, and
+  its reply was read as OpenAI's, so the client was told that the stream had been cut. A buffered request was right.
+- **A `google` route on `http://` did not work at all:** Gemini's body went to OpenAI's path, and a stream sent OpenAI's body too.
+- **Both kinds of stream are read by the same code now** (`_stream_event`), and asked for with the same body (`_stream_body`): text,
+  thinking, tool calls, the finish reason, the counts and an error in the middle.
+- **Anthropic's stream ends at `message_stop`,** also on a connection that the server leaves open.
+- **A stream's refusal is read whole.** Over http it was one read. Of a refusal that a server sends in two pieces the client got the
+  first, cut in the middle, and a request hoosh could have put right was not sent again. This was so for every local provider.
+- **A model's name stays in the path** of a Gemini request, over https too: a `?` in it began the query.
+
+### Fixed — a server's key and path (`http_client.cyr`, `urlparse.cyr`, `health.cyr`, `catalog_fetch.cyr`)
+
+- **A server on `http://` that wants a key can be used,** a LiteLLM proxy with a master key for one. No chat, embedding, model
+  list or health probe sent it one, so the probe was refused and the route withdrawn. The key goes where it does over https:
+  `x-api-key` with `anthropic-version`, `Authorization: Bearer`, or Gemini's `key` in the query.
+- **So can one with its API under a path,** `http://host/llm`: it was asked at `http://host`.
+- **A `base_url` can end in `/v1` or in `/`,** as many clients want it, over https too. There every request went to `/v1/v1/..`
+  or `//v1/..`, and on http the live model list did.
+- **A `google` route on `http://` stays in the pool.** Its health was asked at `/v1/models`, which Gemini's API does not have.
+
+### Benchmarks
+
+57 rows, three new: one event of a local server's stream, OpenAI's (`stream_line_openai`, 2.96 µs) and Anthropic's
+(`stream_line_anthropic`, 3.14 µs), and the head of a request to one, with its key (`http_request_head`, 0.50 µs). OpenAI's event
+took as long before both were read by the same code. The head without a key takes 0.38 µs, and took 0.21: it is written by one
+function that checks each piece's room, not two that added it up first. Against 2.13.3's, built again and run in turn six times
+on a quiet machine before the http changes, 45 of the other 54 are within 3%, the Anthropic body with a tool call among them
+(47.9 µs, 49.0). `models_list_200_arena` takes 508 µs (486), and its code did not change.
+`dlp_scan_clean_prompt`, `batch_split_4` and `latency_bucket_find` are about 6% faster, and theirs did not either.
+
+A stream from either kind of route keeps nothing on the heap, with 1 token or 100 (`scripts/memory-growth.py --provider`).
+
 ## [2.13.3] — 2026-12-22
 
 **The rest of 2.13.x, accounting and capacity: `/v1/cost/recommend` ranks every model the gateway offers, and the number of

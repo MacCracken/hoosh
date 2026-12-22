@@ -28,7 +28,8 @@ token kept about 500 bytes.
 evicts an entry: `--cache-max 100` measures what a full cache keeps per insert (ADR 013 decision 3: it recycles what it
 evicts). --hits sends chats that repeat one prompt instead of unique ones, so each is answered from the cache.
 --provider openai|anthropic|google makes the route that type at the same plain-http fake, which answers in that
-provider's shape, so each body builder and extractor is measured (an http:// route uses the local client).
+provider's shape, so each body builder and extractor is measured (an http:// route uses the local client). 2.13.4: a
+streamed chat too, for anthropic and google, which hoosh streams over http since then.
 --audit N turns on the audit chain with `max_entries = N` (a small N measures it full, evicting per request), and
 --otlp exports a span per request to the fake, which also answers OTLP's POST /v1/traces.
 
@@ -99,6 +100,14 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         else:
             self._send({}, 404)
 
+    def _events(self, evs):
+        body = "".join(f"data: {json.dumps(e)}\n\n" for e in evs).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         try:
@@ -108,6 +117,17 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         reply = "A reply of moderate length to exercise the path."
         if self.path.startswith("/v1/traces"):
             self._send({})
+            return
+        if self.provider == "anthropic" and req.get("stream"):
+            text = [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"tok{i} "}} for i in range(self.chunks)]
+            self._events([{"type": "message_start", "message": {"usage": {"input_tokens": 42, "output_tokens": 1}}}, *text,
+                          {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 17}},
+                          {"type": "message_stop"}])
+            return
+        if self.provider == "google" and ":streamGenerateContent" in self.path:
+            text = [{"candidates": [{"content": {"role": "model", "parts": [{"text": f"tok{i} "}]}}]} for i in range(self.chunks)]
+            self._events([*text, {"candidates": [{"content": {"parts": []}, "finishReason": "STOP"}],
+                                  "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 17}}])
             return
         if self.provider == "anthropic":
             self._send({"id": "msg_1", "type": "message", "role": "assistant", "model": req.get("model", "claude"),

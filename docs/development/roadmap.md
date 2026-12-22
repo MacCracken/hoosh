@@ -152,7 +152,8 @@ Each gets a band when its gate opens.
   - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
     `{}` (logged since 2.12.4).
   - **Anthropic's signed thinking blocks.** They have to come back unchanged, so they need a field a client returns unread,
-    as Gemini's signature has in `extra_content` (2.13.2). A client's `reasoning_content` is left out for Claude meanwhile.
+    as Gemini's signature has in `extra_content` (2.13.2). A client's `reasoning_content` is left out for Claude meanwhile;
+    another server with this API is given it, unsigned (2.13.4).
 - **Megabytes of text under `_chat_lock`.** Since the body limit is 8 MiB (2.13.2), 7 MB of plain text hold small requests for
   up to 0.26 s. Images are set aside and do not
   ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md)). The scans that need no shared state (DLP, the

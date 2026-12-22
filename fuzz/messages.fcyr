@@ -128,13 +128,15 @@ fn _hammer(m, n, whole) {
     var is = _is_json(a, m, n);
     var tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]";
     var g = _build_gemini_body_a(a, "gemini-3.8-flash", m, n, tools, strlen(tools), 0);
-    var c = _build_anthropic_body_x(a, "claude-haiku-4-5", m, n, 0, tools, strlen(tools), 0, 0);
+    var c = _build_anthropic_body_x(a, "claude-haiku-4-5", m, n, 0, tools, strlen(tools), 0, 0, 0);
+    var w = _build_anthropic_body_x(a, "qwen3", m, n, 0, tools, strlen(tools), 0, 0, 1);      # with the thinking in it
     var o = _ollama_messages_convert_a(a, m, n);
     var d = _openai_messages_convert_a(a, m, n, THINK_PART, 0);
     if (is == 0) { return 0; }
     _jsons = _jsons + 1;
     if (_is_json(a, g, strlen(g)) == 0) { return _fail("FAIL: Gemini's body is not JSON, from:", m, n); }
     if (_is_json(a, c, strlen(c)) == 0) { return _fail("FAIL: Anthropic's body is not JSON, from:", m, n); }
+    if (_is_json(a, w, strlen(w)) == 0) { return _fail("FAIL: Anthropic's body with thinking is not JSON, from:", m, n); }
     if (o != 0) { if (_is_json(a, o, strlen(o)) == 0) { return _fail("FAIL: Ollama's messages are not JSON, from:", m, n); } }
     if (d != 0) { if (_is_json(a, d, strlen(d)) == 0) { return _fail("FAIL: Mistral's messages are not JSON, from:", m, n); } }
     if (whole == 1) { if (_tool_speaks(a, g) == 1) { return _fail("FAIL: a tool speaks as the user, from:", m, n); } }

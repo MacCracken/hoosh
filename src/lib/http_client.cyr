@@ -25,8 +25,9 @@ var HTTP_RESP_CAP = 131072;
 # host's copy, a 32-byte digit buffer and the 32-byte record.
 var LOCAL_HTTP_SLOT = 7;
 var LH_RESP = 0;         # the parsed response record, 32 bytes (lib/http.cyr's _http_parse_into), 64 reserved
-var LH_HDR = 64;         # the request header, 2048 bytes
-var LH_BUF = 2112;       # the response, HTTP_RESP_CAP + 1 bytes
+var LH_HDR = 64;         # the request header, LH_HDR_CAP bytes
+const LH_HDR_CAP = 8192; # 2.13.4: 2048 until a key went in it, and a signed token can be longer than that
+var LH_BUF = 64 + 8192;  # the response, HTTP_RESP_CAP + 1 bytes
 
 fn _local_http_scratch() {
     var b = thread_local_get(LOCAL_HTTP_SLOT);
@@ -66,79 +67,85 @@ fn stream_line_grow(a, line, cap) {
     return b;
 }
 
-# Generic request header for an arbitrary method (GET/POST/DELETE/...).
-# method must be a cstr like "POST" or "DELETE"; a single space follows it.
-# Returns the header length, or -1 if it would not fit in `cap` bytes.
-# `path` reaches here from a request handler and can carry client-supplied
-# text, so the fixed 2048-byte buffer needs a real bound, not an assumption.
-fn _build_req_header(buf, method, path, host, body_len, cap) {
-    var _tp0 = trace_current_or_new();
-    var need = strlen(method) + 1 + strlen(path) + 9 + 2
-    + 6 + strlen(host) + 2
-    + 30 + 2 + 17 + 2
-    + 16 + 32 + 2
-    + 13 + strlen(_tp0) + 2
-    + 2 + 1;
-    if (need > cap) { return 0 - 1; }
-    var pos = 0;
-    memcpy(buf + pos, method, strlen(method)); pos = pos + strlen(method);
-    store8(buf + pos, 32); pos = pos + 1;
-    memcpy(buf + pos, path, strlen(path)); pos = pos + strlen(path);
-    memcpy(buf + pos, " HTTP/1.0", 9); pos = pos + 9;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Host: ", 6); pos = pos + 6;
-    memcpy(buf + pos, host, strlen(host)); pos = pos + strlen(host);
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Content-Type: application/json", 30); pos = pos + 30;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Connection: close", 17); pos = pos + 17;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Content-Length: ", 16); pos = pos + 16;
-    var cl_buf[32];
-    var cl_len = fmt_int_buf(body_len, &cl_buf);
-    memcpy(buf + pos, &cl_buf, cl_len); pos = pos + cl_len;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    var _tpl = strlen(_tp0);
-    memcpy(buf + pos, "traceparent: ", 13); pos = pos + 13;
-    memcpy(buf + pos, _tp0, _tpl); pos = pos + _tpl;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    return pos;
+# `n` bytes of `s` at p, or 0 when they do not fit before `end`. A p of 0 stays 0, so a head is written in a row of
+# these and looked at once.
+fn _req_put(p, end, s, n) {
+    if (p == 0 || n > end - p) { return 0; }
+    memcpy(p, s, n);
+    return p + n;
 }
 
-# Same capacity contract as _build_req_header.
-fn _build_post_header(buf, path, host, body_len, cap) {
-    var _tp1 = trace_current_or_new();
-    var need = 5 + strlen(path) + 9 + 2
-    + 6 + strlen(host) + 2
-    + 30 + 2 + 17 + 2
-    + 16 + 32 + 2
-    + 13 + strlen(_tp1) + 2
-    + 2 + 1;
-    if (need > cap) { return 0 - 1; }
-    var pos = 0;
-    memcpy(buf + pos, "POST ", 5); pos = pos + 5;
-    memcpy(buf + pos, path, strlen(path)); pos = pos + strlen(path);
-    memcpy(buf + pos, " HTTP/1.0", 9); pos = pos + 9;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Host: ", 6); pos = pos + 6;
-    memcpy(buf + pos, host, strlen(host)); pos = pos + strlen(host);
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Content-Type: application/json", 30); pos = pos + 30;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Connection: close", 17); pos = pos + 17;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    memcpy(buf + pos, "Content-Length: ", 16); pos = pos + 16;
+fn _req_puts(p, end, s) { return _req_put(p, end, s, strlen(s)); }
+
+# 1 when a route's key can be written: there is one, and no byte of it is under `least`. A line feed at its end, as a
+# file read into the environment has, would end the header; sandhi leaves such a key out of an https request too.
+fn _key_writes(key, least) {
+    if (key == 0) { return 0; }
+    if (load8(key) == 0) { return 0; }
+    var i = 0;
+    while (load8(key + i) != 0) {
+        if ((load8(key + i) & 255) < least) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The key of `route` (0: a server that is no route's), as _provider_headers (provider.cyr) has it over https. Written in
+# place: the health prober asks too, and its thread has no request whose arena would be released.
+fn _req_put_key(p, end, route) {
+    if (route == 0) { return p; }
+    var key = route_api_key(route);
+    if (route_provider(route) == PROV_GOOGLE || _key_writes(key, 32) == 0) { return p; }
+    if (route_provider(route) == PROV_ANTHROPIC) {
+        p = _req_puts(p, end, "x-api-key: ");
+        p = _req_puts(p, end, key);
+        p = _req_puts(p, end, "\r\nanthropic-version: ");
+        p = _req_puts(p, end, anthropic_api_version());
+    } else {
+        p = _req_puts(p, end, "Authorization: Bearer ");
+        p = _req_puts(p, end, key);
+    }
+    return _req_puts(p, end, "\r\n");
+}
+
+# Gemini's key, which goes in the query of `path`.
+fn _req_put_query_key(p, end, route, path) {
+    if (route == 0) { return p; }
+    if (route_provider(route) != PROV_GOOGLE || _key_writes(route_api_key(route), 33) == 0) { return p; }
+    var mark = "?key=";
+    var i = 0;
+    while (load8(path + i) != 0) {
+        if (load8(path + i) == 63) { mark = "&key="; }
+        i = i + 1;
+    }
+    p = _req_puts(p, end, mark);
+    return _req_puts(p, end, route_api_key(route));
+}
+
+# The head of a request to an http server: `path` after the path of `base_url` (urlparse.cyr url_base_len), and the key
+# of `route`, or none for 0. Returns its length, or -1 when it would not fit in `cap` bytes.
+# `path` reaches here from a request handler and can carry client-supplied text, so the buffer needs a real bound, not
+# an assumption. 2.13.4: one function for what were two, a GET's and a POST's.
+fn _build_req_header(buf, method, base_url, path, host, route, body_len, cap) {
+    var end = buf + cap;
+    var at = _url_path_at(base_url);
+    var p = _req_puts(buf, end, method);
+    p = _req_puts(p, end, " ");
+    p = _req_put(p, end, base_url + at, url_base_len(base_url, path) - at);
+    p = _req_puts(p, end, path);
+    p = _req_put_query_key(p, end, route, path);
+    p = _req_puts(p, end, " HTTP/1.0\r\nHost: ");
+    p = _req_puts(p, end, host);
+    p = _req_puts(p, end, "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
     var cl_buf[32];
-    var cl_len = fmt_int_buf(body_len, &cl_buf);
-    memcpy(buf + pos, &cl_buf, cl_len); pos = pos + cl_len;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    var _tpl1 = strlen(_tp1);
-    memcpy(buf + pos, "traceparent: ", 13); pos = pos + 13;
-    memcpy(buf + pos, _tp1, _tpl1); pos = pos + _tpl1;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    store8(buf + pos, 13); store8(buf + pos + 1, 10); pos = pos + 2;
-    return pos;
+    p = _req_put(p, end, &cl_buf, fmt_int_buf(body_len, &cl_buf));
+    p = _req_puts(p, end, "\r\n");
+    p = _req_put_key(p, end, route);
+    p = _req_puts(p, end, "traceparent: ");
+    p = _req_puts(p, end, trace_current_or_new());
+    p = _req_puts(p, end, "\r\n\r\n");
+    if (p == 0) { return 0 - 1; }
+    return p - buf;
 }
 
 # HTTP request to the http:// backend named by base_url, with an arbitrary
@@ -148,6 +155,15 @@ fn _build_post_header(buf, path, host, body_len, cap) {
 # the parsed response (status, body, length: http_status / http_body /
 # http_body_len), in this thread's scratch block like its body, or 0.
 fn http_req_local(method, base_url, path, body, body_len) {
+    return _http_req(0, method, base_url, path, body, body_len);
+}
+
+# The same to a route's server, with its key (2.13.4: an http server was sent none).
+fn http_req_route(route, method, path, body, body_len) {
+    return _http_req(route, method, route_base_url(route), path, body, body_len);
+}
+
+fn _http_req(route, method, base_url, path, body, body_len) {
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0; }
     var fd = _sr_v;
@@ -167,7 +183,7 @@ fn http_req_local(method, base_url, path, body, body_len) {
     var scr = _local_http_scratch();
     if (scr == 0) { sock_close(fd); return 0; }
     var hdr = scr + LH_HDR;
-    var hlen = _build_req_header(hdr, method, path, host, body_len, 2048);
+    var hlen = _build_req_header(hdr, method, base_url, path, host, route, body_len, LH_HDR_CAP);
     if (hlen < 0) { sock_close(fd); return 0; }
     # 2.13.2: through http_write_all, since a body with an image in it is longer than one write may take.
     if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
@@ -204,7 +220,14 @@ fn http_post_local(base_url, path, body, body_len) {
 # HTTP POST that returns the open fd for streaming reads.
 # Caller must skip HTTP headers then read chunks.
 # Returns fd (>= 0) or -1 on failure.
-fn http_post_stream(base_url, path, body, body_len) {
+fn http_post_stream(base_url, path, body, body_len) { return _http_open(0, base_url, path, body, body_len); }
+
+# The same to a route's server, with its key.
+fn http_stream_route(route, path, body, body_len) {
+    return _http_open(route, route_base_url(route), path, body, body_len);
+}
+
+fn _http_open(route, base_url, path, body, body_len) {
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0 - 1; }
     var fd = _sr_v;
@@ -222,7 +245,7 @@ fn http_post_stream(base_url, path, body, body_len) {
     var scr = _local_http_scratch();
     if (scr == 0) { sock_close(fd); return 0 - 1; }
     var hdr = scr + LH_HDR;
-    var hlen = _build_post_header(hdr, path, host, body_len, 2048);
+    var hlen = _build_req_header(hdr, "POST", base_url, path, host, route, body_len, LH_HDR_CAP);
     if (hlen < 0) { sock_close(fd); return 0 - 1; }
     if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
         sock_close(fd);
@@ -250,6 +273,21 @@ fn stream_skip_headers(fd, buf, buf_sz) {
         }
     }
     return 0 - 1;
+}
+
+# The body of a refusal on a streaming fd, past its head hdr[0..hlen): up to `cap` bytes of what its Content-Length
+# says, or of what comes before the connection closes. Returns how many. 2.13.4: it was one read, which is the first
+# piece of a body that a server sends in two: half an error, with the reason in the other half.
+fn stream_refusal_body(fd, hdr, hlen, buf, cap) {
+    var want = req_content_length(hdr, hlen);
+    if (want <= 0 || want > cap) { want = cap; }
+    var total = 0;
+    while (total < want) {
+        var n = upstream_read(fd, buf + total, want - total);
+        if (n <= 0) { return total; }
+        total = total + n;
+    }
+    return total;
 }
 
 # Extract port number from URL like "http://localhost:11434"
