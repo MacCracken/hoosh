@@ -1,0 +1,166 @@
+# clientwatch.cyr — the client a thread is answering, looked at while a provider says nothing (2.13.2, ADR 018).
+#
+# Through 2.13.1 hoosh looked at a client's socket only when it wrote to it, and until a provider's response head had
+# come it wrote nothing. So a client that hung up on a model that was loading held its worker for HTTP_IO_TIMEOUT_S,
+# and then for as long again with each retry: seven such clients stopped the gateway, and any client can send them.
+#
+# Now a handler that is about to wait for a provider says who it waits for (client_watch), and every read of a
+# provider's socket on that thread goes through upstream_read: the plaintext client's directly (http_client.cyr), and
+# native TLS's as its transport (client_watch_tls), since a TLS read blocks inside the TLS layer until a whole record
+# of the answer is there, and nothing above it can tell a session ticket from an answer. While the socket is silent,
+# upstream_read looks at the client each CW_LOOK_MS, and writes a keep-alive comment to a stream each SSE_KEEPALIVE_S.
+# When the client has left, the read fails, and whoever would ask the provider again looks first (client_gone).
+#
+# A client that has closed the side it writes on has left: over TCP the two look the same, and nginx and Go's server
+# read it so too. hoosh answers one request a connection, so nothing a client sends after its request is of use.
+#
+# Slot 15 is a fixed thread-local slot, the last one (0-15 are fixed; reqmem.cyr lists the others).
+
+const CW_SLOT = 15;
+const CW_LOOK_MS = 1000;
+
+# The thread's record, made on its first use: the client's descriptor (-1 for none), whether its stream has begun, how
+# long nothing has been written to it, and whether it has left.
+const CW_FD = 0;
+const CW_SSE = 8;
+const CW_QUIET = 16;
+const CW_GONE = 24;
+const CW_SIZE = 32;
+
+fn _cw_set(w, fd) {
+    store64(w + CW_FD, fd);
+    store64(w + CW_SSE, 0);
+    store64(w + CW_QUIET, 0);
+    store64(w + CW_GONE, 0);
+    return 0;
+}
+
+# The record, or 0 when this thread waits for nobody.
+fn _cw() {
+    var w = thread_local_get(CW_SLOT);
+    if (w == 0) { return 0; }
+    if (load64(w + CW_FD) < 0) { return 0; }
+    return w;
+}
+
+# From here to the end of the job, this thread works for the client at `cfd`; -1 for nobody.
+fn client_watch(cfd) {
+    var w = thread_local_get(CW_SLOT);
+    if (w == 0) {
+        if (cfd < 0) { return 0; }
+        w = alloc(CW_SIZE);
+        if (w == 0) { return 0; }              # out of memory: nobody is watched, as through 2.13.1
+        thread_local_set(CW_SLOT, w);
+    }
+    return _cw_set(w, cfd);
+}
+
+# A job runs inside another when a sync batch steals work while it waits (batch.cyr), so job_process puts the thread's
+# client aside in `keep` (CW_SIZE bytes) and back.
+fn client_watch_put_aside(keep) {
+    var w = thread_local_get(CW_SLOT);
+    if (w == 0) { return _cw_set(keep, 0 - 1); }
+    memcpy(keep, w, CW_SIZE);
+    return _cw_set(w, 0 - 1);
+}
+
+fn client_watch_put_back(keep) {
+    var w = thread_local_get(CW_SLOT);
+    if (w != 0) { memcpy(w, keep, CW_SIZE); }
+    return 0;
+}
+
+# The client's stream has begun: a keep-alive may be written to it.
+fn client_watch_stream(cfd) {
+    var w = _cw();
+    if (w != 0 && load64(w + CW_FD) == cfd) { store64(w + CW_SSE, 1); }
+    return 0;
+}
+
+# Something was written to the client's stream.
+fn client_wrote() {
+    var w = _cw();
+    if (w != 0) { store64(w + CW_QUIET, 0); }
+    return 0;
+}
+
+# 1 once the client has left. Never waits.
+fn _client_look(w) {
+    if (load64(w + CW_GONE) == 1) { return 1; }
+    var fd = load64(w + CW_FD);
+    if (fd_wait_ready(fd, 0, 0) != 1) { return 0; }        # nothing to read, or no way to ask (agnos before 1.57.18)
+    var b[512];
+    var n = sys_read(fd, &b, 512);
+    if (n > 0 || n == 0 - EAGAIN || n == 0 - EINTR) { return 0; }
+    store64(w + CW_GONE, 1);
+    return 1;
+}
+
+fn client_gone() {
+    var w = _cw();
+    if (w == 0) { return 0; }
+    return _client_look(w);
+}
+
+# CW_LOOK_MS of silence have passed. 0 once the client has left, else 1.
+fn _client_turn(w) {
+    if (_client_look(w) == 1) { return 0; }
+    if (load64(w + CW_SSE) == 0) { return 1; }
+    var quiet = load64(w + CW_QUIET) + CW_LOOK_MS;
+    if (quiet >= SSE_KEEPALIVE_S * 1000) {
+        quiet = 0;
+        if (http_sse_comment(load64(w + CW_FD), "keep-alive") < 0) {
+            store64(w + CW_GONE, 1);
+            return 0;
+        }
+    }
+    store64(w + CW_QUIET, quiet);
+    return 1;
+}
+
+# Sleep `ms` before a provider is asked again. 0 once the client has left, which ends the sleep, else 1.
+fn client_sleep(ms) {
+    var w = _cw();
+    if (w == 0) {
+        sleep_ms(ms);
+        return 1;
+    }
+    while (ms > 0) {
+        var part = ms;
+        if (part > CW_LOOK_MS) { part = CW_LOOK_MS; }
+        sleep_ms(part);
+        ms = ms - part;
+        if (part == CW_LOOK_MS && _client_turn(w) == 0) { return 0; }
+    }
+    if (_client_look(w) == 1) { return 0; }
+    return 1;
+}
+
+# Up to `n` bytes of a provider's socket: how many, 0 at its end, or a negative error, which is also the answer when the
+# client left first and when the provider said nothing for HTTP_IO_TIMEOUT_S. With no client to look after it is a read,
+# and the socket's own timeout bounds it. Also native TLS's read (client_watch_tls), so it has that signature.
+fn upstream_read(fd, buf, n) {
+    var w = _cw();
+    var quiet = 0;
+    while (w != 0) {
+        var r = fd_wait_ready(fd, 0, CW_LOOK_MS);
+        if (r == 0 - EINTR) { continue; }
+        if (r != 0) { break; }                 # something to read, or no way to wait: the socket's timeout bounds it
+        quiet = quiet + CW_LOOK_MS;
+        if (quiet >= HTTP_IO_TIMEOUT_S * 1000) { return 0 - EAGAIN; }
+        if (_client_turn(w) == 0) { return 0 - 1; }
+    }
+    while (1 == 1) {
+        var got = sys_read(fd, buf, n);
+        if (got != 0 - EINTR) { return got; }
+    }
+    return 0;
+}
+
+# Read every native TLS connection of the process through upstream_read. Once, at startup, before the first of them.
+# What the TLS layer loses with a transport of one's own (lib/tls_native_conn.cyr): it checks a connection's deadline
+# between reads and not inside one, where sandhi's SO_RCVTIMEO bounds it, and it cannot look for the alert behind a
+# write that failed, so a client certificate refused at that moment reads as a broken connection.
+fn client_watch_tls() {
+    return tls_native_set_transport(&upstream_read, 0, 0);
+}

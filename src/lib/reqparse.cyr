@@ -203,8 +203,12 @@ fn _json_array_count(ptr, len) {
 # 2.10.3: in `a`, the request arena on the chat path (reqmem.cyr): 64 hex digits and a NUL, hashed from a builder
 # with room for the body, so nothing is copied. The cache keeps a copy of its own (_chat_assemble). Through 2.10.2
 # this kept a copy of the body, two of the key's text and the digest on the heap: 632 bytes for a short chat.
-fn _cache_key_a(a, model, body_ptr, body_len) {
-    var sb = sb_room_a(a, body_len + strlen(model) + 32);
+#
+# 2.13.2: `pics`, a span or 0, is the digests of the request's images (images.cyr): their data is not in the body.
+fn _cache_key_a(a, model, body_ptr, body_len, pics) {
+    var pn = 0;
+    if (pics != 0) { pn = load64(pics + 8); }
+    var sb = sb_room_a(a, body_len + strlen(model) + 32 + pn);
     # Caller identity first: without it the cache was shared across every
     # consumer of the gateway, so one tenant's response could be replayed to
     # another for an identical prompt. 0 when auth is not configured, which
@@ -216,6 +220,7 @@ fn _cache_key_a(a, model, body_ptr, body_len) {
     str_builder_add_cstr(sb, model);
     str_builder_add_cstr(sb, "\n");
     sb_add_bytes(sb, body_ptr, body_len);    # up to a NUL, as the cstr copy it replaced did
+    if (pn > 0) { str_builder_add(sb, pics); }
     var digest[32];
     sha256(load64(sb), sb_len(sb), &digest);
     var out = alloc_via(a, 65);
@@ -234,7 +239,7 @@ fn _cache_key_a(a, model, body_ptr, body_len) {
 }
 
 fn _cache_key(model, body_ptr, body_len) {
-    return _cache_key_a(default_alloc(), model, body_ptr, body_len);
+    return _cache_key_a(default_alloc(), model, body_ptr, body_len, 0);
 }
 
 # Canonical compact body a client must POST to hit a warmed entry:

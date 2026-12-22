@@ -409,6 +409,19 @@ fn _json_raw_value(body, len, key, keylen, out) {
     return 1;
 }
 
+# The request's own value of `key` (in its quotes, as _top_key_value has it), a string or an object, as a span of its
+# raw JSON. Returns 1, or 0 when it has none, or it is something else (2.13.2).
+fn _json_top_value(body, len, key, keylen, out) {
+    var v = _top_key_value(body, len, key, keylen);
+    if (v < 0 || v >= len) { return 0; }
+    if (load8(body + v) != 34 && load8(body + v) != 123) { return 0; }
+    var e = _json_value_end(body, len, v);
+    if (e > len) { return 0; }
+    store64(out, body + v);
+    store64(out + 8, e - v);
+    return 1;
+}
+
 # Append ptr[0..len) into a str_builder, JSON-escaping it for a string value.
 fn _json_escape_into(sb, ptr, len) {
     var i = 0;

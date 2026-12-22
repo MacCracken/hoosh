@@ -1,7 +1,12 @@
-# A client that has left is not seen before the provider's first byte, and its request is asked again — open
+# A client that has left is not seen before the provider's first byte, and its request is asked again — RESOLVED
 
-**Status:** 🟡 **OPEN** — run against 2.13.1 on 2026-12-22, with stub providers on this machine.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — a client that has left*).
+hoosh looks at the client each second while a provider is silent, on http and https routes, buffered and streamed. When the
+client has left, the provider's connection is closed, nobody is asked again, and the worker is free. A local stream's head and
+its keep-alives go out at once, so a refusal there comes in the stream, as proposed. `scripts/wire-smoke.py`'s `gone` run has the
+reproduction, seven clients at once included. Not run on AGNOS. thoth needs to change nothing. The design is
+[ADR 018](../../../decisions/018-a-client-is-watched-while-a-provider-is-silent.md).
+**Placement:** 2.13.2.
 **Discovered:** 2026-12-22, checking thoth 0.63.0 against 2.13.1.
 **Severity:** High. Seven such requests stop the gateway, and any client can send them.
 **Affects:** hoosh 2.13.1 and before.

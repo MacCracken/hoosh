@@ -1,0 +1,103 @@
+# tool-loop.cyr — a whole program on hoosh's client (dist/hoosh-client.cyr, 2.13.2): it offers a model two tools, runs
+# what the model calls and answers until it has no more calls. scripts/wire-smoke.py runs it against a real gateway.
+#
+#     cyrius build docs/examples/tool-loop.cyr build/tool-loop
+#     build/tool-loop http://127.0.0.1:8088 llama3.2 "How long is the word gateway, and what is 17 + 25?" [token]
+#
+# A project of its own declares the client in cyrius.cyml, and includes it as lib/hoosh-client.cyr:
+#
+#     [deps.hoosh]
+#     git = "https://github.com/MacCracken/hoosh"
+#     tag = "2.13.2"
+#     modules = ["dist/hoosh-client.cyr"]
+
+include "lib/io.cyr"
+include "lib/fmt.cyr"
+include "lib/args.cyr"
+include "dist/hoosh-client.cyr"
+
+const ROUNDS_MOST = 8;
+
+# {"type":"object","properties":{<name>:{"type":<type>},...},"required":[...]}, from its text.
+fn schema(text: cstring): i64 { return bayan_json_v_parse_buf(text, strlen(text)); }
+
+fn int_of(args, name: cstring): i64 {
+    var v = bayan_json_v_obj_get_by_cstr(args, name);
+    if (v == 0) { return 0; }
+    if (bayan_json_v_is_int(v) == 0) { return 0; }
+    return bayan_json_v_int(v);
+}
+
+# One call's answer. What a model asks for is input like any other: an unknown tool, arguments that are not JSON or lack
+# a field are answered with words it can act on.
+fn answer_call(name: Str, args): Str {
+    if (args == 0) { return str_from("the arguments are not a JSON object"); }
+    var sb = str_builder_new();
+    if (str_eq_cstr(name, "add") == 1) {
+        str_builder_add_int(sb, int_of(args, "a") + int_of(args, "b"));
+        return str_builder_build(sb);
+    }
+    if (str_eq_cstr(name, "length") == 1) {
+        var w = bayan_json_v_obj_get_by_cstr(args, "text");
+        if (w == 0) { return str_from("length needs a text"); }
+        if (bayan_json_v_is_str(w) == 0) { return str_from("length needs a text"); }
+        str_builder_add_int(sb, str_len(bayan_json_v_str(w)));
+        return str_builder_build(sb);
+    }
+    return str_from("there is no such tool");
+}
+
+fn complain(p): i64 {
+    print("tool-loop: error ", 17);
+    fmt_int(hooshc_error(p));
+    print(", HTTP ", 7);
+    fmt_int(hooshc_status(p));
+    print(": ", 2);
+    str_println(hooshc_message(p));
+    return 1;
+}
+
+fn main() {
+    alloc_init();
+    args_init();
+    if (argc() < 4) {
+        println("usage: tool-loop <gateway> <model> <question> [token]");
+        return 2;
+    }
+    var c = hooshc_new(str_from(argv(1)));
+    if (argc() > 4) {
+        if (hooshc_token(c, str_from(argv(4))) != HOOSHC_OK) {
+            println("tool-loop: that is no token");
+            return 2;
+        }
+    }
+    var r = hooshc_request_new(str_from(argv(2)));
+    hooshc_system(r, str_from("Use the tools for arithmetic and for counting letters."));
+    hooshc_user(r, str_from(argv(3)));
+    hooshc_tool(r, str_from("add"), str_from("Add two integers"),
+      schema("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}}}"));
+    hooshc_tool(r, str_from("length"), str_from("How many letters a text has"),
+      schema("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"));
+    var round = 0;
+    while (round < ROUNDS_MOST) {
+        var p = hooshc_chat(c, r);
+        if (hooshc_error(p) != HOOSHC_OK) { return complain(p); }
+        if (hooshc_calls(p) == 0) {
+            str_println(hooshc_text(p));
+            return 0;
+        }
+        hooshc_assistant_reply(r, p);
+        var i = 0;
+        while (i < hooshc_calls(p)) {
+            var said = answer_call(hooshc_call_name(p, i), hooshc_call_arguments(p, i));
+            hooshc_tool_result(r, hooshc_call_id(p, i), said);
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    println("tool-loop: the model is still calling tools");
+    return 1;
+}
+
+var r = main();
+sys_exit_group(r);

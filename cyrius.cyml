@@ -11,6 +11,20 @@ repository = "https://github.com/MacCracken/hoosh"
 entry = "src/main.cyr"
 output = "build/hoosh"
 
+# The client for programs that talk to a hoosh gateway (2.13.2): dist/hoosh-client.cyr, over the stdlib's sandhi and
+# bayan. A consumer declares [deps.hoosh] with modules = ["dist/hoosh-client.cyr"]. Rebuild with
+# `cyrius distlib client` after a change to it or to VERSION (scripts/version-bump.sh does); CI fails on a stale one.
+[lib.client]
+modules = ["src/client/client.cyr"]
+
+# What only the gateway is built from (2.13.2). It is on by default, so nothing here changes how hoosh builds; but
+# `cyrius deps` reads the manifest of a dependency too, and a program that declares hoosh for its client would be given
+# ten libraries, a speech synthesizer among them. A default feature is the project's own: a consumer's resolve leaves
+# every `optional` dependency out. A new [deps.X] is `optional = true` and named here.
+[features]
+default = ["gateway"]
+gateway = ["ai-hwaccel", "tentib", "cmdit", "hisab", "goonj", "naad", "svara", "varna", "shabdakosh", "shabda"]
+
 [deps]
 # bayan (6.1.27) is the consolidated bigint + toml + json module — the
 # standalone bigint/toml/json snapshot files were merged into it. It must
@@ -33,6 +47,7 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "io", "fs", "args", "hashmap",
 # included from src/main.cyr). Cyrius does not resolve transitive deps,
 # so ai-hwaccel's own stdlib needs are already covered by [deps] above.
 [deps.ai-hwaccel]
+optional = true
 git = "https://github.com/MacCracken/ai-hwaccel"
 tag = "2.5.6"
 modules = ["dist/ai-hwaccel.cyr"]
@@ -46,6 +61,7 @@ modules = ["dist/ai-hwaccel.cyr"]
 # set (checked 2026-11-09, and again for 1.4.0's names: only a function-local `dec_len` in
 # lib/unicode/normalize.cyr shares one, and a local shadows the global). Powers src/lib/tentib_local.cyr.
 [deps.tentib]
+optional = true
 git = "https://github.com/MacCracken/tentib"
 tag = "1.5.2"
 modules = ["dist/tentib.cyr"]
@@ -55,6 +71,7 @@ modules = ["dist/tentib.cyr"]
 # `CMDIT_*` and `_cmdit_*`, and none collides with hoosh, its vendored bundles or its stdlib set (checked
 # 2026-11-11). src/lib/cli.cyr builds hoosh's handles on it.
 [deps.cmdit]
+optional = true
 git = "https://github.com/MacCracken/cmdit"
 tag = "1.5.1"
 modules = ["dist/cmdit.cyr"]
@@ -68,36 +85,43 @@ modules = ["dist/cmdit.cyr"]
 #   same 0 as hoosh's enum member (and majra's alias). rosnet's f64_is_finite has the name and arity of one in the
 #   stdlib's lib/math.cyr, so the build warns `duplicate fn` and rosnet's wins; it answers as the stdlib's does.
 [deps.hisab]
+optional = true
 git = "https://github.com/MacCracken/hisab.git"
 tag = "3.6.0"
 modules = ["dist/hisab.cyr"]
 
 [deps.goonj]
+optional = true
 git = "https://github.com/MacCracken/goonj.git"
 tag = "2.3.2"
 modules = ["dist/goonj.cyr"]
 
 [deps.naad]
+optional = true
 git = "https://github.com/MacCracken/naad.git"
 tag = "2.3.5"
 modules = ["dist/naad.cyr"]
 
 [deps.svara]
+optional = true
 git = "https://github.com/MacCracken/svara.git"
 tag = "3.14.0"
 modules = ["dist/svara.cyr"]
 
 [deps.varna]
+optional = true
 git = "https://github.com/MacCracken/varna.git"
 tag = "2.6.0"
 modules = ["dist/varna.cyr"]
 
 [deps.shabdakosh]
+optional = true
 git = "https://github.com/MacCracken/shabdakosh.git"
 tag = "3.2.0"
 modules = ["dist/shabdakosh.cyr"]
 
 [deps.shabda]
+optional = true
 git = "https://github.com/MacCracken/shabda.git"
 tag = "3.2.0"
 modules = ["dist/shabda.cyr"]

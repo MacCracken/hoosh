@@ -81,6 +81,7 @@ include "src/lib/auth.cyr"
 include "src/lib/http_server.cyr"
 include "src/lib/urlparse.cyr"      # 2.8.0: scheme-aware host/port (the remote health probe read localhost:80)
 include "src/lib/http_client.cyr"
+include "src/lib/clientwatch.cyr"   # 2.13.2: the client, looked at while a provider is silent (ADR 018)
 # 2.6.5: byte-level JSON field readers, lifted out of provider.cyr so the test binary can reach them
 # (provider.cyr references `_router`, a global defined below, so it cannot be included by tests).
 include "src/lib/jsonlite.cyr"
@@ -91,6 +92,10 @@ include "src/lib/provider_err.cyr"
 include "src/lib/outcome.cyr"
 include "src/lib/tentib_local.cyr"  # 2.11.0: in-process ternary inference (ADR 014); provider.cyr dispatches to it
 include "src/lib/svara_local.cyr"   # 2.12.2: in-process speech (ADR 016); handlers.cyr's handle_audio_speech serves it
+include "src/lib/turns.cyr"         # 2.13.2: a client's message, read once, and in a provider's shape
+include "src/lib/images.cyr"        # 2.13.2: a request's images, set aside while it is read (ADR 019)
+include "src/lib/toolsig.cyr"       # 2.13.2: Gemini's signatures, for a client that does not return them (ADR 020)
+include "src/lib/gemini.cyr"        # 2.13.2: Google's shape, split from provider.cyr
 include "src/lib/provider.cyr"
 # 2.8.0: the live catalog's I/O half — asks each route for its models on a pool worker.
 include "src/lib/catalog_fetch.cyr"
@@ -100,6 +105,7 @@ include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
 include "src/lib/retry.cyr"
 include "src/lib/hardware.cyr"
+include "src/lib/relay.cyr"        # 2.13.2: a provider's stream as the client's chunks, split from handlers.cyr
 include "src/lib/reqparse.cyr"     # 2.9.16: handlers.cyr's pure request helpers, includable by the tests
 include "src/lib/handlers.cyr"
 include "src/lib/batch.cyr"
@@ -477,6 +483,9 @@ fn cmd_serve(port) {
     # concurrently (POST /v1/batch). Created before the accept loop.
     _chat_lock = mutex_new();
 
+    # 2.13.2: the ring of Gemini's tool-call signatures (toolsig.cyr), with a lock of its own.
+    toolsig_init();
+
     # Async batch registry + exec lock (POST /v1/batch async, GET /v1/batch/{id}).
     batch_registry_init();
 
@@ -486,6 +495,9 @@ fn cmd_serve(port) {
     # Install the accept thread's thread-local block once (sigil's lane slot,
     # slot 1 = traceparent). Idempotent + shared with the batch path.
     crypto_tls_main_init();
+
+    # 2.13.2: every read of a provider's TLS connection looks after the client (clientwatch.cyr).
+    client_watch_tls();
 
     # Signals — MUST come before EVERY thread_create below.
     #

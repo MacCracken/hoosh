@@ -370,7 +370,8 @@ fn outcome_feed_gemini(st, data, dlen) {
     return 0;
 }
 
-# One Ollama NDJSON line: the final one ("done":true) carries prompt_eval_count / eval_count and done_reason.
+# One Ollama NDJSON line: the final one ("done":true) carries prompt_eval_count / eval_count and done_reason. 1 for that
+# one (2.13.2), whose done_reason an older Ollama leaves out, else 0.
 fn outcome_feed_ollama(st, line, len) {
     if ((_oc_has(line, len, "\"done\":true") == 0) && (_oc_has(line, len, "\"done\": true") == 0)) { return 0; }
     _oc_set_if(st, OC_PTOK, _oc_int(line, len, "prompt_eval_count", 17));
@@ -378,7 +379,7 @@ fn outcome_feed_ollama(st, line, len) {
     var fw[64];
     var f = outcome_finish_openai(_json_extract_str_in(line, len, "done_reason", 11, &fw, 64));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
-    return 0;
+    return 1;
 }
 
 # ── what one event of a stream says (2.13.1) ──
@@ -498,21 +499,30 @@ fn _oc_first_content(p, len, text) {
     return 0;
 }
 
-# The answer of a buffered OpenAI-shaped reply whose content is a list of parts, without its thinking, as a string in
-# `a`; "" for one whose content is anything else.
-fn reply_text_parts(a, body, len) {
-    var i = _json_own_value(body, len, _json_ws(body, len, 0), "choices", 7);
-    if (i < 0 || load8(body + i) != 91) { return ""; }
-    i = _json_own_value(body, len, _json_ws(body, len, i + 1), "message", 7);
-    var v = _json_own_value(body, len, i, "content", 7);
-    if (v < 0 || load8(body + v) != 91) { return ""; }
-    var think[16];
-    var text[16];
-    _oc_spans_clear(&think, &text);
-    _oc_parts(a, body, len, v, &think, &text);
-    var kept = _mem_keep_a(a, load64(&text), load64(&text + 8));
-    if (kept == 0) { return ""; }
-    return kept;
+# A buffered reply's thinking and text, as a stream's event has them above, for every provider but Gemini (gemini.cyr
+# gemini_text): Anthropic's list of blocks, OpenAI's choices[0].message, Ollama's message. The spans are in the reply,
+# or in `a` where there was more than one piece. A reply with none of the three is read as before 2.13.2, the first
+# "content" in it. (Through 2.13.1 the text was the first string of that name anywhere, or the first "text" of
+# Anthropic's, and the thinking was dropped.)
+fn reply_read(a, p, len, is_anthropic, think, text) {
+    _oc_spans_clear(think, text);
+    var top = _json_ws(p, len, 0);
+    var i = 0 - 1;
+    if (is_anthropic == 1) {
+        i = _json_own_value(p, len, top, "content", 7);
+        if (i >= 0 && load8(p + i) == 91) { _oc_parts(a, p, len, i, think, text); }
+        return 0;
+    }
+    i = _json_own_value(p, len, top, "choices", 7);
+    if (i >= 0 && load8(p + i) == 91) {
+        i = _json_own_value(p, len, _json_ws(p, len, i + 1), "message", 7);
+        if (i >= 0 && load8(p + i) == 123) {
+            return _oc_message(a, p, len, i, "reasoning_content", "reasoning", think, text);
+        }
+    }
+    i = _json_own_value(p, len, top, "message", 7);
+    if (i >= 0 && load8(p + i) == 123) { return _oc_message(a, p, len, i, "thinking", 0, think, text); }
+    return _oc_first_content(p, len, text);
 }
 
 # ── the Anthropic tool-call guard ──

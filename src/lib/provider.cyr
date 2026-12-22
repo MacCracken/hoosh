@@ -71,115 +71,54 @@ fn _ollama_embed_to_openai(model, rb, rl) {
     return str_builder_build_a(a, sb);
 }
 
-# OpenAI tool-continuation messages → Ollama-shaped messages (cstr array), or 0 when nothing
-# needs rewriting (caller then forwards the raw span unchanged).
+# Append the messages array in the shape the route takes (turns.cyr): Ollama's /api/chat (`ollama` = 1), or OpenAI's
+# with the thinking where this provider has it (2.13.2). The client's own bytes when nothing in them needs changing, and
+# for no route at all.
 #
-# 2.6.1 — the OUTBOUND mirror of _ollama_tool_calls. Having converted Ollama's response into the
-# OpenAI shape, hoosh must convert the client's next request back, or the agentic loop cannot
-# close: the client echoes the assistant turn it was given, whose `arguments` is now a JSON
-# **string**, and Ollama's native /api/chat rejects that outright —
-#   {"error":"Value looks like object, but can't find closing '}' symbol"}
-# — so the second round returns nothing and the caller reports an empty completion. Measured
-# against qwen3.5:9b: identical continuation with `arguments` as an object answers normally.
-#
-# Only assistant turns carrying `tool_calls` are rewritten, and only their `arguments` (string →
-# object, via _sb_add_call_args). `role:"tool"` results already match Ollama's shape and pass
-# through, as does everything else — copied span-verbatim, so nothing outside a tool_calls array
-# is reinterpreted. This is the same translation _build_anthropic_body_x has always done for
-# Anthropic; Ollama was the provider it was never done for.
-fn _ollama_messages_convert_a(a, messages_raw, messages_len) {
-    var sb = sb_room_a(a, messages_len + 256);
-    str_builder_putc(sb, '[');
-    var any = 0;
-    var first = 1;
-    var i = 0;
-    while (i < messages_len) {
-        if (load8(messages_raw + i) == 91) { break; }
-        i = i + 1;
-    }
-    i = i + 1;
-    while (i < messages_len) {
-        var ch = load8(messages_raw + i);
-        if (ch == 32 || ch == 44 || ch == 10 || ch == 13 || ch == 9) {
-            i = i + 1;
-            continue;
-        }
-        if (ch != 123) { break; }
-        var obj_start = i;
-        var obj_end = _json_obj_end(messages_raw, messages_len, obj_start);
-        var obj_len = obj_end - obj_start;
-        var mp = messages_raw + obj_start;
-        var tcspan = _json_arr_span(mp, obj_len, "tool_calls", 10);
-        if (first == 0) { str_builder_putc(sb, ','); }
-        if (tcspan == 0) {
-            str_builder_add(sb, str_new_a(a, mp, obj_len));       # verbatim — nothing to translate
-        } else {
-            any = 1;
-            str_builder_add_cstr(sb, "{\"role\":\"assistant\",\"content\":\"");
-            var cf = _json_obj_str_field(mp, obj_len, "content", 7);
-            if (cf != 0) { str_builder_add(sb, str_new_a(a, load64(cf), load64(cf + 8))); }
-            str_builder_add_cstr(sb, "\",\"tool_calls\":[");
-            var tcp = load64(tcspan);
-            var tcl = load64(tcspan + 8);
-            var bf = 1;
-            var k = 1;
-            while (k < tcl) {
-                if (load8(tcp + k) == 123) {
-                    var toe = _json_span_end(tcp, tcl, k);
-                    var tol = toe - k;
-                    var fspan = _json_obj_obj_span(tcp + k, tol, "function", 8);
-                    if (fspan != 0) {
-                        var fp = load64(fspan);
-                        var fl = load64(fspan + 8);
-                        var nmf = _json_obj_str_field(fp, fl, "name", 4);
-                        if (nmf != 0) {
-                            if (bf == 0) { str_builder_putc(sb, ','); }
-                            var idf = _json_obj_str_field(tcp + k, tol, "id", 2);
-                            str_builder_add_cstr(sb, "{\"id\":\"");
-                            if (idf != 0) { str_builder_add(sb, str_new_a(a, load64(idf), load64(idf + 8))); }
-                            str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-                            str_builder_add(sb, str_new_a(a, load64(nmf), load64(nmf + 8)));
-                            str_builder_add_cstr(sb, "\",\"arguments\":");
-                            # arguments: a STRING holding the OBJECT Ollama requires, or that object already.
-                            _sb_add_call_args(sb, fp, fl, load64(nmf), load64(nmf + 8), 1);
-                            str_builder_add_cstr(sb, "}}");
-                            bf = 0;
-                        }
-                    }
-                    k = toe;
-                } else {
-                    k = k + 1;
-                }
-            }
-            str_builder_add_cstr(sb, "]}");
-        }
-        first = 0;
-        i = obj_end;
-    }
-    str_builder_putc(sb, ']');
-    if (any == 0) { return 0; }
-    return sb_cstr(sb);
-}
-
-fn _ollama_messages_convert(messages_raw, messages_len) {
-    return _ollama_messages_convert_a(default_alloc(), messages_raw, messages_len);
-}
-
-# Append the messages array, translating OpenAI tool-continuation shapes for Ollama (2.6.1).
-# Non-Ollama providers and Ollama requests with no tool_calls both forward the raw span.
-#
-# 2.10.3: the translation is built in `a`, the request arena on the chat path (reqmem.cyr). It is built before the
-# converter knows whether any message needs it, so through 2.10.2 every Ollama request kept a copy of its messages.
-fn _sb_add_messages(a, sb, messages_raw, messages_len, ollama) {
+# 2.10.3: a conversion is built in `a`, the request arena on the chat path (reqmem.cyr).
+fn _sb_add_messages(a, sb, model, messages_raw, messages_len, ollama, route) {
+    var conv = 0;
     if (ollama == 1) {
-        var conv = _ollama_messages_convert_a(a, messages_raw, messages_len);
-        if (conv != 0) {
-            str_builder_add_cstr(sb, conv);
-            return 0;
-        }
+        conv = _ollama_messages_convert_a(a, messages_raw, messages_len);
+    } elif (route != 0) {
+        var base = route_base_url(route);
+        var reasons = 0 - 1;
+        var ce = catalog_config_find(model);
+        if (ce != 0) { reasons = cat_e_reason(ce); }
+        # Google's own OpenAI-shaped endpoint is the one that reads a signature from the call.
+        conv = _openai_messages_convert_a(a, messages_raw, messages_len,
+          thinking_in(route_provider(route), base, reasons), _cat_has(base, "googleapis.com"));
+    }
+    if (conv != 0) {
+        str_builder_add_cstr(sb, conv);
+        return 0;
     }
     _sb_add_span(sb, messages_raw, messages_len);
     return 0;
+}
+
+# ,"tool_choice":.. for an OpenAI-shaped body: the client's own, unless it is what the provider does unasked. Some
+# servers refuse the word "auto" that they act on (2.13.2: through 2.13.1 no provider was sent any).
+fn _sb_add_tool_choice(sb, gen) {
+    var name[16];
+    if (tool_choice_kind(gen_tool_choice(gen), gen_tool_choice_len(gen), &name) == CHOICE_AUTO) {
+        if (gen_tool_choice(gen) == 0 || load8(gen_tool_choice(gen)) == 34) { return 0; }
+    }
+    str_builder_add_cstr(sb, ",\"tool_choice\":");
+    _sb_add_span(sb, gen_tool_choice(gen), gen_tool_choice_len(gen));
+    return 1;
+}
+
+# 1 when Ollama is to be sent the tools: its /api/chat has no tool_choice, so a client that wants none called has none
+# sent. One that insists on a call cannot have that there, and the log says so once per model.
+fn _ollama_tools_go(model, gen) {
+    var name[16];
+    var kind = tool_choice_kind(gen_tool_choice(gen), gen_tool_choice_len(gen), &name);
+    if (kind == CHOICE_NONE) { return 0; }
+    if (kind != CHOICE_AUTO) {
+        _sampling_note(model, "is on Ollama, which has no tool_choice: it may answer in words");
+    }
+    return 1;
 }
 
 # 1 when the client's reasoning_effort goes to this model: when it is known to take one, or its refusal said so.
@@ -559,10 +498,11 @@ fn _build_chat_body_raw_x(a, model, messages_raw, messages_len, tools_raw, tools
     } else {
         str_builder_add_cstr(sb, "\",\"stream\":false,\"messages\":");
     }
-    _sb_add_messages(a, sb, messages_raw, messages_len, ollama);
-    if (tools_raw != 0 && tools_len > 0) {
+    _sb_add_messages(a, sb, model, messages_raw, messages_len, ollama, route);
+    if (tools_raw != 0 && tools_len > 0 && (ollama == 0 || _ollama_tools_go(model, gen) == 1)) {
         str_builder_add_cstr(sb, ",\"tools\":");
         _sb_add_span(sb, tools_raw, tools_len);
+        if (ollama == 0) { _sb_add_tool_choice(sb, gen); }
     }
     _sb_add_sampling(sb, gen, ollama);
     if (route != 0) { _sb_add_openai_extras(sb, route, model, gen, stream); }
@@ -727,11 +667,8 @@ fn _remote_stream_opts(route) {
     sandhi_http_options_read_ms(o, REMOTE_READ_MS);
     sandhi_http_options_write_ms(o, REMOTE_READ_MS);
     sandhi_http_options_max_response_bytes(o, REMOTE_MAX_BYTES);
-    # 2.9.2: a quiet upstream gets the same keep-alive comment as a local one,
-    # every SSE_KEEPALIVE_S (http_sse_idle_keepalive). Until sandhi 1.10.5 added
-    # the idle hook, a remote stream gave hoosh no turn while it was silent.
-    sandhi_http_options_idle_ms(o, SSE_KEEPALIVE_S * 1000);
-    sandhi_http_options_idle_cb(o, &http_sse_idle_keepalive);
+    # 2.13.2: the keep-alives of a quiet stream are upstream_read's (clientwatch.cyr), which has a turn before the
+    # provider's head has come too. sandhi's idle hook (2.9.2) runs only after it.
     var pol = route_tls_policy(route);
     if (pol != 0) { sandhi_http_options_tls_policy(o, pol); }
     return o;
@@ -744,16 +681,6 @@ fn _provider_path(route) {
     if (route_provider(route) == PROV_OLLAMA) { return "/api/chat"; }
     if (route_provider(route) == PROV_ANTHROPIC) { return "/v1/messages"; }
     return "/v1/chat/completions";
-}
-
-# True if a JSON object's bytes carry `"role":"system"`.
-fn _obj_is_system(p, len) {
-    var rfb[16];
-    var rf = _json_obj_str_field_in(p, len, "role", 4, &rfb);
-    if (rf == 0) { return 0; }
-    if (load64(rf + 8) != 6) { return 0; }
-    if (memeq(load64(rf), "system", 6) == 1) { return 1; }
-    return 0;
 }
 
 # Span (ptr,len) of the object value after `"key":{`, or 0 if not found. Keeps
@@ -929,12 +856,188 @@ fn _tools_convert(tools_raw, tools_len, schema_key) {
     return sb_cstr(sb);
 }
 
-# Build an Anthropic /v1/messages body. Anthropic requires max_tokens and
-# rejects `role:"system"` turns inside `messages`, so system turns are hoisted
-# to the top-level `system` field (multiple joined with `\n`); the remaining
-# {role,content} turns pass through unchanged. Objects whose content is not a
-# plain string are left in `messages` rather than dropped. `stream` adds the
+# ── a message in Anthropic's shape (2.13.2) ──
+# `tail`, below, is where a cache breakpoint would go at the end of what was written: the index in the builder just
+# before the last block's closing brace, or 0 when that block can not have one.
+
+# The parts of a list content as Anthropic's blocks: a text, an image from its data or by its url, and any part that is
+# not OpenAI's as the client sent it, since a client may speak Anthropic's own. A text that is blank is left out, which
+# Anthropic refuses. `n` blocks are there already. Returns how many there are then; `tail` gets the tail.
+fn _anthropic_blocks(sb, t, n, tail) {
+    var p = load64(t);
+    var part[PART_SIZE];
+    var img[IMG_SIZE];
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        var kind = load64(&part + PART_KIND);
+        var span = &part + PART_SPAN;
+        if (kind == PART_TEXT && _json_blank(load64(span), load64(span + 8)) == 1) {
+            i = part_next(t, i, &part);
+            continue;
+        }
+        if (n > 0) { str_builder_putc(sb, ','); }
+        n = n + 1;
+        if (kind == PART_OTHER) {
+            sb_add_bytes(sb, p + load64(&part + PART_AT), load64(&part + PART_END) - load64(&part + PART_AT));
+            store64(tail, 0);
+        } else {
+            if (kind == PART_TEXT) {
+                str_builder_add_cstr(sb, "{\"type\":\"text\",\"text\":");
+                _sb_add_quoted(sb, span);
+            } elif (image_data(load64(span), load64(span + 8), &img) == 1) {
+                str_builder_add_cstr(sb, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                _sb_add_quoted(sb, &img + IMG_MIME);
+                str_builder_add_cstr(sb, ",\"data\":");
+                _sb_add_quoted(sb, &img + IMG_DATA);
+                str_builder_putc(sb, '}');
+            } else {
+                str_builder_add_cstr(sb, "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":");
+                _sb_add_quoted(sb, span);
+                str_builder_putc(sb, '}');
+            }
+            store64(tail, sb_len(sb));
+            var m = load64(&part + PART_MARK);
+            if (m >= 0) {                                  # the client's own breakpoint, and no other beside it
+                str_builder_add_cstr(sb, ",\"cache_control\":");
+                sb_add_bytes(sb, p + m, _json_value_end(p, load64(t + TURN_LEN), m) - m);
+                store64(tail, 0);
+            }
+            str_builder_putc(sb, '}');
+        }
+        i = part_next(t, i, &part);
+    }
+    return n;
+}
+
+# A user's message. Returns its tail, which only a cached prompt has a use for: its text is a block then, and a plain
+# string otherwise.
+fn _anthropic_user(sb, t, cache) {
+    var tail = 0;
+    var s[16];
+    str_builder_add_cstr(sb, "{\"role\":\"user\",\"content\":");
+    if (turn_has_list(t) == 1) {
+        str_builder_putc(sb, '[');
+        _anthropic_blocks(sb, t, 0, &tail);
+        str_builder_add_cstr(sb, "]}");
+        return tail;
+    }
+    turn_string(t, &s);
+    if (cache != GEN_CACHE_OFF && _json_blank(load64(&s), load64(&s + 8)) == 0) {
+        str_builder_add_cstr(sb, "[{\"type\":\"text\",\"text\":");
+        _sb_add_quoted(sb, &s);
+        tail = sb_len(sb);
+        str_builder_add_cstr(sb, "}]}");
+        return tail;
+    }
+    _sb_add_quoted(sb, &s);
+    str_builder_putc(sb, '}');
+    return 0;
+}
+
+# An assistant's message: a string as a string, and with tool calls (or a list) its text and a tool_use block for each
+# call, whose `arguments` string becomes the `input` object (_sb_add_call_args). Returns 0 when there is nothing in it
+# to send and there was thinking, which is all it said.
+fn _anthropic_assistant(sb, t) {
+    var s[16];
+    var tail[8];
+    var blank = 1;
+    var list = turn_has_list(t);
+    if (turn_string(t, &s) == 1) { blank = _json_blank(load64(&s), load64(&s + 8)); }
+    str_builder_add_cstr(sb, "{\"role\":\"assistant\",\"content\":");
+    if (list == 0 && load64(t + TURN_CALLS) < 0) {
+        if (blank == 1 && load64(t + TURN_THINK + 8) > 0) { return 0; }
+        _sb_add_quoted(sb, &s);
+        str_builder_putc(sb, '}');
+        return 1;
+    }
+    var n = 0;
+    str_builder_putc(sb, '[');
+    if (list == 1) { n = _anthropic_blocks(sb, t, 0, &tail); }
+    if (blank == 0) {
+        str_builder_add_cstr(sb, "{\"type\":\"text\",\"text\":");
+        _sb_add_quoted(sb, &s);
+        str_builder_putc(sb, '}');
+        n = 1;
+    }
+    if (load64(t + TURN_CALLS) >= 0) {
+        var call[CALL_SIZE];
+        var i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+        while (i >= 0) {
+            if (load64(&call + CALL_ID + 8) > 0 && load64(&call + CALL_NAME + 8) > 0) {
+                if (n > 0) { str_builder_putc(sb, ','); }
+                n = n + 1;
+                str_builder_add_cstr(sb, "{\"type\":\"tool_use\",\"id\":");
+                _sb_add_quoted(sb, &call + CALL_ID);
+                str_builder_add_cstr(sb, ",\"name\":");
+                _sb_add_quoted(sb, &call + CALL_NAME);
+                str_builder_add_cstr(sb, ",\"input\":");
+                _sb_add_call_args(sb, load64(&call + CALL_FN), load64(&call + CALL_FN + 8), load64(&call + CALL_NAME),
+                  load64(&call + CALL_NAME + 8), 0);
+                str_builder_putc(sb, '}');
+            }
+            i = call_next(t, i, &call);
+        }
+    }
+    str_builder_add_cstr(sb, "]}");
+    if (n == 0 && load64(t + TURN_THINK + 8) > 0) { return 0; }
+    return 1;
+}
+
+# What a tool answered: a user message with one tool_result block. Returns its tail.
+fn _anthropic_result(sb, t) {
+    var s[16];
+    var inner[8];
+    var tail = 0;
+    str_builder_add_cstr(sb, "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":");
+    _sb_add_quoted(sb, t + TURN_ID);
+    str_builder_add_cstr(sb, ",\"content\":");
+    if (turn_has_list(t) == 1) {
+        str_builder_putc(sb, '[');
+        if (_anthropic_blocks(sb, t, 0, &inner) > 0) { tail = 1; }
+        str_builder_putc(sb, ']');
+    } else {
+        turn_string(t, &s);
+        _sb_add_quoted(sb, &s);
+        if (_json_blank(load64(&s), load64(&s + 8)) == 0) { tail = 1; }
+    }
+    if (tail == 1) { tail = sb_len(sb); }
+    str_builder_add_cstr(sb, "}]}");
+    return tail;
+}
+
+# ,"tool_choice":{..} in Anthropic's words, for one other than "auto". A model that cannot be made to call a tool is
+# left to choose, and the log says so once: the Claude 5 models listed in catalog_claude_free_choice, and any that is
+# given a thinking budget. The request was served that way through 2.13.1, which sent no tool_choice at all.
+fn _sb_add_anthropic_choice(sb, model, gen, pmode) {
+    var name[16];
+    var kind = tool_choice_kind(gen_tool_choice(gen), gen_tool_choice_len(gen), &name);
+    if (kind == CHOICE_AUTO) { return 0; }
+    if (kind == CHOICE_NONE) {
+        str_builder_add_cstr(sb, ",\"tool_choice\":{\"type\":\"none\"}");
+        return 1;
+    }
+    if (pmode == CAT_PLAN_ENABLED || catalog_claude_free_choice(model) == 1) {
+        _sampling_note(model, "cannot be made to call a tool: tool_choice is left out");
+        return 0;
+    }
+    if (kind == CHOICE_REQUIRED) {
+        str_builder_add_cstr(sb, ",\"tool_choice\":{\"type\":\"any\"}");
+        return 1;
+    }
+    str_builder_add_cstr(sb, ",\"tool_choice\":{\"type\":\"tool\",\"name\":");
+    _sb_add_quoted(sb, &name);
+    str_builder_putc(sb, '}');
+    return 1;
+}
+
+# Build an Anthropic /v1/messages body. Anthropic requires max_tokens and rejects `role:"system"` turns inside
+# `messages`, so system turns are hoisted to the top-level `system` field (joined with `\n`). `stream` adds the
 # top-level `"stream":true` flag for the incremental SSE path.
+#
+# 2.13.2: every message is written from what turns.cyr reads of it. Its role and its content are all Anthropic takes on
+# one, and it refuses a field it does not know, so a client that sent a model's thinking back (reasoning_content) had
+# its request refused, and an image in OpenAI's shape was refused with it. The thinking is left out: Anthropic wants
+# its own signed blocks, or none.
 #
 # 2.13.0: for a client that asked for its prompt to be cached (gen_cache), `system` is one block for each of the
 # client's system messages, with a breakpoint on the first and on the last, and the request has the top-level
@@ -956,154 +1059,57 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
     str_builder_putc(msgs_sb, '[');
     var has_sys = 0;
     var first = 1;
-    var i = 0;
-    while (i < messages_len) {
-        if (load8(messages_raw + i) == 91) { break; }
-        i = i + 1;
-    }
-    i = i + 1;
-    while (i < messages_len) {
-        var ch = load8(messages_raw + i);
-        if (ch == 32) { i = i + 1; continue; }
-        if (ch == 44) { i = i + 1; continue; }
-        if (ch == 10) { i = i + 1; continue; }
-        if (ch == 13) { i = i + 1; continue; }
-        if (ch == 9) { i = i + 1; continue; }
-        if (ch != 123) { break; }
-        var obj_start = i;
-        var obj_end = _json_obj_end(messages_raw, messages_len, obj_start);
-        var obj_len = obj_end - obj_start;
-        var keep = 1;
-        if (_obj_is_system(messages_raw + obj_start, obj_len) == 1) {
-            var cf = _json_obj_str_field(messages_raw + obj_start, obj_len, "content", 7);
-            if (cf != 0 && cache != GEN_CACHE_OFF) {
-                keep = 0;
-                if (_json_blank(load64(cf), load64(cf + 8)) == 0) {
+    var t[TURN_SIZE];
+    var part[PART_SIZE];
+    var s[16];
+    var i = turn_next(messages_raw, messages_len, turns_open(messages_raw, messages_len), &t);
+    while (i >= 0) {
+        var role = load64(&t + TURN_ROLE);
+        if (role == TR_SYSTEM) {
+            # each of its texts, one when its content is a string
+            var j = 0;
+            if (turn_has_list(&t) == 1) { j = load64(&t + TURN_CONTENT) + 1; }
+            while (j >= 0) {
+                if (j == 0) {
+                    turn_string(&t, &s);
+                    j = 0 - 1;
+                } else {
+                    j = part_next(&t, j, &part);
+                    store64(&s + 8, 0);
+                    if (j >= 0 && load64(&part + PART_KIND) == PART_TEXT) { memcpy(&s, &part + PART_SPAN, 16); }
+                }
+                if (load64(&s + 8) == 0 || _json_blank(load64(&s), load64(&s + 8)) == 1) { continue; }
+                if (cache != GEN_CACHE_OFF) {
                     # the block before this one is not the last after all, and only the first of them keeps its mark
                     if (sys_n == 1) { _sb_add_cache_mark(sys_sb, cache); }
                     if (sys_n > 0) { str_builder_add_cstr(sys_sb, "},"); }
-                    str_builder_add_cstr(sys_sb, "{\"type\":\"text\",\"text\":\"");
-                    sb_add_bytes(sys_sb, load64(cf), load64(cf + 8));
-                    str_builder_add_cstr(sys_sb, "\"");
+                    str_builder_add_cstr(sys_sb, "{\"type\":\"text\",\"text\":");
+                    _sb_add_quoted(sys_sb, &s);
                     sys_n = sys_n + 1;
+                } else {
+                    if (has_sys == 1) { str_builder_add_cstr(sys_sb, "\\n"); }
+                    sb_add_bytes(sys_sb, load64(&s), load64(&s + 8));
+                    has_sys = 1;
                 }
-            } elif (cf != 0) {
-                if (has_sys == 1) {
-                    str_builder_putc(sys_sb, 92);
-                    str_builder_putc(sys_sb, 110);
+            }
+        } else {
+            if (role == TR_ASSISTANT) { mark = tail; }
+            var from = sb_len(msgs_sb);
+            if (first == 0) { str_builder_putc(msgs_sb, ','); }
+            first = 0;
+            if (role == TR_TOOL) {
+                tail = _anthropic_result(msgs_sb, &t);
+            } elif (role == TR_ASSISTANT) {
+                # nothing left of one that only thought: Anthropic refuses an empty message
+                if (_anthropic_assistant(msgs_sb, &t) == 0) {
+                    store64(msgs_sb + 8, from);
+                    first = from == 1;
                 }
-                sb_add_bytes(sys_sb, load64(cf), load64(cf + 8));
-                has_sys = 1;
-                keep = 0;
+            } else {
+                tail = _anthropic_user(msgs_sb, &t, cache);
             }
         }
-        if (keep == 1) {
-            # Tool-continuation translation: OpenAI tool shapes are NOT valid Anthropic
-            # messages, so translate them into content blocks. An assistant turn with
-            # `tool_calls` -> content[] of `tool_use` blocks (each call's `arguments`
-            # STRING becomes `input` OBJECT via _sb_add_call_args); a `role:"tool"` result
-            # -> a user message with a `tool_result` block. A plain {role,content-string}
-            # is already Anthropic-shaped and passes through verbatim (the else).
-            var mp = messages_raw + obj_start;
-            var tcspan = _json_arr_span(mp, obj_len, "tool_calls", 10);
-            var is_tool = 0;
-            var rolef = _json_obj_str_field(mp, obj_len, "role", 4);
-            if (rolef != 0) {
-                if (load64(rolef + 8) == 4) {
-                    if (memeq(load64(rolef), "tool", 4) == 1) { is_tool = 1; }
-                    if (cache != GEN_CACHE_OFF && memeq(load64(rolef), "user", 4) == 1) {
-                        var uf = _json_obj_str_field(mp, obj_len, "content", 7);
-                        tail = 0;
-                        if (uf != 0 && _json_blank(load64(uf), load64(uf + 8)) == 0) {
-                            if (first == 0) { str_builder_putc(msgs_sb, ','); }
-                            str_builder_add_cstr(msgs_sb, "{\"role\":\"user\",\"content\":[");
-                            str_builder_add_cstr(msgs_sb, "{\"type\":\"text\",\"text\":\"");
-                            sb_add_bytes(msgs_sb, load64(uf), load64(uf + 8));
-                            str_builder_putc(msgs_sb, '"');
-                            tail = sb_len(msgs_sb);
-                            str_builder_add_cstr(msgs_sb, "}]}");
-                            first = 0;
-                            keep = 0;
-                        }
-                    }
-                } elif (load64(rolef + 8) == 9) {
-                    if (memeq(load64(rolef), "assistant", 9) == 1) { mark = tail; }
-                }
-            }
-            if (tcspan != 0) {
-                if (first == 0) { str_builder_putc(msgs_sb, ','); }
-                str_builder_add_cstr(msgs_sb, "{\"role\":\"assistant\",\"content\":[");
-                var bf = 1;
-                var cf2 = _json_obj_str_field(mp, obj_len, "content", 7);
-                if (cf2 != 0) {
-                    if (load64(cf2 + 8) > 0) {
-                        str_builder_add_cstr(msgs_sb, "{\"type\":\"text\",\"text\":\"");
-                        sb_add_bytes(msgs_sb, load64(cf2), load64(cf2 + 8));
-                        str_builder_add_cstr(msgs_sb, "\"}");
-                        bf = 0;
-                    }
-                }
-                var tcp = load64(tcspan);
-                var tcl = load64(tcspan + 8);
-                var k = 1;
-                while (k < tcl) {
-                    if (load8(tcp + k) == 123) {
-                        var toe = _json_span_end(tcp, tcl, k);
-                        var tol = toe - k;
-                        var idf = _json_obj_str_field(tcp + k, tol, "id", 2);
-                        var fspan = _json_obj_obj_span(tcp + k, tol, "function", 8);
-                        if (idf != 0) {
-                            if (fspan != 0) {
-                                var fp = load64(fspan);
-                                var fl = load64(fspan + 8);
-                                var nmf = _json_obj_str_field(fp, fl, "name", 4);
-                                if (nmf != 0) {
-                                    if (bf == 0) { str_builder_putc(msgs_sb, ','); }
-                                    str_builder_add_cstr(msgs_sb, "{\"type\":\"tool_use\",\"id\":\"");
-                                    sb_add_bytes(msgs_sb, load64(idf), load64(idf + 8));
-                                    str_builder_add_cstr(msgs_sb, "\",\"name\":\"");
-                                    sb_add_bytes(msgs_sb, load64(nmf), load64(nmf + 8));
-                                    str_builder_add_cstr(msgs_sb, "\",\"input\":");
-                                    _sb_add_call_args(msgs_sb, fp, fl, load64(nmf), load64(nmf + 8), 0);
-                                    str_builder_putc(msgs_sb, '}');
-                                    bf = 0;
-                                }
-                            }
-                        }
-                        k = toe;
-                    } else {
-                        k = k + 1;
-                    }
-                }
-                str_builder_add_cstr(msgs_sb, "]}");
-                first = 0;
-                keep = 0;
-            }
-            if (keep == 1) {
-                if (is_tool == 1) {
-                    var tidf = _json_obj_str_field(mp, obj_len, "tool_call_id", 12);
-                    var trc = _json_obj_str_field(mp, obj_len, "content", 7);
-                    if (first == 0) { str_builder_putc(msgs_sb, ','); }
-                    str_builder_add_cstr(msgs_sb, "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",");
-                    str_builder_add_cstr(msgs_sb, "\"tool_use_id\":\"");
-                    if (tidf != 0) { sb_add_bytes(msgs_sb, load64(tidf), load64(tidf + 8)); }
-                    str_builder_add_cstr(msgs_sb, "\",\"content\":\"");
-                    if (trc != 0) { sb_add_bytes(msgs_sb, load64(trc), load64(trc + 8)); }
-                    str_builder_putc(msgs_sb, '"');
-                    tail = 0;
-                    if (trc != 0 && _json_blank(load64(trc), load64(trc + 8)) == 0) { tail = sb_len(msgs_sb); }
-                    str_builder_add_cstr(msgs_sb, "}]}");
-                    first = 0;
-                    keep = 0;
-                }
-            }
-            if (keep == 1) {
-                if (first == 0) { str_builder_putc(msgs_sb, ','); }
-                sb_add_bytes(msgs_sb, mp, obj_len);
-                first = 0;
-            }
-        }
-        i = obj_end;
+        i = turn_next(messages_raw, messages_len, i, &t);
     }
     str_builder_putc(msgs_sb, ']');
 
@@ -1179,6 +1185,7 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
     if (tools_raw != 0 && tools_len > 0) {
         str_builder_add_cstr(body, ",\"tools\":");
         str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "input_schema"));
+        _sb_add_anthropic_choice(body, model, gen, pmode);
     }
     str_builder_putc(body, '}');
     return sb_cstr(body);
@@ -1227,101 +1234,6 @@ fn extract_anthropic_tokens(body, blen) {
     if (load64(&c + 8) > 0) { prompt = prompt + load64(&c + 8); }
     var comp = _json_extract_int(body, blen, "output_tokens", 13);
     return _pack_tokens(prompt, comp);
-}
-
-# Build a Google Gemini :generateContent body from an OpenAI-style messages
-# array. role:"system" turns hoist to `systemInstruction` (joined with `\n`);
-# the rest become `contents` entries with role mapped (assistant -> "model",
-# everything else -> "user") and content wrapped as a single text part. Content
-# bytes are already JSON-escaped, so they embed verbatim. In the request arena (2.11.2, _build_gemini_body_a).
-fn _build_gemini_body(messages_raw, messages_len, tools_raw, tools_len) {
-    return _build_gemini_body_a(req_arena(), messages_raw, messages_len, tools_raw, tools_len);
-}
-
-# _build_gemini_body in `a` (2.11.2, ADR 013), every part appended and read in place: through 2.11.1 a forwarded Gemini
-# request kept about 1 KB on the heap, as an Anthropic one did.
-fn _build_gemini_body_a(a, messages_raw, messages_len, tools_raw, tools_len) {
-    var sys_sb = sb_room_a(a, messages_len + 16);
-    var contents_sb = sb_room_a(a, messages_len * 2 + 256);
-    var cfb[16];
-    var rfb[16];
-    str_builder_putc(contents_sb, '[');
-    var has_sys = 0;
-    var first = 1;
-    var i = 0;
-    while (i < messages_len) {
-        if (load8(messages_raw + i) == 91) { break; }
-        i = i + 1;
-    }
-    i = i + 1;
-    while (i < messages_len) {
-        var ch = load8(messages_raw + i);
-        if (ch == 32) { i = i + 1; continue; }
-        if (ch == 44) { i = i + 1; continue; }
-        if (ch == 10) { i = i + 1; continue; }
-        if (ch == 13) { i = i + 1; continue; }
-        if (ch == 9) { i = i + 1; continue; }
-        if (ch != 123) { break; }
-        var obj_start = i;
-        var obj_end = _json_obj_end(messages_raw, messages_len, obj_start);
-        var obj_len = obj_end - obj_start;
-        var cf = _json_obj_str_field_in(messages_raw + obj_start, obj_len, "content", 7, &cfb);
-        if (_obj_is_system(messages_raw + obj_start, obj_len) == 1) {
-            if (cf != 0) {
-                if (has_sys == 1) {
-                    str_builder_putc(sys_sb, 92);
-                    str_builder_putc(sys_sb, 110);
-                }
-                sb_add_bytes(sys_sb, load64(cf), load64(cf + 8));
-                has_sys = 1;
-            }
-        } else {
-            if (cf != 0) {
-                var role = "user";
-                var rf = _json_obj_str_field_in(messages_raw + obj_start, obj_len, "role", 4, &rfb);
-                if (rf != 0) {
-                    if (load64(rf + 8) == 9) {
-                        if (memeq(load64(rf), "assistant", 9) == 1) { role = "model"; }
-                    }
-                }
-                if (first == 0) { str_builder_putc(contents_sb, ','); }
-                str_builder_add_cstr(contents_sb, "{\"role\":\"");
-                str_builder_add_cstr(contents_sb, role);
-                str_builder_add_cstr(contents_sb, "\",\"parts\":[{\"text\":\"");
-                sb_add_bytes(contents_sb, load64(cf), load64(cf + 8));
-                str_builder_add_cstr(contents_sb, "\"}]}");
-                first = 0;
-            }
-        }
-        i = obj_end;
-    }
-    str_builder_putc(contents_sb, ']');
-
-    var body = sb_room_a(a, sb_len(contents_sb) + sb_len(sys_sb) + tools_len + 256);
-    str_builder_putc(body, '{');
-    if (has_sys == 1) {
-        str_builder_add_cstr(body, "\"systemInstruction\":{\"parts\":[{\"text\":\"");
-        sb_add_bytes(body, load64(sys_sb), sb_len(sys_sb));
-        str_builder_add_cstr(body, "\"}]},");
-    }
-    str_builder_add_cstr(body, "\"contents\":");
-    sb_add_bytes(body, load64(contents_sb), sb_len(contents_sb));
-    if (tools_raw != 0 && tools_len > 0) {
-        str_builder_add_cstr(body, ",\"tools\":[{\"functionDeclarations\":");
-        str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "parameters"));
-        str_builder_add_cstr(body, "}]");
-    }
-    str_builder_putc(body, '}');
-    return sb_cstr(body);
-}
-
-# Gemini :generateContent body from a bare prompt (single user turn), in the request arena (2.11.2).
-fn _build_gemini_body_prompt(prompt) {
-    var sb = sb_room_a(req_arena(), 96 + strlen(prompt));
-    str_builder_add_cstr(sb, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"");
-    str_builder_add_cstr(sb, prompt);
-    str_builder_add_cstr(sb, "\"}]}]}");
-    return sb_cstr(sb);
 }
 
 # Extract assistant text from a Gemini response: candidates[].content.parts[].text.
@@ -1544,54 +1456,6 @@ fn _anthropic_tool_calls(rb, rbl) {
     return sb_cstr(sb);
 }
 
-# Gemini candidates parts[].functionCall → OpenAI tool_calls (cstr), or 0.
-# 2.11.2: 0 before anything is built when there is no functionCall, which is every event of a stream that calls no
-# tool (each kept a builder on the heap through 2.11.1); the ids are on the stack.
-fn _gemini_tool_calls(rb, rbl) {
-    if (_cmp_substr(rb, rbl, "\"functionCall\":", 15) < 0) { return 0; }
-    var sb = sb_room_a(req_arena(), rbl * 2 + 64);
-    var idh[SB_HDR];
-    var idbuf[32];
-    str_builder_putc(sb, '[');
-    var first = 1;
-    var idx = 0;
-    var i = 0;
-    while (i + 15 < rbl) {
-        if (memeq(rb + i, "\"functionCall\":", 15) == 1) {
-            var j = i + 15;
-            while (j < rbl && load8(rb + j) == 32) { j = j + 1; }
-            if (j < rbl && load8(rb + j) == 123) {
-                var oe = _json_span_end(rb, rbl, j);
-                var ol = oe - j;
-                var nmf = _json_obj_str_field(rb + j, ol, "name", 4);
-                var argf = _json_obj_obj_span(rb + j, ol, "args", 4);
-                if (nmf != 0) {
-                    if (first == 0) { str_builder_putc(sb, ','); }
-                    var idb = sb_on(&idh, &idbuf, 32);
-                    str_builder_add_cstr(idb, "call_");
-                    str_builder_add_int(idb, idx);
-                    var idc = sb_cstr(idb);
-                    var ap = 0;
-                    var al = 0;
-                    if (argf != 0) { ap = load64(argf); al = load64(argf + 8); }
-                    _emit_tool_call(sb, idc, strlen(idc),
-                      load64(nmf), load64(nmf + 8), ap, al);
-                    first = 0;
-                    idx = idx + 1;
-                }
-                i = oe;
-            } else {
-                i = i + 1;
-            }
-        } else {
-            i = i + 1;
-        }
-    }
-    str_builder_putc(sb, ']');
-    if (first == 1) { return 0; }
-    return sb_cstr(sb);
-}
-
 # Ollama native /api/chat tool_calls → OpenAI tool_calls (cstr), or 0.
 #
 # 2.6.1 — Ollama's shape is close enough to OpenAI's to look identical at a glance, and it is
@@ -1758,8 +1622,8 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     } else {
         if (is_google == 1) {
             if (messages_raw != 0) {
-                body = _build_gemini_body(messages_raw, messages_len,
-                  tools_raw, tools_len);
+                body = _build_gemini_body(model, messages_raw, messages_len,
+                  tools_raw, tools_len, gen);
             } else {
                 body = _build_gemini_body_prompt(prompt);
             }
@@ -1773,6 +1637,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
             }
         }
     }
+    body = images_put_back(a, body, gen_images(gen));      # 2.13.2 (images.cyr)
     var blen = strlen(body);
     var path = _provider_path(route);
     provider_err_reset();           # 2.6.5: this attempt's provider error, if any
@@ -1838,25 +1703,29 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     }
 
     # 2.11.2 (ADR 013): the reply text in the request arena, as the record that carries it; the completion body copies
-    # it, and nothing else keeps it. Through 2.11.1 it was a heap copy per forward. The keys are the extractors' above.
-    var text = 0;
+    # it, and nothing else keeps it. Through 2.11.1 it was a heap copy per forward. 2.13.2: and the thinking, both from
+    # the part of the reply that owns them (outcome.cyr reply_read), whole where they came in pieces.
     var tokens = 0;
-    if (is_anthropic == 1) {
-        # Anthropic: content[].text + usage.{input,output}_tokens.
-        text = _json_extract_str_a(a, rb, rbl, "text", 4);
-        tokens = extract_anthropic_tokens(rb, rbl);
-    } else { if (is_google == 1) {
-            # Gemini: candidates[].content.parts[].text + usageMetadata counts.
-            text = _json_extract_str_a(a, rb, rbl, "text", 4);
-            tokens = extract_gemini_tokens(rb, rbl);
+    var think_sp[16];
+    var text_sp[16];
+    if (is_google == 1) {
+        gemini_text(a, rb, rbl, &think_sp, &text_sp);
+        tokens = extract_gemini_tokens(rb, rbl);
+    } else {
+        reply_read(a, rb, rbl, is_anthropic, &think_sp, &text_sp);
+        if (is_anthropic == 1) {
+            tokens = extract_anthropic_tokens(rb, rbl);
         } else {
-            text = _json_extract_str_a(a, rb, rbl, "content", 7);
-            if (strlen(text) == 0) { text = reply_text_parts(a, rb, rbl); }    # 2.13.1: Mistral's, of a thinking model
             # Ollama exposes prompt_eval_count/eval_count; OpenAI-compat uses
             # usage.prompt_tokens/completion_tokens. Try Ollama first, fall back.
             tokens = extract_ollama_tokens(rb, rbl);
             if (tokens == 0) { tokens = extract_openai_tokens(rb, rbl); }
-        } }
+        }
+    }
+    var text = _mem_keep_a(a, load64(&text_sp), load64(&text_sp + 8));
+    if (text == 0) { return 0; }
+    var think = 0;
+    if (load64(&think_sp + 8) > 0) { think = _mem_keep_a(a, load64(&think_sp), load64(&think_sp + 8)); }
     var ptok = tokens / 0x100000000;
     var ctok = tokens % 0x100000000;
     var _fwd_ms = (clock_now_ns() - _fwd_t0) / 1000000;
@@ -1881,7 +1750,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         tool_calls = _anthropic_tool_calls(rb, rbl);
     } else {
         if (is_google == 1) {
-            tool_calls = _gemini_tool_calls(rb, rbl);
+            tool_calls = _gemini_tool_calls(rb, rbl, 0);
         } else {
             # 2.6.1: Ollama's native shape needs converting too — it was the one provider whose
             # tool_calls were forwarded raw, handing clients an OBJECT `arguments` where the
@@ -1909,13 +1778,14 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
                 finish = outcome_finish_openai(_json_extract_str_in(rb, rbl, "finish_reason", 13, &fw, 64));
             } } }
 
-    # Result: text(0) 0(8) ptok(16) ctok(24) tool_calls(32) finish(40) cache_read(48) cache_write(56) 1-hour writes(64),
-    # FWD_RESULT bytes — 2.8.0 grew it by the finish slot, 2.13.0 by the cached part of ptok.
+    # Result: text(0) thinking(8, 0 for none; 2.13.2) ptok(16) ctok(24) tool_calls(32) finish(40) cache_read(48)
+    # cache_write(56) 1-hour writes(64), FWD_RESULT bytes: 2.8.0 grew it by the finish slot, 2.13.0 by the cached part
+    # of ptok.
     var result = alloc_via(a, FWD_RESULT);
     if (result == 0) { return 0; }
     memcpy(result + 48, &_cc, 24);
     store64(result, text);
-    store64(result + 8, 0);
+    store64(result + 8, think);
     store64(result + 16, ptok);
     store64(result + 24, ctok);
     store64(result + 32, tool_calls);
@@ -1948,6 +1818,7 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
     var body = _build_chat_body_raw_x(req_arena(),
       model, messages_raw, messages_len, tools_raw, tools_len, gen,
       (route_provider(route) == PROV_OLLAMA), route, 1);
+    body = images_put_back(req_arena(), body, gen_images(gen));      # 2.13.2 (images.cyr)
     var blen = strlen(body);
     var path = _provider_path(route);
     var fd = http_post_stream(base, path, body, blen);
@@ -1972,7 +1843,7 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
         var ebuf = alloc_via(req_arena(), 1024);   # 2.11.2: in the request arena (provider_err_set copies it)
         var elen = 0;
         if (ebuf != 0) {
-            var er = sys_read(fd, ebuf, 1023);
+            var er = upstream_read(fd, ebuf, 1023);
             if (er > 0) { elen = er; }
         }
         _provider_err_capture(sst, ebuf, elen);

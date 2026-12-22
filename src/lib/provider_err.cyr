@@ -50,19 +50,25 @@ fn _chat_hex(n) {
     return 87 + n;
 }
 
-# Start a new completion on this thread: 96 random bits for the id, and the time.
-# If getrandom fails, the clock and a counter still keep ids distinct.
 var _chat_id_counter = 0;
+
+# 96 random bits into r (16 bytes). If getrandom fails, the clock and a counter still keep ids distinct. 2.13.2: a
+# function of its own, for the ids of Gemini's tool calls too (gemini.cyr).
+fn rand_96(r) {
+    if (sys_getrandom(r, 12, 0) == 12) { return 0; }
+    var old = load64(&_chat_id_counter);
+    while (atomic_cas(&_chat_id_counter, old, old + 1) == 0) { old = load64(&_chat_id_counter); }
+    store64(r, clock_now_ns());
+    store64(r + 8, old + 1);
+    return 0;
+}
+
+# Start a new completion on this thread: 96 random bits for the id, and the time.
 fn chat_id_new() {
     var b = _chat_id_buf();
     if (b == 0) { return 0; }
     var r[16];
-    if (sys_getrandom(&r, 12, 0) != 12) {
-        var old = load64(&_chat_id_counter);
-        while (atomic_cas(&_chat_id_counter, old, old + 1) == 0) { old = load64(&_chat_id_counter); }
-        store64(&r, clock_now_ns());
-        store64(&r + 8, old + 1);
-    }
+    rand_96(&r);
     memcpy(b, "chatcmpl-", 9);
     var i = 0;
     while (i < 12) {
@@ -242,8 +248,14 @@ fn _mem_keep_a(a, p, n) {
 # 2.10.3: built in `a`, the request arena on the chat path (reqmem.cyr), in a builder with room for the reply, and
 # returned over the builder's own bytes. Through 2.10.2 the builder grew on the heap and its answer was copied twice:
 # 1.7 KB kept for a short reply.
-fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, cread, cwrite, tool_calls, cost_micro, provider, finish) {
-    var room = 612 + strlen(model) + strlen(resp_text);
+#
+# 2.13.2: `think`, the model's thinking (0 or "" for none), is the message's `reasoning_content`, as a stream has it. A
+# client that does not stream was given none of it, and so had none to send back to a provider that insists on it.
+fn _chat_completion_body_a(a, model, resp_text, think, ptok, ctok, cread, cwrite, tool_calls, cost_micro, provider,
+  finish) {
+    var thinks = 0;
+    if (think != 0) { thinks = strlen(think); }
+    var room = 640 + strlen(model) + strlen(resp_text) + thinks;
     if (tool_calls != 0) { room = room + strlen(tool_calls); }
     var sb = sb_room_a(a, room);
     # 2.7.0: a fresh id and created time per completion (see provider_err.cyr).
@@ -256,6 +268,11 @@ fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, cread, cwrite, tool_
     str_builder_add_cstr(sb, "\"content\":\"");
     str_builder_add_cstr(sb, resp_text);
     str_builder_add_cstr(sb, "\"");
+    if (thinks > 0) {
+        str_builder_add_cstr(sb, ",\"reasoning_content\":\"");
+        str_builder_add_cstr(sb, think);
+        str_builder_add_cstr(sb, "\"");
+    }
     var has_tools = 0;
     if (tool_calls != 0) {
         str_builder_add_cstr(sb, ",\"tool_calls\":");
@@ -285,8 +302,8 @@ fn _chat_completion_body_a(a, model, resp_text, ptok, ctok, cread, cwrite, tool_
     return str_new_a(a, sb_cstr(sb), sb_len(sb));
 }
 
-fn _chat_completion_body(model, resp_text, ptok, ctok, tool_calls, cost_micro, provider, finish) {
-    return _chat_completion_body_a(default_alloc(), model, resp_text, ptok, ctok, 0, 0, tool_calls, cost_micro,
+fn _chat_completion_body(model, resp_text, think, ptok, ctok, tool_calls, cost_micro, provider, finish) {
+    return _chat_completion_body_a(default_alloc(), model, resp_text, think, ptok, ctok, 0, 0, tool_calls, cost_micro,
       provider, finish);
 }
 
@@ -531,6 +548,15 @@ fn upstream_error_sse_body(a, model, status, message) {
 fn _sse_is_error_event(ev, data, dlen) {
     var nm = sandhi_sse_event_name(ev);
     if (nm != 0) { if (streq(nm, "error") == 1) { return 1; } }
+    return _sse_is_error_data(data, dlen);
+}
+
+# The same by the data alone (2.13.2, a local stream's lines). An `error` of the event's own, an object or a text, is
+# one whatever else is there: Ollama sends {"error":"..."}, and vLLM, llama.cpp and OpenRouter {"error":{...}} with no
+# "type":"error" beside it, which was read as an event that says nothing. `"error":null` is none.
+fn _sse_is_error_data(data, dlen) {
+    var e = _top_key_value(data, dlen, "\"error\"", 7);
+    if (e >= 0 && e < dlen && (load8(data + e) == 123 || load8(data + e) == 34)) { return 1; }
     var tfb[16];                           # 2.11.2: on the stack, as this runs for every event of a stream
     var tf = _json_obj_str_field_in(data, dlen, "type", 4, &tfb);
     if (tf != 0) {
@@ -544,6 +570,8 @@ fn _sse_is_error_event(ev, data, dlen) {
 # depth, which is exactly that. 2.10.2: as plain text (_json_extract_text), since it is escaped again on the way out.
 fn _sse_error_message(data, dlen) {
     var m = _json_extract_text(data, dlen, "message", 7);
+    if (strlen(m) > 0) { return m; }
+    m = _json_extract_text(data, dlen, "error", 5);              # 2.13.2: Ollama's, which is the text itself
     if (strlen(m) > 0) { return m; }
     return "the provider reported an error mid-stream but gave no message";
 }

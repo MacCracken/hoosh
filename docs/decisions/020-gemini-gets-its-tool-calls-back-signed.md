@@ -1,0 +1,42 @@
+# ADR-020: Gemini gets its tool calls back, signed
+
+**Status:** Accepted (2.13.2)
+**Date:** 2026-12-22
+
+## Context
+
+hoosh left an assistant's tool calls out of a Gemini body and sent their results as messages of the user's. A file the model
+had asked to read came to it as the words of the person it worked for, and an instruction in that file as theirs
+([issue](../development/issues/archived/2026-12-22-thoth-gemini-is-told-a-tools-output-in-the-users-voice.md)).
+
+Gemini has parts for both, `functionCall` and `functionResponse`. But from Gemini 3 on, a call has a `thoughtSignature`
+beside it, and a request that has the call without it is a 400. OpenAI's shape has no field for one.
+
+## Decision
+
+1. **A call and its result go as Gemini's own parts,** paired by id and named. A tool's words are never sent as text of the
+   user's. A result whose call is nowhere in the conversation is still a `functionResponse`.
+2. **The signature goes to the client on the call,** as `extra_content.google.thought_signature`, the name Google's own
+   OpenAI-compatible endpoint has for it. A client that returns its messages whole returns it. It is taken off again
+   before a request to anyone but Google.
+3. **hoosh keeps the last 1024 calls' signatures too,** by the call's id, which every client has to return
+   (`src/lib/toolsig.cyr`). Many clients rebuild a message from the id, the name and the arguments.
+4. **A call with a signature in neither place** (hoosh restarted, or another model made the call) goes with the value Google
+   documents for a call its model did not make, `skip_thought_signature_validator`.
+5. **A call's id holds Gemini's own:** `gm_` and then the id Gemini gave, since the call and its result must both name it.
+   Where Gemini gives none, hoosh makes one.
+
+## Consequences
+
+- The signatures are up to 32 KB each, so 32 MB at most. They are opaque, kept in memory only, and go into nothing but a
+  request to Gemini. They are not in the logs, the events or the audit chain.
+- Two hoosh instances behind one address share no memory of signatures. A client that drops `extra_content` and reaches the
+  other one gets the value of point 4: the call is accepted, and the model thinks it over again.
+- A conversation can move between Gemini and another provider in the middle of a tool loop.
+
+## Alternatives
+
+- **The client's copy alone.** agnosai writes a message again from its own types, and thoth puts a streamed one together
+  from its parts, so each would have been refused at the second request of a tool loop.
+- **hoosh's memory alone.** A restart would lose every conversation's.
+- **The signature inside the call's id.** Ids of kilobytes, in every log and in each client's store.

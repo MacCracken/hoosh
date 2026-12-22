@@ -1,0 +1,122 @@
+# toolsig.cyr — what Gemini wants back with a tool call, kept for a client that does not send it (2.13.2, ADR 020).
+#
+# Gemini 3 and later sign a tool call: the part it comes in has a `thoughtSignature`, and the next request is refused
+# when the call is in it without one. OpenAI's shape has no place for it. hoosh gives it to the client on the call, as
+# `extra_content.google.thought_signature`, and a client that sends its messages back whole returns it. Many do not:
+# they keep a call's id, name and arguments, and build the message again from those.
+#
+# So hoosh keeps the last TOOLSIG_MAX calls' signatures too, by the call's id, which every client has to return. It is
+# a ring: a new call takes the oldest one's place, and its bytes go back to a keep pool (keep.cyr). Nothing here is
+# needed for a request to be served: a call whose signature is in neither place goes with the one Gemini takes for a
+# call it did not make itself (gemini.cyr), and the model thinks it over again.
+#
+# A signature is opaque, and goes nowhere but into a request to Gemini.
+#
+# Requires: lib/thread.cyr (mutex), keep.cyr, reqmem.cyr.
+
+const TOOLSIG_MAX = 1024;
+const TOOLSIG_LONGEST = 32768;      # a longer signature is not kept: 32 MB is the most the ring can come to
+
+# An entry: a hash of the id, then three {bytes, length}: the id, Gemini's own id for the call when hoosh's does not
+# have it in it, and the signature.
+const TS_HASH = 0;
+const TS_ID   = 8;
+const TS_GID  = 24;
+const TS_SIG  = 40;
+const TS_SIZE = 56;
+
+var _toolsig_lock = 0;
+var _toolsig_pool = 0;
+var _toolsig_tab = 0;
+var _toolsig_n = 0;                 # calls ever kept: the next goes in slot _toolsig_n % TOOLSIG_MAX
+
+fn toolsig_init() {
+    if (_toolsig_tab != 0) { return 0; }
+    var tab = alloc(TOOLSIG_MAX * TS_SIZE);
+    if (tab == 0) { return 0; }
+    memset(tab, 0, TOOLSIG_MAX * TS_SIZE);
+    _toolsig_pool = keep_pool_new();
+    _toolsig_lock = mutex_new();
+    _toolsig_tab = tab;
+    return 0;
+}
+
+fn _toolsig_hash(id, n) {
+    var h = n + 1;
+    var i = 0;
+    while (i < n) {
+        h = h * 31 + (load8(id + i) & 255);
+        i = i + 1;
+    }
+    return h;
+}
+
+# The bytes of span `s` into the entry's {bytes, length} at `at`, over what was there.
+fn _toolsig_set(at, p, n) {
+    keep_free(_toolsig_pool, load64(at));
+    store64(at, 0);
+    store64(at + 8, 0);
+    if (n <= 0) { return 0; }
+    var kept = keep_mem(_toolsig_pool, p, n);
+    if (kept == 0) { return 0; }
+    store64(at, kept);
+    store64(at + 8, n);
+    return 0;
+}
+
+# Keep what came with the call hoosh gave the client as `id`: Gemini's own id (a span, or length 0), and its signature.
+fn toolsig_put(id, idl, gid, sig) {
+    if (_toolsig_tab == 0 || idl <= 0) { return 0; }
+    var sl = load64(sig + 8);
+    if (sl > TOOLSIG_LONGEST) { sl = 0; }
+    if (sl == 0 && load64(gid + 8) == 0) { return 0; }
+    mutex_lock(_toolsig_lock);
+    var e = _toolsig_tab + (_toolsig_n % TOOLSIG_MAX) * TS_SIZE;
+    _toolsig_n = _toolsig_n + 1;
+    store64(e + TS_HASH, _toolsig_hash(id, idl));
+    _toolsig_set(e + TS_ID, id, idl);
+    _toolsig_set(e + TS_GID, load64(gid), load64(gid + 8));
+    _toolsig_set(e + TS_SIG, load64(sig), sl);
+    mutex_unlock(_toolsig_lock);
+    return 1;
+}
+
+# What was kept for the call `id`, copied into `a`: the spans `gid` and `sig`, each with length 0 when there is none.
+# Returns 1 when the call is known. The copy is made under the lock: a new call may take the entry the moment it is
+# released.
+fn toolsig_get(a, id, idl, gid, sig) {
+    store64(gid, 0);
+    store64(gid + 8, 0);
+    store64(sig, 0);
+    store64(sig + 8, 0);
+    if (_toolsig_tab == 0 || idl <= 0) { return 0; }
+    var h = _toolsig_hash(id, idl);
+    var found = 0;
+    mutex_lock(_toolsig_lock);
+    var k = _toolsig_n;
+    var last = k - TOOLSIG_MAX;
+    if (last < 0) { last = 0; }
+    while (k > last && found == 0) {
+        k = k - 1;
+        var e = _toolsig_tab + (k % TOOLSIG_MAX) * TS_SIZE;
+        if (load64(e + TS_HASH) == h && load64(e + TS_ID + 8) == idl) {
+            if (memeq(load64(e + TS_ID), id, idl) == 1) {
+                _toolsig_copy(a, e + TS_GID, gid);
+                _toolsig_copy(a, e + TS_SIG, sig);
+                found = 1;
+            }
+        }
+    }
+    mutex_unlock(_toolsig_lock);
+    return found;
+}
+
+fn _toolsig_copy(a, from, to) {
+    var n = load64(from + 8);
+    if (n == 0) { return 0; }
+    var c = _mem_keep_a(a, load64(from), n);
+    if (c == 0) { return 0; }
+    store64(to, c);
+    store64(to + 8, n);
+    return 0;
+}

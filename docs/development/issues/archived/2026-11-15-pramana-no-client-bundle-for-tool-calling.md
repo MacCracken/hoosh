@@ -1,9 +1,11 @@
-# No client bundle for the tool-calling chat API: each consumer re-derives it (agnosai, selah, and now pramana) — open
+# No client bundle for the tool-calling chat API: each consumer re-derives it (agnosai, selah, and now pramana) — RESOLVED
 
-**Status:** 🟡 **OPEN** — a surface recommendation, checked against hoosh 2.12.3 on 2026-11-15. hoosh 2.x is a binary by
-decision (`docs/development/rust-old-retirement.md`: "consumers use the HTTP API"); this asks for a consumer-side
-bundle, not a return of the Rust library crate.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.2 ([CHANGELOG](../../../../CHANGELOG.md), *Added — a client bundle*).
+`dist/hoosh-client.cyr` does what is proposed here, and what rasayan asked for: plain chat, the model list, the health check and a
+bearer token. `docs/examples/tool-loop.cyr` is a whole tool loop on it, and shows the `[deps.hoosh]` block. A consumer gets the one
+file and none of the gateway's dependencies. Streaming is not in it. The consumers have not been moved to it: that is theirs to do.
+The design is [ADR 021](../../../decisions/021-a-client-bundle-behind-an-optional-gateway.md).
+**Placement:** 2.13.2.
 **Discovered:** 2026-11-15, during pramana's Rust → Cyrius port (its port plan §1.1 and decision D8; ledger L9 in
 `pramana/docs/development/pramana-port-plan.md` §10).
 **Severity:** Low. Nothing fails. Each consumer writes and tests its own request builder and response parser for the

@@ -64,7 +64,7 @@ Each of these is a decision, not an omission.
 | Live model listing from **remote** providers in `/v1/models` | Deliberate: no outbound call per `/v1/models`; remote routes list the catalog models they match |
 | `hoosh_request_duration_seconds{provider,model}`, `hoosh_requests_total{provider,model,status}` | Replaced by the per-provider `hoosh_provider_latency_ms` histogram ([ADR 010](../decisions/010-observability.md)); `hoosh_requests_total` is unlabelled |
 | OpenTelemetry via OTLP gRPC (`telemetry.rs`) | OTLP/HTTP+JSON export instead ([ADR 010](../decisions/010-observability.md)) |
-| The Rust library crate (`HooshClient`, `lib.rs`) | hoosh 2.x is a binary; consumers use the HTTP API |
+| The Rust library crate (`HooshClient`, `lib.rs`) | hoosh 2.x is a binary; consumers use the HTTP API (since 2.13.2 through `dist/hoosh-client.cyr` if they like, [ADR 021](../decisions/021-a-client-bundle-behind-an-optional-gateway.md)) |
 | `hoosh.toml` | The config file is `hoosh.cyml` |
 | `/v1/hardware` carrying available VRAM, interconnect and environment | Split out to `GET /v1/hardware/telemetry` (2.5.9) |
 | `/v1/health/providers` `last_error`; `/v1/audit` `total` / `chain_valid`; `/v1/queue/status` `queued` | Same information under hoosh's names (`consecutive_failures`, `count` / `valid`, `pending` / `processing`); rust-old's queue was never fed, so its `queued` was always 0 |

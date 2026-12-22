@@ -1,0 +1,289 @@
+# client.tcyr — hoosh's client bundle (dist/hoosh-client.cyr, 2.13.2), as a consumer has it: the bundle and the stdlib,
+# and nothing of the gateway. The answers below are what a 2.13.2 gateway sent. scripts/wire-smoke.py's `client` group
+# runs a program on the bundle against a real one.
+#
+# Run: cyrius test tests/client.tcyr
+
+include "lib/assert.cyr"
+include "lib/net.cyr"
+include "lib/thread.cyr"
+include "dist/hoosh-client.cyr"
+
+fn _is(s: Str, want: cstring, what: cstring): i64 {
+    if (s == 0) { return assert_eq(0, 1, what); }
+    if (str_eq_cstr(s, want) == 0) {
+        print("    got: ", 9);
+        str_println(s);
+    }
+    return assert_eq(str_eq_cstr(s, want), 1, what);
+}
+
+fn _obj(text: cstring): i64 { return bayan_json_v_parse_buf(text, strlen(text)); }
+
+fn _reply(status, text: cstring): i64 { return hooshc_reply_a(default_alloc(), status, text, strlen(text)); }
+
+fn t_request() {
+    test_group("client: a request's body");
+    var r = hooshc_request_new(str_from("m"));
+    assert_eq(hooshc_request_error(r), HOOSHC_BAD_REQUEST, "with no message there is nothing to ask");
+    assert_eq(hooshc_request_json(r), 0, "and no body");
+    hooshc_user(r, str_from("say \"hi\"\n"));
+    _is(hooshc_request_json(r), "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"}]}", "a plain chat");
+    r = hooshc_request_new(str_from("m"));
+    hooshc_system(r, str_from("s"));
+    hooshc_user(r, str_from("u"));
+    hooshc_assistant(r, str_from("a"));
+    hooshc_tool(r, str_from("mean"), str_from("d"), _obj("{\"type\":\"object\",\"required\":[\"x\"]}"));
+    hooshc_tool(r, str_from("now"), str_from("t"), 0);
+    hooshc_tool_choice_one(r, str_from("mean"));
+    hooshc_max_tokens(r, 300);
+    hooshc_temperature_milli(r, 700);
+    hooshc_top_p_milli(r, 1000);
+    hooshc_reasoning_effort(r, str_from("low"));
+    hooshc_set(r, "seed", bayan_json_v_int_new(7));
+    var s = hooshc_request_json(r);
+    _is(s, "{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"u\"},{\"role\":\"assistant\",\"content\":\"a\"}]"
+      + ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"mean\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"required\":[\"x\"]}}}"
+      + ",{\"type\":\"function\",\"function\":{\"name\":\"now\",\"description\":\"t\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]"
+      + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"mean\"}},\"max_tokens\":300,\"temperature\":0.7,\"top_p\":1.0,\"reasoning_effort\":\"low\",\"seed\":7}",
+      "every field there is a call for, and one there is not");
+    r = hooshc_request_new(str_from("m"));
+    hooshc_add_message(r, _obj("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}"));
+    hooshc_tool_choice(r, str_from("none"));
+    _is(hooshc_request_json(r), "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}],\"tool_choice\":\"none\"}",
+      "a message of the caller's own");
+    # What is missing is remembered, and nothing is sent.
+    r = hooshc_request_new(str_from("m"));
+    hooshc_user(r, 0);
+    hooshc_user(r, str_from("fine"));
+    assert_eq(hooshc_request_error(r), HOOSHC_BAD_REQUEST, "a text that is missing is the request's error");
+    var p = hooshc_chat(hooshc_new(str_from("http://127.0.0.1:1")), r);
+    assert_eq(hooshc_error(p) * 1000 + hooshc_status(p), HOOSHC_BAD_REQUEST * 1000, "and the chat's, with nothing sent");
+    assert_eq(hooshc_user(0, str_from("x")) + hooshc_request_error(0) + hooshc_error(0), 3 * HOOSHC_NO_MEMORY, "no request at all");
+    return 0;
+}
+
+fn t_reply() {
+    test_group("client: a reply");
+    var p = _reply(200, "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":1797960957,\"model\":\"claude-haiku-4-5\",\"choices\":[{\"index\":0,\"message\":"
+      + "{\"role\":\"assistant\",\"content\":\"Four \\u00e9\",\"reasoning_content\":\"2 and 2\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,"
+      + "\"completion_tokens\":2,\"total_tokens\":7,\"cost_micro_usd\":15,\"provider\":\"anthropic\"}}");
+    assert_eq(hooshc_error(p), HOOSHC_OK, "ok");
+    _is(hooshc_text(p), "Four é", "text");
+    _is(hooshc_reasoning(p), "2 and 2", "thinking");
+    _is(hooshc_finish(p), "stop", "finish");
+    _is(hooshc_model(p), "claude-haiku-4-5", "model");
+    _is(hooshc_provider(p), "anthropic", "provider");
+    assert_eq(hooshc_prompt_tokens(p) * 100 + hooshc_completion_tokens(p), 502, "tokens");
+    assert_eq(hooshc_cost_micro_usd(p), 15, "cost");
+    assert_eq(hooshc_calls(p) + hooshc_models(p), 0, "no calls, and no models");
+    assert_eq(hooshc_call_arguments(p, 0), 0, "nor arguments of a call there is not");
+    p = _reply(200, "{\"choices\":[{\"message\":{\"content\":null}}]}");
+    assert_eq(hooshc_error(p), HOOSHC_OK, "a null content is an answer");
+    _is(hooshc_text(p), "", "that says nothing");
+    assert_eq(hooshc_cost_micro_usd(p), 0 - 1, "a count nobody sent");
+    # refusals
+    p = _reply(404, "{\"error\":{\"message\":\"no provider for \\\"x\\\"\",\"type\":\"server_error\"}}");
+    assert_eq(hooshc_error(p) * 1000 + hooshc_status(p), HOOSHC_REFUSED * 1000 + 404, "refused");
+    _is(hooshc_message(p), "no provider for \"x\"", "in hoosh's words");
+    p = _reply(502, "<html>bad gateway</html>");
+    assert_eq(hooshc_error(p) * 1000 + hooshc_status(p), HOOSHC_REFUSED * 1000 + 502, "refused by something in between");
+    _is(hooshc_message(p), "", "which has none");
+    # answers that are none
+    assert_eq(hooshc_error(_reply(200, "<html>")), HOOSHC_BAD_ANSWER, "not JSON");
+    assert_eq(hooshc_error(_reply(200, "")), HOOSHC_BAD_ANSWER, "nothing");
+    assert_eq(hooshc_error(_reply(200, "[1]")), HOOSHC_BAD_ANSWER, "not an object");
+    assert_eq(hooshc_error(_reply(200, "{\"choices\":[]}")), HOOSHC_BAD_ANSWER, "no choice");
+    assert_eq(hooshc_error(_reply(200, "{\"choices\":[7]}")), HOOSHC_BAD_ANSWER, "a choice that is none");
+    assert_eq(hooshc_error(_reply(200, "{\"choices\":[{\"message\":\"x\"}]}")), HOOSHC_BAD_ANSWER, "a message that is none");
+    _is(hooshc_text(0), "", "no reply: no text");
+    _is(hooshc_message(0), "", "nor a message");
+    return 0;
+}
+
+fn t_calls() {
+    test_group("client: tool calls");
+    var p = _reply(200, "{\"model\":\"g\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"hm\",\"tool_calls\":["
+      + "{\"id\":\"gm_1\",\"type\":\"function\",\"function\":{\"name\":\"mean\",\"arguments\":\"{\\\"x\\\":[1,2.5],\\\"s\\\":\\\"a\\\\\\\"b\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}},"
+      + "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"now\",\"arguments\":\"\"}},"
+      + "{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"cut\",\"arguments\":\"{\\\"x\\\":\"}},"
+      + "{\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"obj\",\"arguments\":{\"y\":1}}},"
+      + "{\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"list\",\"arguments\":\"[1]\"}},7]},\"finish_reason\":\"tool_calls\"}]}");
+    assert_eq(hooshc_calls(p), 6, "all of them");
+    _is(hooshc_call_id(p, 0), "gm_1", "id");
+    _is(hooshc_call_name(p, 0), "mean", "name");
+    var x = bayan_json_v_obj_get_by_cstr(hooshc_call_arguments(p, 0), "x");
+    assert_eq(bayan_json_v_arr_len(x), 2, "arguments are a value");
+    _is(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(hooshc_call_arguments(p, 0), "s")), "a\"b", "with its texts decoded");
+    assert_eq(bayan_json_v_obj_len(hooshc_call_arguments(p, 1)), 0, "none is an empty object");
+    assert_eq(hooshc_call_arguments(p, 1) != 0, 1, "and not a missing one");
+    assert_eq(hooshc_call_arguments(p, 2), 0, "cut short: no value");
+    _is(hooshc_call_arguments_text(p, 2), "{\"x\":", "but what the model wrote");
+    assert_eq(bayan_json_v_obj_len(hooshc_call_arguments(p, 3)), 1, "an object as an object");
+    assert_eq(hooshc_call_arguments(p, 4), 0, "a list is no object");
+    _is(hooshc_call_name(p, 5), "", "what is no call has no name");
+    _is(hooshc_call_id(p, 6), "", "nor has one past the end");
+    _is(hooshc_call_id(p, 0 - 1), "", "nor one before the first");
+    assert_eq(hooshc_models(p), 0, "a reply is no list of models");
+    # and back
+    var r = hooshc_request_new(str_from("g"));
+    p = _reply(200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"gm_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}}],\"new\":1}}]}");
+    hooshc_assistant_reply(r, p);
+    hooshc_tool_result(r, hooshc_call_id(p, 0), str_from("4"));
+    _is(hooshc_request_json(r), "{\"model\":\"g\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"gm_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"},"
+      + "\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"gm_1\",\"content\":\"4\"}]}", "back: its thinking, its calls with their signatures, and the result");
+    r = hooshc_request_new(str_from("g"));
+    hooshc_assistant_reply(r, _reply(500, "{}"));
+    assert_eq(hooshc_request_error(r), HOOSHC_BAD_REQUEST, "back: a failure is no message");
+    return 0;
+}
+
+fn t_lists() {
+    test_group("client: models");
+    var t = "{\"object\":\"list\",\"data\":[{\"id\":\"llama3.2:1b\",\"object\":\"model\",\"owned_by\":\"ollama\"},{\"id\":\"gpt-4o\",\"object\":\"model\",\"owned_by\":\"openai\"}]}";
+    var p = hooshc_list_reply_a(default_alloc(), 200, t, strlen(t));
+    assert_eq(hooshc_error(p) * 10 + hooshc_models(p), 2, "both");
+    _is(hooshc_model_id(p, 1), "gpt-4o", "id");
+    _is(hooshc_model_owner(p, 0), "ollama", "owner");
+    _is(hooshc_model_id(p, 2), "", "and no more");
+    assert_eq(hooshc_calls(p), 0, "a list is no reply");
+    assert_eq(hooshc_error(hooshc_list_reply_a(default_alloc(), 200, "{}", 2)), HOOSHC_BAD_ANSWER, "no list");
+    return 0;
+}
+
+# A whole conversation with the n-th allocation refused, for every n: an error at the end, and never a crash.
+fn t_memory() {
+    test_group("client: no memory");
+    var body = "{\"choices\":[{\"message\":{\"content\":\"t\",\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":[1]}\"}}]}}]}";
+    var a = test_allocator();
+    var n = 0;
+    var bad = 0;
+    var whole = 0;
+    while (whole == 0 && n < 2000) {
+        reset_via(a);
+        test_allocator_fail_after(a, n);
+        var c = hooshc_new_a(a, str_from("http://127.0.0.1:1/v1/"));
+        hooshc_token(c, str_from("t"));
+        var r = hooshc_request_new_a(a, str_from("m"));
+        hooshc_user(r, str_from("u"));
+        hooshc_tool(r, str_from("f"), str_from("d"), 0);
+        hooshc_temperature_milli(r, 500);
+        hooshc_tool_choice_one(r, str_from("f"));
+        var p = hooshc_reply_a(a, 200, body, strlen(body));
+        hooshc_assistant_reply(r, p);
+        hooshc_tool_result(r, hooshc_call_id(p, 0), str_from("ok"));
+        var s = hooshc_request_json(r);
+        if (s != 0) {
+            # The one refusal nothing can show: a call's arguments that could not be read.
+            if (hooshc_error(p) != HOOSHC_OK) { bad = bad + 1; }
+            if (c != 0 && hooshc_call_arguments(p, 0) != 0) { whole = 1; }
+        } else {
+            if (hooshc_request_error(r) == HOOSHC_OK) { bad = bad + 1; }
+        }
+        n = n + 1;
+    }
+    assert_eq(whole, 1, "with enough, it is whole");
+    assert_eq(bad, 0, "with less, it is an error and no half of a request");
+    return 0;
+}
+
+# ── over a socket ──
+
+var stub_fd = 0;
+var stub_port = 0;
+var stub_got = 0;         # the last request, a cstr
+var stub_say = 0;         # the answer's bytes, or 0 to say nothing for a while
+
+fn stub_run(n): i64 {
+    while (n > 0) {
+        var tag, fd = sock_accept(stub_fd);
+        if (tag != 0) { return 1; }
+        var len = 0;
+        # Every request here is one or two writes: read until the body the head announces is in, or there is no body.
+        while (len < 60000) {
+            var k = sys_read(fd, stub_got + len, 60000 - len);
+            if (k <= 0) { break; }
+            len = len + k;
+            store8(stub_got + len, 0);
+            var g = memeq(stub_got, "GET", 3);
+            if (g == 1 || load8(stub_got + len - 1) == 125) { break; }
+        }
+        if (stub_say != 0) { sys_write(fd, stub_say, strlen(stub_say)); }
+        else { sleep_ms(1500); }
+        sock_close(fd);
+        n = n - 1;
+    }
+    return 0;
+}
+
+fn _got(what: cstring): i64 { return strstr(stub_got, what) >= 0; }
+
+fn t_socket() {
+    test_group("client: over a socket");
+    stub_got = alloc(65536);
+    var tag, fd = tcp_socket();
+    assert_eq(tag, 0, "a socket");
+    stub_fd = fd;
+    sock_reuse(stub_fd);
+    stub_port = 18000 + (clock_now_ns() / 1000) % 20000;
+    while (1 == 1) {
+        var no, rc = sock_bind(stub_fd, INADDR_LOOPBACK(), stub_port);
+        if (no == 0) { break; }
+        stub_port = stub_port + 1;
+    }
+    sock_listen(stub_fd, 8);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "http://127.0.0.1:");
+    str_builder_add_int(sb, stub_port);
+    str_builder_add_cstr(sb, "/v1/");
+    var c = hooshc_new(str_builder_build(sb));
+    var arena = arena_allocator_growable(65536);
+    var r = hooshc_request_new_a(arena, str_from("m"));
+    hooshc_user(r, str_from("u"));
+    var th = thread_create(&stub_run, 6);
+    stub_say = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}";
+    var p = hooshc_chat(c, r);
+    _is(hooshc_text(p), "hello", "chat");
+    assert_eq(_got("POST /v1/chat/completions HTTP/1.1\r\n"), 1, "chat: at its path, once /v1");
+    assert_eq(_got("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"u\"}]}"), 1, "chat: with its body");
+    assert_eq(_got("uthorization:"), 0, "chat: no token unless there is one");
+    assert_eq(hooshc_token(c, str_from("a\r\nX: y")), HOOSHC_BAD_REQUEST, "a token that would end its header is refused");
+    assert_eq(hooshc_token(c, str_from("old")) + hooshc_token(c, str_from("sk-1")), HOOSHC_OK, "a token, and another for it");
+    stub_say = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 39\r\n\r\n{\"error\":{\"message\":\"wrong token 123\"}}";
+    p = hooshc_chat(c, r);
+    assert_eq(hooshc_error(p) * 1000 + hooshc_status(p), HOOSHC_REFUSED * 1000 + 401, "refused");
+    assert_eq(_got("uthorization: Bearer sk-1\r\n"), 1, "the last token is sent");
+    assert_eq(_got("Bearer old"), 0, "and only that");
+    stub_say = "HTTP/1.1 200 OK\r\nContent-Length: 28\r\n\r\n{\"data\":[{\"id\":\"llama3.2\"}]}";
+    _is(hooshc_model_id(hooshc_list(c), 0), "llama3.2", "models");
+    assert_eq(_got("GET /v1/models HTTP/1.1\r\n"), 1, "models: at its path");
+    stub_say = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 21\r\n\r\n{\"status\":\"degraded\"}";
+    assert_eq(hooshc_health(c), HOOSHC_REFUSED, "health: up, with no provider");
+    stub_say = "nonsense\r\n\r\n";
+    assert_eq(hooshc_health(c), HOOSHC_UNREACHABLE, "health: something that is not HTTP");
+    stub_say = 0;
+    hooshc_timeouts(c, 1000, 300, 0);
+    p = hooshc_chat(c, r);
+    assert_eq(hooshc_error(p), HOOSHC_TIMED_OUT, "silence past the caller's limit");
+    thread_join(th);
+    sock_close(stub_fd);
+    assert_eq(hooshc_error(hooshc_chat(c, r)), HOOSHC_UNREACHABLE, "nobody there");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    signal_ignore(13);
+    t_request();
+    t_reply();
+    t_calls();
+    t_lists();
+    t_memory();
+    t_socket();
+    var bad = assert_summary();
+    if (bad > 255) { bad = 255; }
+    return bad;
+}
+
+var r = main();
+sys_exit_group(r);

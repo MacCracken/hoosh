@@ -158,7 +158,7 @@ fn _meta_init() {
     _meta_add(arr, 78, "llama-3.3-70b", 128000, TIER_STANDARD, 0, 1, 1, 0);
     _meta_add(arr, 79, "llama-3.1-8b", 128000, TIER_ECONOMY, 0, 0, 1, 0);
     # OpenRouter's router id
-    _meta_add(arr, 80, "openrouter/auto", 200000, TIER_STANDARD, 0, 1, 1, 1);
+    _meta_add(arr, 80, "openrouter/auto", 200000, TIER_STANDARD, 1, 1, 1, 1);     # it picks one that can see
     # Local Ollama / llama.cpp defaults (rust-old metadata.rs:579). Without
     # these, every local model fell through to the unknown-model path, which
     # skips context compaction and cost/tier reasoning entirely. Ollama TAGS, so
@@ -227,6 +227,17 @@ fn _meta_table_lookup(model, out) {
     if (row == 0) { return 0; }
     _meta_copy(row, out);
     return 1;
+}
+
+# 1 when the table has a row for this very name, and it reads no images (2.13.2, images.cyr). A row found by its prefix
+# says nothing here: `llama3.2` is no row for `llama3.2-vision`.
+fn metadata_blind(model) {
+    var ix = _meta_ix;
+    if (ix == 0) { ix = _meta_init(); }
+    var row = keyidx_find(ix, model);
+    if (row == 0) { return 0; }
+    if (streq(load64(row), model) == 0) { return 0; }
+    return load64(row + 24) == 0;
 }
 
 # Fold a catalog entry's known fields over `out` (2.8.0): a known context window and vision bit win; an unknown

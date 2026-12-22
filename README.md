@@ -16,12 +16,12 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~21,700 lines / 50 files (+ 3 vendored distlib bundles) |
-| **Binary** | ~2.6 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
+| **Source** | ~24,200 lines / 57 files (+ 3 vendored distlib bundles) |
+| **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 3281 assertions, 221 groups, 0 failures |
-| **Benchmarks** | 48 operations |
-| **Fuzz targets** | 5 |
+| **Tests** | 3510 assertions, 234 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 53 operations |
+| **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
 
@@ -51,11 +51,13 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Speech** | `POST /v1/audio/speech` rendered in hoosh's own process through shabda (text to phonemes) and svara (formant synthesis): voices `male`, `female`, `child`; 24 kHz 16-bit WAV or raw PCM, streamed as it renders; `speed` 0.25–4 (2.12.2, [ADR 016](docs/decisions/016-in-process-speech-through-svara.md)) |
 | **MCP tool server** | `/v1/tools/list` + `/v1/tools/call` (JSON-RPC 2.0 via bote); szál's 54 tools in 15 groups behind `[[mcp]] tools`, the host-reaching ones only with `[[auth]]` (2.12.1) |
 | **Provider routing** | Priority, round-robin, lowest-latency (EMA), direct — with model pattern matching |
-| **Tool calling** | Forwards `tools` (OpenAI/Anthropic/Gemini native formats), surfaces unified OpenAI `tool_calls` |
+| **Tool calling** | Forwards `tools`, `tool_choice` and the whole tool history in each provider's own format, surfaces unified OpenAI `tool_calls`. A call from Gemini carries `extra_content.google.thought_signature`: send it back with the call (2.13.2, [ADR 020](docs/decisions/020-gemini-gets-its-tool-calls-back-signed.md)) |
+| **Images** | `image_url` parts with a `data:` url reach every provider in its own shape; Gemini and Ollama fetch none from an `https:` url (2.13.2, [ADR 019](docs/decisions/019-images-are-set-aside-while-a-request-is-read.md)) |
+| **Client bundle** | `dist/hoosh-client.cyr` for Cyrius programs: chat with tools, models, health (2.13.2, [below](#from-a-cyrius-program)) |
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
 | **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1) |
-| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1) |
+| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; and to Gemini as its level or budget (2.13.2); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
@@ -178,6 +180,21 @@ Every chat response also carries a cache header:
 verbatim, `cost_micro_usd` included — that is what the *cached inference* cost, not what your
 request cost. A `HIT` costs nothing.
 
+### From a Cyrius program
+
+`dist/hoosh-client.cyr` (2.13.2) builds the request, sends it and reads the answer: chat with tools, the model list and the
+health check. It waits for its answer, returns error codes and never aborts; streaming is not in it. In `cyrius.cyml`:
+
+```toml
+[deps.hoosh]
+git = "https://github.com/MacCracken/hoosh"
+tag = "2.13.2"
+modules = ["dist/hoosh-client.cyr"]
+```
+
+[docs/examples/tool-loop.cyr](docs/examples/tool-loop.cyr) is a whole tool loop. None of the gateway's own dependencies come
+with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway.md)).
+
 ---
 
 ## API endpoints
@@ -233,6 +250,7 @@ request cost. A `HIT` costs nothing.
 [server]
 port = 8088
 # strategy = "priority"   # priority | round-robin | lowest-latency | direct
+# max_body_bytes = 8388608   # the largest request body; 8 MiB when omitted (2.13.2; it was 1 MiB)
 
 [cache]
 max_entries = 10000
@@ -304,14 +322,15 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (3281 assertions across 221 groups)
+# Run tests (3510 assertions across 234 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
+cyrius test tests/client.tcyr
 
-# Run benchmarks (48 operations)
+# Run benchmarks (53 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 
-`tests/hoosh.tcyr` includes 43 of the 49 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
+`tests/hoosh.tcyr` includes 49 of the 55 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
 `scripts/coverage.sh` lists them). `scripts/wire-smoke.py` runs a real gateway at stub providers and reads it as a
 strict client does. The suite covers: error/HTTP mapping, routing (4 strategies), token budgets,
 cache + cost, queue priority, health FSM, rate limiting, metrics, audit chain

@@ -37,6 +37,14 @@
 - [ADR-015: The command line through cmdit](decisions/015-command-line-through-cmdit.md) — cmdit verb dispatch, one parse before setup, usage errors exit 2, what changed for scripts
 - [ADR-016: In-process speech through shabda and svara](decisions/016-in-process-speech-through-svara.md) — a `svara` route for `POST /v1/audio/speech`, svara's sequence render as a stream, one lock never across a write, a route that serves no text, what a request still keeps
 - [ADR-017: Prompt caching is the client's to ask for](decisions/017-prompt-caching-is-the-clients-to-ask-for.md) — a client's `cache_control`, the four breakpoints, the whole prompt in `prompt_tokens`, cached rates
+- [ADR-018: A client is watched while a provider is silent](decisions/018-a-client-is-watched-while-a-provider-is-silent.md) — a client that left is seen within a second, on http and inside TLS; a local stream's head goes out at once
+- [ADR-019: Images are set aside while a request is read](decisions/019-images-are-set-aside-while-a-request-is-read.md) — markers for base64, the 8 MiB body limit, what is refused, what large text costs
+- [ADR-020: Gemini gets its tool calls back, signed](decisions/020-gemini-gets-its-tool-calls-back-signed.md) — calls and results as Gemini's own parts, the thought signature through the client and in hoosh's memory
+- [ADR-021: A client bundle, with the gateway's dependencies optional](decisions/021-a-client-bundle-behind-an-optional-gateway.md) — `dist/hoosh-client.cyr`, what it covers, how a consumer gets one file
+
+## Examples
+
+- [tool-loop.cyr](examples/tool-loop.cyr) — a tool loop on the client bundle, buildable
 
 ## Reference
 

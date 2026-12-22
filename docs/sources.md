@@ -96,6 +96,20 @@ Citations for the specifications and algorithms hoosh implements, by the module 
   then there are no candidates.
   <https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/generative_service.proto>
 
+## A conversation sent back — `src/lib/turns.cyr`, `src/lib/gemini.cyr`, `src/lib/images.cyr`
+
+All read 2026-12-22; none was tried on the provider.
+
+- **Thinking on the way back in** (`thinking_in`). **DeepSeek**, *Thinking mode*: with tools, `reasoning_content` must come back,
+  <https://api-docs.deepseek.com/guides/thinking_mode>. **Mistral**, *Reasoning*: the whole message goes back, its thinking part
+  included, <https://docs.mistral.ai/capabilities/reasoning>. **Groq** refuses the field by its users' reports; its documentation
+  does not say.
+- **Gemini**: *Thought signatures*, which calls have one, that 3 and later refuse a call without, and the value for a call the
+  model did not make, <https://aistudio.google.com/docs/thought-signatures>; *Gemini thinking* (ai.google.dev), the levels and
+  budgets, and that both together are refused.
+- **Anthropic**: *Tool use* (platform.claude.com), which models refuse a forced `tool_choice`, and that a thinking budget does;
+  *Vision*, images by base64 or by url.
+
 ## Speech — `src/lib/svara_local.cyr`
 
 - **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and

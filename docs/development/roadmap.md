@@ -8,8 +8,11 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.13.1 (cyrius 6.7.24). A model's thinking reaches a streaming client from every provider that sends it,
-and a temperature goes only to a model that takes one; a client can ask for a provider's prompt cache, and what was
+**Current**: v2.13.2 (cyrius 6.7.24). A client that left is seen while a provider is silent
+([ADR 018](../decisions/018-a-client-is-watched-while-a-provider-is-silent.md)); images, tool history and thinking reach each
+provider in its own shape ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md),
+[ADR 020](../decisions/020-gemini-gets-its-tool-calls-back-signed.md)); Cyrius programs have a client bundle
+([ADR 021](../decisions/021-a-client-bundle-behind-an-optional-gateway.md)); a client can ask for a provider's prompt cache, and what was
 cached is counted and priced ([ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)); `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
 and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
 an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
@@ -48,13 +51,9 @@ The bands are a plan, not a promise. Every item was checked against the code and
 
 ## 2.14.x — requests for current models
 
-- **Thinking on Gemini and Ollama.** `reasoning_effort` maps to Anthropic's thinking and is forwarded to
-  OpenAI-compatible reasoning models. Gemini's `generationConfig.thinkingConfig` and Ollama's `think` are not
-  mapped, so neither can be asked for it; what Ollama thinks unasked does reach the client. This is the smallest of the
-  three; start here.
-- **Multimodal content parts.** `content` is read as a string, and a plain message passes through verbatim
-  (`provider.cyr`). So an OpenAI `image_url` part is never translated to Anthropic `image` or Gemini `inline_data`.
-  The catalog already knows each model's vision bit. This is the gate for thoth's F10 (image input).
+- **Thinking on Ollama.** `reasoning_effort` reaches Claude, OpenAI-compatible reasoning models and, since 2.13.2, Gemini.
+  Ollama's `think` is not mapped, so it cannot be asked for; what Ollama thinks unasked does reach the client. This is the
+  smallest of the three; start here.
 - **An OpenAI Responses API path.** It is the only way to have tools and reasoning together on a current OpenAI model.
   - **Seen on the real API, 2026-12-20.** `/v1/chat/completions` answers "Function tools with reasoning_effort are not
     supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort
@@ -164,15 +163,17 @@ Each gets a band when its gate opens.
   - **Forwarding speech to a remote provider** (OpenAI's own `tts-1`) is not done: only svara routes serve it. On
     demand.
   - Mixing, playback and capture stay dhvani's.
-- **Tool fields hoosh does not carry.** Found while checking what goes into a provider's body (2.12.4). On demand:
-  - **Gemini gets no tool history.** An assistant turn's `tool_calls` are dropped, and a `role: "tool"` result goes as a
-    user's text (`_build_gemini_body_a`), so a tool loop on Gemini loses what was called. Its shapes are `functionCall`
-    and `functionResponse` parts.
-  - **`tool_choice` is read by nothing**, so no provider is sent it, the OpenAI-compatible ones included.
+- **Fields hoosh does not carry.** On demand:
   - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
     `{}` (logged since 2.12.4).
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (3281 assertions
-  in one file at 2.13.1).
+  - **Anthropic's signed thinking blocks.** They have to come back unchanged, so they need a field a client returns unread,
+    as Gemini's signature has in `extra_content` (2.13.2). A client's `reasoning_content` is left out for Claude meanwhile.
+- **Megabytes of text under `_chat_lock`.** Since the body limit is 8 MiB (2.13.2), 7 MB of plain text hold small requests for
+  up to 0.26 s. Images are set aside and do not
+  ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md)). The scans that need no shared state (DLP, the
+  token estimate, compaction) could run before the lock is taken.
+- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (3510 assertions
+  in one file at 2.13.2).
 - **Threaded hardware detector** *(parked)*.
   - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
     the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching

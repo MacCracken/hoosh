@@ -131,6 +131,7 @@ fn http_sse_begin(cfd) {
     p = _head_add(p, end, "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n");
     p = _head_add(p, end, "Connection: keep-alive\r\n\r\n");
     sys_write(cfd, &head, p - &head);
+    client_watch_stream(cfd);          # 2.13.2: from here a silent provider is a keep-alive to the client
     return 0;
 }
 
@@ -160,6 +161,7 @@ fn http_write_all(fd, p, n) {
 # 2.13.1: through http_write_all. A write to a client that reads slowly stops short after CLIENT_IO_TIMEOUT_S, which
 # counted as written, and left an event of several MiB without its end.
 fn http_sse_event(cfd, data, data_len) {
+    client_wrote();                    # 2.13.2: a keep-alive is due after SSE_KEEPALIVE_S without a write
     if (_sse_write(cfd, "data: ", 6) < 0) { return 0 - 1; }
     if (_sse_write(cfd, data, data_len) < 0) { return 0 - 1; }
     return _sse_write(cfd, "\n\n", 2);
@@ -182,18 +184,6 @@ fn http_sse_comment(cfd, text) {
     if (_sse_write(cfd, ": ", 2) < 0) { return 0 - 1; }
     if (_sse_write(cfd, text, strlen(text)) < 0) { return 0 - 1; }
     return _sse_write(cfd, "\n\n", 2);
-}
-
-# Remote-stream keep-alive (2.9.2). sandhi calls this after every idle_ms of
-# upstream silence (sandhi_http_options_idle_ms / _idle_cb, sandhi 1.10.5+) with
-# the stream callback's ctx, whose first word is the client fd (handlers.cyr's
-# remote SSE ctx). It sends the comment the local path sends. Returns 1 to keep
-# waiting, or 0 to stop the stream when the client is gone. read_ms still bounds
-# the longest silence the stream accepts.
-fn http_sse_idle_keepalive(ctx, silent_ms) {
-    if (ctx == 0) { return 0; }
-    if (http_sse_comment(load64(ctx), "keep-alive") < 0) { return 0; }
-    return 1;
 }
 
 fn http_sse_done(cfd) {
@@ -239,9 +229,53 @@ fn http_method_not_allowed(cfd, allow) {
     return http_respond(cfd, "405", "Method Not Allowed", to_cstr(body), str_len(body));
 }
 
-fn http_payload_too_large(cfd) {
-    var body = "{\"error\":{\"message\":\"request body too large\",\"type\":\"invalid_request_error\"}}";
-    return http_respond(cfd, "413", "Payload Too Large", body, strlen(body));
+# ── how large a request's body may be (2.13.2) ──
+# `[server] max_body_bytes`. It was 1 MiB for everybody, rust-old's figure, which a full-screen screenshot does not fit:
+# base64 adds a third to it. The largest a provider takes in one request is Anthropic's 32 MB and Gemini's 20; an image
+# may be 10 MB of base64 at most. A worker keeps the memory of the largest body it has had, up to four times over: the
+# request, the provider's body, sandhi's copy of that, and room to grow.
+var MAX_REQUEST_BODY = 8388608;
+const REQUEST_BODY_LEAST = 65536;
+const REQUEST_BODY_MOST  = 67108864;
+
+# Set it, held to between the two. Returns what it is then.
+fn request_body_limit_set(n) {
+    if (n < REQUEST_BODY_LEAST) { n = REQUEST_BODY_LEAST; }
+    if (n > REQUEST_BODY_MOST) { n = REQUEST_BODY_MOST; }
+    MAX_REQUEST_BODY = n;
+    return n;
+}
+
+# The answer says what the limit is and where it is set: a client sizes its images to it.
+fn http_payload_too_large(cfd, len) {
+    var hdr[SB_HDR];
+    var buf[256];
+    var sb = sb_on(&hdr, &buf, 256);
+    str_builder_add_cstr(sb, "{\"error\":{\"message\":\"request body too large: ");
+    str_builder_add_int(sb, len);
+    str_builder_add_cstr(sb, " bytes, and the limit is ");
+    str_builder_add_int(sb, MAX_REQUEST_BODY);
+    str_builder_add_cstr(sb, " ([server] max_body_bytes)\",\"type\":\"invalid_request_error\"}}");
+    var body = sb_cstr(sb);
+    return http_respond(cfd, "413", "Payload Too Large", body, sb_len(sb));
+}
+
+# After an answer to a request whose body, `left` bytes of it, has not been read: a socket closed with bytes unread is
+# reset, and the reset can take the answer with it before the client has read it. So the client is told that nothing
+# more is coming, and what it sends is thrown away for up to two seconds.
+const REFUSED_DRAIN_MS = 2000;
+fn http_refused_drain(cfd, left, buf, cap) {
+    sock_shutdown(cfd, 1);
+    var until = clock_now_ns() / 1000000 + REFUSED_DRAIN_MS;
+    while (left > 0) {
+        var ms = until - clock_now_ns() / 1000000;
+        if (ms <= 0) { return left; }
+        if (fd_wait_ready(cfd, 0, ms) <= 0) { return left; }
+        var n = sys_read(cfd, buf, cap);
+        if (n <= 0) { return left; }
+        left = left - n;
+    }
+    return 0;
 }
 
 fn http_error(cfd, status, status_text, msg) {
@@ -408,6 +442,25 @@ fn req_has_transfer_encoding(buf, len) {
             # `identity` is the no-op coding and needs no special handling.
             if (j + 8 <= len && _hdr_ci_eq(buf + j, "identity", 8) == 1) { return 0; }
             return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when the client waits to be told to send its body (Expect: 100-continue). curl asks before a body over 1 MB, and
+# waits a second for an answer that never came (2.13.2).
+fn req_expects_continue(buf, len) {
+    var i = 0;
+    while (i + 20 <= len) {
+        if (i == 0 || load8(buf + i - 1) == 10) {
+            if (load8(buf + i) == 13) { return 0; }                       # the headers' end
+            if (_hdr_ci_eq(buf + i, "expect:", 7) == 1) {
+                var j = i + 7;
+                while (j < len && load8(buf + j) == 32) { j = j + 1; }
+                if (j + 12 > len) { return 0; }
+                return _hdr_ci_eq(buf + j, "100-continue", 12);
+            }
         }
         i = i + 1;
     }

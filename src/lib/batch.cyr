@@ -138,7 +138,7 @@ fn _async_batch_run(bs) {
     while (idx < total) {
         if (load64(bs + BS_CANCEL) == 1) { idx = total; } else {
             wq_push(job_batch_item(load64(reqs + idx * 16), load64(reqs + idx * 16 + 8),
-                results + idx * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE)));
+                results + idx * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE), 0 - 1));
             launched = launched + 1;
             idx = idx + 1;
         }
@@ -345,7 +345,7 @@ fn handle_batch(cfd, body_ptr, body_len) {
         var icopy = alloc(ilen + 1);
         memcpy(icopy, load64(it), ilen);
         store8(icopy + ilen, 0);
-        wq_push(job_batch_item(icopy, ilen, slot, completed, failed, tin));
+        wq_push(job_batch_item(icopy, ilen, slot, completed, failed, tin, cfd));
         k = k + 1;
     }
     # Barrier with work-stealing — process queued jobs until this batch is done.

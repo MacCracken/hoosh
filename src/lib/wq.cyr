@@ -166,8 +166,10 @@ fn job_conn_release(j) {
 # barrier reads completed_ctr; failed_ctr may be 0 to skip failure accounting).
 # trace_in (2.10.3) is the submitting request's inbound traceparent, a copy the batch owns
 # (trace_inbound_copy), or 0: the item's span is a child of the caller's span, or a root.
-fn job_batch_item(req_ptr, req_len, slot, completed_ctr, failed_ctr, trace_in) {
-    var j = alloc(56);
+# client (2.13.2) is the descriptor of the client that waits for the batch, open until every item is done, or -1 for an
+# async batch, which nobody waits for.
+fn job_batch_item(req_ptr, req_len, slot, completed_ctr, failed_ctr, trace_in, client) {
+    var j = alloc(64);
     store64(j, JOB_BATCH_ITEM);
     store64(j + 8, req_ptr);
     store64(j + 16, req_len);
@@ -175,6 +177,7 @@ fn job_batch_item(req_ptr, req_len, slot, completed_ctr, failed_ctr, trace_in) {
     store64(j + 32, completed_ctr);
     store64(j + 40, failed_ctr);
     store64(j + 48, trace_in);
+    store64(j + 56, client);
     return j;
 }
 

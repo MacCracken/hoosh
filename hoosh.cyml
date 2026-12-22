@@ -10,6 +10,9 @@ strategy = "priority"   # priority | round-robin | lowest-latency | direct
 # Background provider health probing. A route is withdrawn from routing after 3
 # consecutive failed probes and restored on the first success. 0 disables it.
 health_check_interval_secs = 30
+# The largest request body taken, in bytes; a larger one is a 413. 8 MiB when omitted, enough for a full-screen
+# screenshot as base64. Between 65536 and 67108864 (64 MiB).
+# max_body_bytes = 8388608
 
 # Per-provider knobs live on each [[providers]] block:
 #   max_tokens_limit = 4096   # clamp any request asking for more (0/omit = no cap)

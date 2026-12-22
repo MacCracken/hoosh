@@ -122,6 +122,14 @@ fn load_config(path) {
         # leaves every route optimistically healthy (pre-2.5.5 behavior).
         var hci_str = bayan_toml_get_by_cstr(srv, "health_check_interval_secs");
         if (hci_str != 0) { health_configure(str_to_int(hci_str)); }
+        # 2.13.2: the largest request body, in bytes (http_server.cyr). A reload changes it.
+        var mbb_str = bayan_toml_get_by_cstr(srv, "max_body_bytes");
+        if (mbb_str != 0) {
+            var mbb = str_to_int(mbb_str);
+            if (request_body_limit_set(mbb) != mbb) {
+                hlog_warn("config: [server] max_body_bytes is held to between 65536 and 67108864");
+            }
+        }
     }
 
     # Parse [storage] section — opt-in patra persistence (path only)

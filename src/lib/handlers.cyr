@@ -34,6 +34,7 @@ fn handle_health(cfd) {
 # or on the stack; through 2.11.1 every embeddings request kept them on the heap.
 fn handle_embeddings(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
+    client_watch(cfd);                 # 2.13.2: as handle_chat
     var a = req_arena();
     var mfb[16];
     var mf = _json_obj_str_field_in(body_ptr, body_len, "model", 5, &mfb);
@@ -461,7 +462,7 @@ fn warming_run() {
                     var wprov = route_provider(route);
                     var wptok = load64(result + 16);
                     var wctok = load64(result + 24);
-                    var env = _chat_completion_body(model, load64(result), wptok, wctok, 0,
+                    var env = _chat_completion_body(model, load64(result), load64(result + 8), wptok, wctok, 0,
                       estimate_cost_micro(model, wprov, wptok, wctok), provider_name(wprov), load64(result + 40));
                     cache_insert(_cache, key, to_cstr(env));
                     warmed = warmed + 1;
@@ -1489,251 +1490,6 @@ fn _req_is_stream(body_ptr, body_len) {
 # Extract raw "messages" array from request body
 # _extract_messages and _extract_messages_a are reqparse.cyr's since 2.11.2, so the tests run them.
 
-# Stream one SSE chunk wrapping a content token (already escaped from the provider), one carrying an
-# extended-thinking delta (2.5.0) and one carrying tool_calls (passed through verbatim). 2.10.3: built in this
-# thread's chunk buffer (provider_err.cyr sse_delta_send), where each kept about 600 bytes on the heap per chunk.
-# Each propagates a dead peer, so the caller can stop pulling from the provider.
-fn _sse_chunk(cfd, model, content, content_len) {
-    return sse_content_send(cfd, model, content, content_len);
-}
-
-fn _sse_reasoning_chunk(cfd, model, content, content_len) {
-    return sse_reasoning_send(cfd, model, content, content_len);
-}
-
-fn _sse_tool_chunk(cfd, model, tool_calls) {
-    return sse_tool_send(cfd, model, tool_calls);
-}
-
-# _sse_error_chunk: send the upstream-error frame built by provider_err.cyr. The BODY lives there (and
-# is unit-tested there); this is only the send, which needs a socket.
-fn _sse_error_chunk(cfd, model, status, message) {
-    var d = upstream_error_sse_body(req_arena(), model, status, message);
-    return http_sse_event(cfd, d, strlen(d));
-}
-
-# Send the final SSE stop chunk. 2.8.0: with the finish reason the provider gave (outcome.cyr) — every stream
-# used to end "stop", so a reply cut at max_tokens, a call for tools and a classifier refusal all read as a clean
-# finish — and, before [DONE], the usage chunk when the client asked for one (stream_options.include_usage).
-# `usage` is 0 for none, else the chunk's Str (outcome_usage_chunk).
-fn _sse_stop(cfd, model, finish, usage) {
-    var s = outcome_stop_chunk_a(req_arena(), model, finish);    # 2.10.3: the request arena, and no copy
-    http_sse_event(cfd, str_data(s), str_len(s));
-    if (usage != 0) { http_sse_event(cfd, str_data(usage), str_len(usage)); }
-    http_sse_done(cfd);
-    return 0;
-}
-
-# SSE event callback for incremental remote streaming (sandhi_http_stream
-# contract: return nonzero to continue, 0 to stop). ctx layout, REMOTE_CTX bytes:
-#   +0 cfd   +8 model   +16 provider   +24 what of the reply has gone out, SENT_*   +32 the stream's outcome
-#   (outcome.cyr, 2.8.0)
-const REMOTE_CTX = 40;
-enum RemoteSent {
-    SENT_NONE    = 0;
-    SENT_THOUGHT = 1;     # only thinking (2.13.1)
-    SENT_ANSWER  = 2;     # text or a tool call
-}
-# Each event's data is the provider's SSE payload; the per-provider extractor
-# (already used on the non-streaming path) pulls the delta text out of it.
-# Convert an Anthropic streaming event into an OpenAI tool_call delta and emit
-# it. `content_block_start` (tool_use) carries the id+name; `input_json_delta`
-# carries incremental `partial_json` argument fragments. Returns 1 if emitted, -1 once the client is gone.
-# 2.11.2 (ADR 013): this runs for every event of an Anthropic stream, so its records and the delta it writes are on
-# the stack, and its fields are appended in place. Through 2.11.1 each tool-call fragment kept a builder, two field
-# records, a copy of each field and the delta's copy on the heap. A delta past the stack buffer grows on the heap, as
-# any builder does, and leaks only that.
-fn _emit_anthropic_tool_delta(cfd, model, data, dlen, st) {
-    var is_start = _cmp_substr(data, dlen, "content_block_start", 19) >= 0;
-    var is_delta = _cmp_substr(data, dlen, "input_json_delta", 16) >= 0;
-    if (is_start == 0 && is_delta == 0) { return 0; }
-    var idx = _json_extract_int(data, dlen, "index", 5);
-    var hdr[SB_HDR];
-    var buf[512];
-    if (is_start == 1) {
-        if (_cmp_substr(data, dlen, "tool_use", 8) < 0) { return 0; }
-        var idb[16];
-        var nmb[16];
-        var idf = _json_obj_str_field_in(data, dlen, "id", 2, &idb);
-        var nmf = _json_obj_str_field_in(data, dlen, "name", 4, &nmb);
-        if (idf == 0 || nmf == 0) { return 0; }
-        outcome_tool_started(st, idx);             # 2.8.0: fragments for this index may now be forwarded
-        var sb = sb_on(&hdr, &buf, 512);
-        str_builder_add_cstr(sb, "[{\"index\":");
-        str_builder_add_int(sb, idx);
-        str_builder_add_cstr(sb, ",\"id\":\"");
-        sb_add_bytes(sb, load64(idf), load64(idf + 8));
-        str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-        sb_add_bytes(sb, load64(nmf), load64(nmf + 8));
-        str_builder_add_cstr(sb, "\",\"arguments\":\"\"}}]");
-        if (_sse_tool_chunk(cfd, model, sb_cstr(sb)) < 0) { return 0 - 1; }
-        return 1;
-    }
-    var pjb[16];
-    var pjf = _json_obj_str_field_in(data, dlen, "partial_json", 12, &pjb);
-    if (pjf == 0) { return 0; }
-    # 2.8.0: arguments for a block whose START was never forwarded belong to no call — see outcome.cyr's tool
-    # guard. Dropped and counted, never sent headerless.
-    if (outcome_tool_known(st, idx) == 0) {
-        outcome_note_orphan(st);
-        return 0;
-    }
-    var sb2 = sb_on(&hdr, &buf, 512);
-    str_builder_add_cstr(sb2, "[{\"index\":");
-    str_builder_add_int(sb2, idx);
-    str_builder_add_cstr(sb2, ",\"function\":{\"arguments\":\"");
-    # partial_json is already escaped to fit the event string — emit verbatim.
-    sb_add_bytes(sb2, load64(pjf), load64(pjf + 8));
-    str_builder_add_cstr(sb2, "\"}}]");
-    outcome_note_relayed(st, load64(pjf + 8));
-    if (_sse_tool_chunk(cfd, model, sb_cstr(sb2)) < 0) { return 0 - 1; }
-    return 1;
-}
-
-# An OpenAI-shaped tool_calls delta, passed through (`tc`, JSON). Returns 1, or -1 once the client is gone.
-fn _sse_tool_pass(cfd, model, tc, st) {
-    outcome_note_calls(st, tc);
-    if (_sse_tool_chunk(cfd, model, tc) < 0) { return 0 - 1; }
-    return 1;
-}
-
-# What one event says, as the client's chunks: the thinking first, then the text (spans, outcome.cyr). Returns 1 when
-# it had any text, 0 when it had none, and -1 once the client is gone.
-fn _sse_text_chunks(cfd, model, st, think, text) {
-    outcome_note_relayed(st, load64(think + 8) + load64(text + 8));
-    if (load64(think + 8) > 0) {
-        if (_sse_reasoning_chunk(cfd, model, load64(think), load64(think + 8)) < 0) { return 0 - 1; }
-    }
-    if (load64(text + 8) == 0) { return 0; }
-    if (_sse_chunk(cfd, model, load64(text), load64(text + 8)) < 0) { return 0 - 1; }
-    return 1;
-}
-
-fn _remote_stream_cb(ctx, ev) {
-    var data = sandhi_sse_event_data(ev);
-    if (data == 0) { return 1; }
-    var dlen = strlen(data);
-    if (dlen == 0) { return 1; }
-    var prov = load64(ctx + 16);
-    # OpenAI-compat terminates the stream with a literal `[DONE]` sentinel.
-    if (dlen == 6) {
-        if (memeq(data, "[DONE]", 6) == 1) { return 0; }
-    }
-    # ⚠ 2.6.5 — AN IN-STREAM ERROR EVENT WAS SILENTLY DROPPED. A provider that has already sent `200 OK`
-    # cannot change its status either, so it reports a mid-stream failure as an EVENT: Anthropic sends
-    # `event: error` with `{"type":"error","error":{"type":…,"message":…}}`, and OpenAI-compatible
-    # backends put a top-level `"error"` object in a data frame. This callback looked only for text,
-    # thinking and tool deltas, so such a frame extracted to empty everywhere and was skipped — the
-    # stream then ended normally and the client received a clean, successful, EMPTY completion.
-    #
-    # That is the same laundering the buffered path did, arriving by a different road, and it is the one
-    # that actually bit: measured live, a request the non-streaming path answered fine came back from the
-    # streaming path as `finish_reason:"stop"` with no content and NOTHING in hoosh's log. Forward it.
-    if (_sse_is_error_event(ev, data, dlen) == 1) {
-        var perr = _sse_error_message(data, dlen);
-        _sse_error_chunk(load64(ctx), load64(ctx + 8), 0, perr);
-        hlog_error(perr);
-        return 0;                                  # stop pulling: the provider is done talking
-    }
-    var st = load64(ctx + 32);                    # 2.8.0: finish reason, usage, tool guard (outcome.cyr)
-    if (prov == PROV_ANTHROPIC) { outcome_feed_anthropic(st, data, dlen); }
-    elif (prov == PROV_GOOGLE) { outcome_feed_gemini(st, data, dlen); }
-    else { outcome_feed_openai(st, data, dlen); }
-    # 2.10.3: each delta is read where it is in the event (jsonlite.cyr _json_str_span, outcome.cyr stream_text_openai),
-    # with no copy per event.
-    var tsp[16];
-    var ksp[16];
-    store64(&ksp + 8, 0);
-    if (prov == PROV_ANTHROPIC) {
-        # content_block_delta carries delta.text; other event types have no
-        # "text":"..." and extract to empty (skipped below).
-        _json_str_span(data, dlen, "text", 4, &tsp);
-        # 2.5.0 extended thinking: a thinking_delta -> emit a `reasoning_content` chunk (separate from the answer
-        # content so the client can fold it). Empty on text/signature/message events. Only sent when the request
-        # enabled thinking (budget_tokens), so this is inert for a normal turn.
-        _json_str_span(data, dlen, "thinking", 8, &ksp);
-    } elif (prov == PROV_GOOGLE) {
-        # candidates[].content.parts[].text
-        _json_str_span(data, dlen, "text", 4, &tsp);
-    } else {
-        stream_text_openai(req_arena(), data, dlen, &ksp, &tsp);
-    }
-    # 2.13.1: a chunk the client did not take stops the pull, as on a local stream; before, the provider was read, and
-    # paid, to its end. sandhi calls a stream stopped here a clean one, so nothing is asked again for that client.
-    var text = _sse_text_chunks(load64(ctx), load64(ctx + 8), st, &ksp, &tsp);
-    if (text < 0) { return 0; }
-    # Tool-call deltas, converted per provider to OpenAI tool_call delta chunks.
-    var tools = 0;
-    if (prov == PROV_ANTHROPIC) {
-        tools = _emit_anthropic_tool_delta(load64(ctx), load64(ctx + 8), data, dlen, st);
-    } else {
-        # Gemini streams complete functionCall parts: the non-stream converter, each as one delta. OpenAI-compat
-        # tool_call deltas pass straight through.
-        var tc = 0;
-        if (prov == PROV_GOOGLE) { tc = _gemini_tool_calls(data, dlen); }
-        else { tc = _extract_openai_tool_calls(data, dlen); }
-        if (tc != 0) { tools = _sse_tool_pass(load64(ctx), load64(ctx + 8), tc, st); }
-    }
-    if (tools < 0) { return 0; }
-    if (text + tools > 0) { store64(ctx + 24, SENT_ANSWER); }
-    elif (load64(&ksp + 8) > 0 && load64(ctx + 24) == SENT_NONE) { store64(ctx + 24, SENT_THOUGHT); }
-    return 1;
-}
-
-# Build the streaming request body for a remote provider. Tools are forwarded on
-# all three families; their streaming tool deltas are converted in
-# _remote_stream_cb.
-fn _remote_stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
-    var prov = route_provider(route);
-    if (prov == PROV_ANTHROPIC) {
-        return _build_anthropic_body_x(req_arena(), model, msg_raw, msg_len, 1, tools_raw, tools_len, gen,
-          catalog_find_on(PROV_ANTHROPIC, route_base_url(route), model));
-    }
-    if (prov == PROV_GOOGLE) {
-        return _build_gemini_body(msg_raw, msg_len, tools_raw, tools_len);
-    }
-    # 2.10.3: in the request arena (reqmem.cyr); sandhi has sent it before the stream's first read. OpenAI's shape for
-    # Ollama too (_remote_stream_url).
-    return _build_chat_body_raw_x(req_arena(), model, msg_raw, msg_len, tools_raw, tools_len, gen, 0, route, 1);
-}
-
-# Build the streaming request URL for a remote provider. 2.13.1: Ollama is asked on its OpenAI-shaped endpoint. The
-# relay reads server-sent events, and /api/chat streams lines of JSON, in which it found no event: the client got an
-# empty reply, or the answer to a second, buffered request.
-fn _remote_stream_url(route, model) {
-    if (route_provider(route) == PROV_GOOGLE) {
-        return _gemini_url_stream(route_base_url(route), model, route_api_key(route));
-    }
-    if (route_provider(route) == PROV_OLLAMA) { return _provider_url(route_base_url(route), "/v1/chat/completions"); }
-    return _provider_url(route_base_url(route), _provider_path(route));
-}
-
-# How a remote stream went (_remote_stream_run).
-enum StreamEnd {
-    STREAM_NONE  = 0;     # there was none: refused, or never answered
-    STREAM_WHOLE = 1;
-    STREAM_CUT   = 2;     # some of it came
-}
-
-# Ask a remote provider for a stream and relay it to the client (_remote_stream_cb, with its ctx). It is whole, however
-# the connection was closed, when the provider said how it finished or the callback stopped it: at [DONE], at the
-# provider's own error, or because the client left. One that ends without a word of its end is cut even where HTTP
-# ended it, which a proxy does for a server behind it that died. Returns a STREAM_*.
-fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx) {
-    var sbody = _remote_stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
-    var surl = _remote_stream_url(route, model);
-    var hdrs = _provider_headers(route);
-    # 2.9.3: in this thread's scratch arena (provider.cyr _remote_arena). Through 2.9.2 every remote
-    # stream kept ~6.4 MB resident on the never-freeing heap (measured: 16 → 592 MB over 90 streams).
-    # The callback copies what it keeps (text, tool fields, usage) out of sandhi's event buffers, and
-    # sres is read here, before a later remote call resets the arena.
-    var sres = sandhi_http_stream_opts_a(_remote_arena(), surl, "POST", hdrs, sbody, strlen(sbody),
-      &_remote_stream_cb, ctx, _remote_stream_opts(route));
-    if (outcome_finish(load64(ctx + 32)) != FIN_NONE || sandhi_stream_stopped(sres) == 1) { return STREAM_WHOLE; }
-    if (sandhi_stream_events(sres) > 0) { return STREAM_CUT; }
-    return STREAM_NONE;
-}
-
 # 2.8.0: charge one stream, by the provider's own counts or an estimate (outcome_charge): the pool, which gives back
 # the `reserved` it held, the cost record, and /metrics unless provider_forward has `counted` it there. Returns the cost
 # in micro-USD. Takes _chat_lock: the cost records and the pool are shared with every worker (2.7.1 called cost_record
@@ -1785,6 +1541,37 @@ fn _stream_meter(route, model, bpool, est_tokens, st, gen, served) {
       outcome_cwrite(st), cost, provider_name(route_provider(route)));
 }
 
+# A stream that broke off in the middle of the answer, told to the client and the log. 2.13.1 on a remote route and
+# 2.13.2 on a local one: before, it ended as a clean "stop" with nothing in the log.
+fn _stream_was_cut(cfd, model) {
+    _sse_error_chunk(cfd, model, 0, "the provider's stream was cut before the answer ended");
+    hlog_error("chat stream: the provider's stream was cut before the answer ended");
+    return 0;
+}
+
+# A stream that no provider answered. 2.6.5: nothing will be sent after this but the stop frame, so this is the last
+# chance to say why — otherwise the client receives a clean, empty, successful completion and blames the model.
+# 2.13.2: on a local route too; and a client that left is no failure of the provider's.
+fn _stream_unserved(cfd, route, model) {
+    if (client_gone() == 1) {
+        hlog_info("chat stream: the client left before the provider answered");
+        return 0;
+    }
+    var status = provider_last_error_status();
+    var msg = provider_last_error_msg();
+    if (status == 0) { msg = "the provider could not be reached"; }
+    _sse_error_chunk(cfd, model, status, msg);
+    hlog_error("chat stream: no content produced; reporting upstream error to the client");
+    var prov = provider_name(route_provider(route));
+    if (_audit_chain != 0) {
+        mutex_lock(_chat_lock);
+        audit_record(_audit_chain, "inference.error", "error", "streaming inference failed", prov, model);
+        mutex_unlock(_chat_lock);
+    }
+    event_inference_failed(prov, model, "upstream error");
+    return 0;
+}
+
 # Streaming handler: proxy NDJSON/SSE from backend to client
 fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, bpool, est_tokens) {
     # 2.7.0: one id and created time for every chunk of this stream.
@@ -1826,15 +1613,17 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         http_sse_begin(cfd);
         var ctxb[REMOTE_CTX];
         var ctx = &ctxb;
-        store64(ctx, cfd);            # keep the client fd FIRST: http_sse_idle_keepalive reads ctx[0] (2.9.2)
+        store64(ctx, cfd);            # relay.cyr has the layout
         store64(ctx + 8, model);
         store64(ctx + 16, route_provider(route));
         store64(ctx + 24, SENT_NONE);
         store64(ctx + 32, oc);        # 2.8.0: the stream's outcome state
+        store64(ctx + 40, 0);
         var end = _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
         # Ask again, buffered, but only when none of the answer has gone out, or it would be in the reply twice. Its
-        # thinking may have (2.13.1): a buffered answer has none, so nothing is there twice, and a model that thinks is
-        # mostly thinking when a line is cut. The request that was cut is charged for what it had come to by then.
+        # thinking may have (2.13.1): the buffered answer's is left out then, so nothing is there twice, and a model
+        # that thinks is mostly thinking when a line is cut. The request that was cut is charged for what it had come to
+        # by then.
         # 2.13.1: sandhi leaves the body of a refusal unread, so the buffered request is also where hoosh learns what
         # was refused. When that is a setting it now has right (FWD_AGAIN), the request goes again as the stream the
         # client asked for, unless it has read some thinking, which a second stream would have again.
@@ -1842,7 +1631,8 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         var again = 0;
         var tries[8];
         store64(&tries, 0);
-        while (end != STREAM_WHOLE && load64(ctx + 24) != SENT_ANSWER && again <= FWD_AGAIN_MAX) {
+        while ((end == STREAM_NONE || end == STREAM_CUT) && load64(ctx + 24) != SENT_ANSWER
+          && again <= FWD_AGAIN_MAX) {
             if (end == STREAM_CUT) {
                 _stream_charge(route, model, bpool, 0, oc, gen, 0);
                 end = STREAM_NONE;
@@ -1860,46 +1650,32 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         }
         var served = SERVED_STREAM;
         if (end != STREAM_WHOLE) {
-            if (load64(ctx + 24) == SENT_ANSWER) {
-                # 2.13.1: cut in the middle of the answer, which ended as a clean "stop" with nothing in the log.
-                _sse_error_chunk(cfd, model, 0, "the provider's stream was cut before the answer ended");
-                hlog_error("chat stream: the provider's stream was cut before the answer ended");
-            } else {
-                if (rresult != 0) {
-                    served = SERVED_BUFFERED;
-                    var rtext = load64(rresult);
-                    if (strlen(rtext) > 0) {
-                        _sse_chunk(cfd, model, rtext, strlen(rtext));
-                    }
-                    var rtc = load64(rresult + 32);
-                    if (rtc != 0) {
-                        _sse_tool_chunk(cfd, model, rtc);
-                        outcome_note_tools(oc);
-                    }
-                    # 2.8.0: the buffered answer's own counts and finish reason stand for the stream's.
-                    store64(oc + OC_PTOK, load64(rresult + 16));
-                    store64(oc + OC_CTOK, load64(rresult + 24));
-                    memcpy(oc + OC_CREAD, rresult + 48, 24);
-                    if (load64(rresult + 40) != FIN_NONE) { store64(oc + OC_FINISH, load64(rresult + 40)); }
-                } else {
-                    served = SERVED_NONE;
-                    # 2.6.5: the stream failed AND the buffered fallback failed. Nothing will be sent
-                    # after this but the stop frame, so this is the last chance to say why — otherwise
-                    # the client receives a clean, empty, successful completion and blames the model.
-                    var estatus = provider_last_error_status();
-                    var emsg = provider_last_error_msg();
-                    if (estatus == 0) { emsg = "the provider could not be reached"; }
-                    _sse_error_chunk(cfd, model, estatus, emsg);
-                    hlog_error("chat stream: no content produced; reporting upstream error to the client");
-                    if (_audit_chain != 0) {
-                        mutex_lock(_chat_lock);
-                        audit_record(_audit_chain, "inference.error", "error",
-                          "streaming inference failed (remote)",
-                          provider_name(route_provider(route)), model);
-                        mutex_unlock(_chat_lock);
-                    }
-                    event_inference_failed(provider_name(route_provider(route)), model, "upstream error");
+            if (end == STREAM_CUT && load64(ctx + 24) == SENT_ANSWER) {
+                _stream_was_cut(cfd, model);
+            } elif (rresult != 0) {
+                served = SERVED_BUFFERED;
+                var rtext = load64(rresult);
+                # 2.13.2: its thinking too, unless the client has had some from the stream that was cut
+                var rthink = load64(rresult + 8);
+                if (rthink != 0 && load64(ctx + 24) == SENT_NONE) {
+                    _sse_reasoning_chunk(cfd, model, rthink, strlen(rthink));
                 }
+                if (strlen(rtext) > 0) {
+                    _sse_chunk(cfd, model, rtext, strlen(rtext));
+                }
+                var rtc = load64(rresult + 32);
+                if (rtc != 0) {
+                    _sse_tool_chunk(cfd, model, rtc);
+                    outcome_note_tools(oc);
+                }
+                # 2.8.0: the buffered answer's own counts and finish reason stand for the stream's.
+                store64(oc + OC_PTOK, load64(rresult + 16));
+                store64(oc + OC_CTOK, load64(rresult + 24));
+                memcpy(oc + OC_CREAD, rresult + 48, 24);
+                if (load64(rresult + 40) != FIN_NONE) { store64(oc + OC_FINISH, load64(rresult + 40)); }
+            } else {
+                served = SERVED_NONE;
+                _stream_unserved(cfd, route, model);
             }
         }
         if (_audit_chain != 0) {
@@ -1915,123 +1691,24 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         return 0;
     }
 
+    # 2.13.2: the client's stream begins before the provider is asked, as a remote one's does. Through 2.13.1 the head
+    # waited for the provider's, so a client had nothing to read while a model loaded, and hoosh nothing to write that
+    # would have shown it the client was gone. A refusal, a 502 until then, now comes in the stream, as a remote one's.
+    http_sse_begin(cfd);
     # 2.6.1: forward the caller's tools here too. This branch used to drop them on the floor —
     # the remote branch above has always passed them to _remote_stream_body.
     var bfd = retry_forward_stream(
       _retry_cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
+    var lserved = SERVED_NONE;
     if (bfd < 0) {
-        _stream_meter(route, model, bpool, est_tokens, oc, gen, SERVED_NONE);   # 2.8.0: nothing served, nothing billed
-        # 2.10.2: what the provider said. This fixed string called a 404 unreachable; provider_err_client_msg says
-        # that only when nothing answered.
-        return http_error(cfd, "502", "Bad Gateway", provider_err_client_msg());
-    }
-    # 2.10.0: the line and read buffers are this thread's stream scratch (http_client.cyr), not 68 KiB a stream.
-    var sscr = stream_scratch();
-    if (sscr == 0) {
+        _stream_unserved(cfd, route, model);
+    } else {
+        var lend = _local_stream_run(bfd, cfd, model, route_provider(route) == PROV_OLLAMA, oc);
         sys_close(bfd);
-        _stream_meter(route, model, bpool, est_tokens, oc, gen, SERVED_NONE);
-        return http_error(cfd, "503", "Service Unavailable", "stream buffer unavailable");
+        if (lend == STREAM_WHOLE || lend == STREAM_CUT) { lserved = SERVED_STREAM; }
+        if (lend == STREAM_CUT || lend == STREAM_NONE) { _stream_was_cut(cfd, model); }
     }
-
-    http_sse_begin(cfd);
-
-    # Read backend response line by line
-    var lbuf = sscr + SS_LINE;
-    var lcap = SS_SIZE - SS_LINE - 1;
-    var lpos = 0;
-    var is_ollama = (route_provider(route) == PROV_OLLAMA);
-
-    var rbuf = sscr + SS_READ;
-    var done = 0;
-    var tsp[16];       # 2.10.3: a token's span in the line (outcome.cyr stream_text_*), read with no copy
-    var ksp[16];       # 2.13.1: and its thinking's
-    # 2.7.0: SSE keep-alive. rust-old sent a comment every 15 s of silence, which
-    # keeps a proxy's idle timeout (nginx and most load balancers: 60 s) from
-    # cutting a stream while a model loads or thinks before its first token. The
-    # backend read now times out every SSE_KEEPALIVE_S; each timeout sends a
-    # comment line, which SSE clients ignore, and the silences are summed so the
-    # stream still ends after HTTP_IO_TIMEOUT_S with nothing from the backend.
-    sock_set_recv_timeout(bfd, SSE_KEEPALIVE_S, 0);
-    var idle_s = 0;
-    # 2.5.11: `done` is now also set when a chunk write fails, i.e. the client
-    # hung up. Before, hoosh drained the WHOLE upstream response into a closed
-    # socket — a worker and real provider tokens spent on a request that had
-    # already left, and something an unauthenticated caller could do in a loop.
-    while (done == 0) {
-        var n = sys_read(bfd, rbuf, 4096);
-        idle_s = sse_idle_next(idle_s, n);   # http_client.cyr (2.9.22): -1 ends the stream
-        if (idle_s < 0) { done = 1; break; }
-        if (n == 0 - EAGAIN) {
-            if (http_sse_comment(cfd, "keep-alive") < 0) { done = 1; }
-            continue;
-        }
-        var ri = 0;
-        while (ri < n) {
-            var ch = load8(rbuf + ri);
-            if (ch == 10) {
-                # Complete line in lbuf[0..lpos]
-                if (lpos > 0) {
-                    store8(lbuf + lpos, 0);
-                    if (is_ollama == 1) {
-                        outcome_feed_ollama(oc, lbuf, lpos);       # 2.8.0: the final line's counts + done_reason
-                        stream_text_ollama(req_arena(), lbuf, lpos, &ksp, &tsp);
-                        if (_sse_text_chunks(cfd, model, oc, &ksp, &tsp) < 0) { done = 1; }
-                        # 2.6.1: …and its tool calls. Reading only "content" meant a locally
-                        # streamed tool call was parsed off the wire and then thrown away, so
-                        # even once tools are forwarded (above) the caller would see an empty
-                        # reply instead of the call. Converted out of Ollama's native shape,
-                        # exactly as the non-streaming path does.
-                        var otc = _ollama_tool_calls(lbuf, lpos);
-                        if (otc != 0) {
-                            if (_sse_tool_pass(cfd, model, otc, oc) < 0) { done = 1; }
-                        }
-                    } else {
-                        # OpenAI SSE: lines start with "data: "
-                        if (lpos > 6) {
-                            if (memeq(lbuf, "data: ", 6) == 1) {
-                                var dptr = lbuf + 6;
-                                var dlen = lpos - 6;
-                                if (memeq(dptr, "[DONE]", 6) == 1) {
-                                    done = 1;
-                                } else {
-                                    outcome_feed_openai(oc, dptr, dlen);   # 2.8.0
-                                    stream_text_openai(req_arena(), dptr, dlen, &ksp, &tsp);
-                                    if (_sse_text_chunks(cfd, model, oc, &ksp, &tsp) < 0) { done = 1; }
-                                    # 2.6.1: a LOCAL OpenAI-compatible backend streams
-                                    # tool_call deltas in the same shape the remote branch
-                                    # already decodes; they were dropped here for the same
-                                    # reason Ollama's were.
-                                    var ltc = _extract_openai_tool_calls(dptr, dlen);
-                                    if (ltc != 0) {
-                                        if (_sse_tool_pass(cfd, model, ltc, oc) < 0) { done = 1; }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                lpos = 0;
-            } else {
-                if (ch != 13) {
-                    if (lpos == lcap && lcap + 1 < REMOTE_MAX_BYTES) {       # as long an event as a remote stream takes
-                        var longer = stream_line_grow(req_arena(), lbuf, lcap);
-                        if (longer != 0) {
-                            lbuf = longer;
-                            lcap = lcap * 2 + 1;
-                        }
-                    }
-                    if (lpos < lcap) {
-                        store8(lbuf + lpos, ch);
-                        lpos = lpos + 1;
-                    }
-                }
-            }
-            ri = ri + 1;
-        }
-    }
-
-    sys_close(bfd);
-    var luchunk = _stream_meter(route, model, bpool, est_tokens, oc, gen, SERVED_STREAM);
+    var luchunk = _stream_meter(route, model, bpool, est_tokens, oc, gen, lserved);
     _sse_stop(cfd, model, outcome_finish_final(outcome_finish(oc), outcome_tools(oc)), luchunk);
     if (_audit_chain != 0) {
         # _chat_lock: audit-chain append may race a background batch worker.
@@ -2153,8 +1830,13 @@ fn _embed_query_body(body_ptr, body_len) {
 # message and tool spans, since audit_record copies the model it keeps (ADR 013's fourth item). What the record
 # hands on is there or process memory (the route, the pool); so is a terminal descriptor (2.11.2: a refusal and a
 # cache hit, whose copy is made here under _chat_lock, since the cache recycles what it evicts).
-fn _chat_prep(body_ptr, body_len, is_stream) {
+#
+# 2.13.2: `req` is the body as _chat_open left it, its images set aside.
+fn _chat_prep(req, is_stream) {
     var a = req_arena();
+    var body_ptr = load64(req + CR_BODY);
+    var body_len = load64(req + CR_LEN);
+    var pics = images_count(load64(req + CR_IMAGES));
     splice_warn_begin();           # 2.12.4: a tool call sent as {} is logged once per request (provider.cyr)
     var out = alloc_via(a, 112);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
     store64(out, 0);
@@ -2279,7 +1961,7 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     var sem_vec = 0;
     var sem_n = 0;
     if (is_stream == 0) {
-        ckey = _cache_key_a(a, model_cstr, body_ptr, body_len);
+        ckey = _cache_key_a(a, model_cstr, body_ptr, body_len, req + CR_DIGESTS);
         # 2.11.2: a hit is copied into the arena here, under _chat_lock (chat_rehead_a): the cache recycles what it
         # evicts, so the answer written after the lock is released must not be the cache's own bytes.
         var cached = cache_get(_cache, ckey);
@@ -2301,7 +1983,9 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
         #
         # Skipping the embedding costs only a semantic-cache lookup for
         # confidential requests; the exact-key cache above still applies.
-        if (semantic_is_enabled() == 1 && dlp_level < CLASS_CONFIDENTIAL) {
+        #
+        # 2.13.2: nor is a request with images looked up by what it says: "what is this?" is the same of any picture.
+        if (semantic_is_enabled() == 1 && dlp_level < CLASS_CONFIDENTIAL && pics == 0) {
             var emb = _embed_query_body(body_ptr, body_len);
             if (emb != 0) {
                 sem_vec = load64(emb);
@@ -2367,7 +2051,7 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     if (body_len > 0) {
         est_prompt = estimate_tokens(body_ptr, body_len, chars_per_token_x10(route_provider(route)));
     }
-    est_tokens = est_tokens + est_prompt;
+    est_tokens = est_tokens + est_prompt + pics * IMAGE_TOKENS;      # 2.13.2: the images are not in the body
 
     # 2.5.0 extended thinking + 2.5.2 sampling, carried on the per-request prep
     # struct (out + 104) — hoosh is multi-threaded, so a global would race.
@@ -2377,11 +2061,25 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     gen_set_effort_name(gopts, load64(eff_word));        # 2.8.0: verbatim to OpenAI-compatible reasoning models
     gen_set_usage(gopts, catalog_req_include_usage(body_ptr, body_len));   # 2.8.0: the final usage chunk on a stream
     gen_set_cache(gopts, catalog_req_cache(body_ptr, body_len));           # 2.13.0: the provider's prompt cache
+    gen_set_images(gopts, load64(req + CR_IMAGES));                        # 2.13.2: put back in the provider's body
     store64(out + 104, gopts);
     # 2.12.5: what OpenAI's own endpoint takes of this model, before anything is reserved or sent.
     var tools = _extract_tools_a(a, body_ptr, body_len);
     var has_tools = 0;
     if (tools != 0 && vmsgs != 0) { has_tools = 1; }         # a bare prompt forwards none
+    var choice[16];
+    if (has_tools == 1 && _json_top_value(body_ptr, body_len, "\"tool_choice\"", 13, &choice) == 1) {
+        gen_set_tool_choice(gopts, load64(&choice), load64(&choice + 8));      # 2.13.2: read by nothing until then
+    }
+    # 2.13.2: an image this model or its provider cannot be sent is the client's error, said before anything is
+    # reserved.
+    if (vmsgs != 0) {
+        var blind = parts_refused(a, route, model_cstr, load64(vmsgs), load64(vmsgs + 8));
+        if (blind != 0) {
+            store64(out + 8, _resp_err("400", "Bad Request", blind, "invalid_request_error"));
+            return out;
+        }
+    }
     var no_tools = openai_shape(route, model_cstr, gopts, has_tools);
     if (no_tools != 0) {
         store64(out + 8, _resp_err("400", "Bad Request", no_tools, "invalid_request_error"));
@@ -2432,6 +2130,9 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
                 var derived = context_token_limit(load64(mmeta));
                 if (derived > 0) { token_limit = derived; }
             }
+            # 2.13.2: the images take their part of it, which the text cannot have; half is the text's whatever they
+            # are.
+            token_limit = token_limit - _least(pics * IMAGE_TOKENS, token_limit / 2);
             var compacted = compact_messages_a(a, msg_raw, msg_raw_len, token_limit, cpt_x10);
             msg_raw = load64(compacted);
             msg_raw_len = load64(compacted + 8);
@@ -2476,6 +2177,31 @@ fn _chat_prep(body_ptr, body_len, is_stream) {
     return out;
 }
 
+# ── a chat request, opened (2.13.2) ──
+# What can be done with the body before _chat_lock is taken: its images are set aside (images.cyr), so that nothing
+# under the lock reads megabytes of base64, and for a request the cache is asked about, each is hashed.
+const CR_BODY    = 0;      # the body without them, its length, and the table of them (0: none)
+const CR_LEN     = 8;
+const CR_IMAGES  = 16;
+const CR_DIGESTS = 24;     # a span
+const CR_SIZE    = 40;
+
+# Returns 1 when the client asked for a stream, and it `may` have one (a batch item is never one).
+fn _chat_open(body_ptr, body_len, may, req) {
+    var a = req_arena();
+    images_set_aside(a, body_ptr, body_len, req);
+    store64(req + CR_DIGESTS, 0);
+    store64(req + CR_DIGESTS + 8, 0);
+    if (may == 1 && _req_is_stream(load64(req + CR_BODY), load64(req + CR_LEN)) == 1) { return 1; }
+    images_digests(a, load64(req + CR_IMAGES), req + CR_DIGESTS);
+    return 0;
+}
+
+fn _least(x, y) {
+    if (x < y) { return x; }
+    return y;
+}
+
 # Global chat bookkeeping lock. Held by batch workers around the shared-state
 # sections (prep + assemble) so the network forward in between runs concurrently
 # — that overlap is the batching throughput win. Initialized in cmd_serve
@@ -2514,6 +2240,11 @@ fn _chat_assemble(prep, result) {
 
     if (result == 0) {
         if (bpool != 0) { pool_commit(bpool, est_tokens, 0); }
+        # 2.13.2: the provider did not fail, and nobody reads this answer.
+        if (client_gone() == 1) {
+            hlog_info("chat: the client left before the provider answered");
+            return _resp_err("499", "Client Closed Request", "the client left before the answer", "server_error");
+        }
         # 2.6.5: "unreachable" was wrong for the common case. A 400 or a 404 means the provider was
         # reached and REFUSED — a different problem with a different fix, and telling an operator their
         # backend is down when it answered instantly sends them to the wrong place.
@@ -2565,7 +2296,7 @@ fn _chat_assemble(prep, result) {
     # 2.10.3: the body and its descriptor are in the request arena (reqmem.cyr); handle_chat writes them before the
     # thread's next job, and _chat_produce copies a batch item's out.
     var a = req_arena();
-    var body = _chat_completion_body_a(a, model_cstr, resp_text, resp_ptok,
+    var body = _chat_completion_body_a(a, model_cstr, resp_text, load64(result + 8), resp_ptok,
       resp_ctok, resp_cread, resp_cwrite, resp_tool_calls, resp_cost_micro, provider_name(route_prov),
       load64(result + 40));
     var body_cstr = str_data(body);
@@ -2594,8 +2325,10 @@ fn _chat_finish(prep) {
 # 2.10.3: the answer is read after this thread's next job has reset its request arena (the sync barrier steals jobs,
 # GET /v1/batch/{id} reads an async one later), so it is copied out: ADR 013's boundary for batch results.
 fn _chat_produce(body_ptr, body_len) {
+    var req[CR_SIZE];
+    _chat_open(body_ptr, body_len, 0, &req);
     mutex_lock(_chat_lock);
-    var prep = _chat_prep(body_ptr, body_len, 0);
+    var prep = _chat_prep(&req, 0);
     var kind = load64(prep);
     mutex_unlock(_chat_lock);
     if (kind == 0) { return _resp_keep(load64(prep + 8)); }
@@ -2614,9 +2347,11 @@ fn _chat_produce(body_ptr, body_len) {
 # concurrently. The network forward / SSE stream runs unlocked. Uncontended when
 # no batch is in flight.
 fn handle_chat(cfd, body_ptr, body_len) {
-    var is_stream = _req_is_stream(body_ptr, body_len);
+    client_watch(cfd);         # 2.13.2: a client that leaves lets go of this worker (clientwatch.cyr)
+    var req[CR_SIZE];
+    var is_stream = _chat_open(body_ptr, body_len, 1, &req);
     mutex_lock(_chat_lock);
-    var prep = _chat_prep(body_ptr, body_len, is_stream);
+    var prep = _chat_prep(&req, is_stream);
     var kind = load64(prep);
     mutex_unlock(_chat_lock);
     if (kind == 0) {

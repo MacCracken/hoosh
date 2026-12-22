@@ -1,7 +1,12 @@
-# selah's vision OCR: image content parts reach only OpenAI-shaped providers, and a screenshot outgrows the 1 MiB body cap — open
+# selah's vision OCR: image content parts reach only OpenAI-shaped providers, and a screenshot outgrows the 1 MiB body cap — RESOLVED
 
-**Status:** 🟡 **OPEN** — verified by reading hoosh 2.12.3 on 2026-11-14. Not run against live providers.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — images*).
+An `image_url` part with a `data:` url goes to Anthropic, Gemini and Ollama in their own shapes. A request body may be 8 MiB, and
+`[server] max_body_bytes` changes that; a larger one is a 413 that says so. An `https:` url on Gemini or Ollama, and an image for a
+model known to have no vision, are 400s that say why. `scripts/wire-smoke.py`'s `vision` run checks the bytes each provider gets, up to
+several megabytes. **Not run on a real provider.** Most full-screen screenshots fit without scaling them down. The design is
+[ADR 019](../../../decisions/019-images-are-set-aside-while-a-request-is-read.md).
+**Placement:** 2.13.2.
 **Discovered:** 2026-11-14, planning the selah Rust → Cyrius port (`selah/docs/development/selah-port-plan.md`,
 decision D2).
 **Reporter:** selah (Rust 0.29.x → Cyrius 1.0.0 port).

@@ -7,7 +7,7 @@
 - **Type**: Single-binary Cyrius project (server, port 8088)
 - **License**: GPL-3.0-only
 - **Toolchain**: Cyrius (pinned in `cyrius.cyml`, currently 6.7.24)
-- **Version**: SemVer 2.13.1 stable
+- **Version**: SemVer 2.13.2 stable
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
 - **Standards**: [First-Party Standards](https://github.com/MacCracken/agnosticos/blob/main/docs/development/applications/first-party-standards.md)
@@ -23,6 +23,10 @@ ai-hwaccel (power `/v1/hardware/cost` + `/compatible-models`). Re-sync them when
 bumping the ai-hwaccel tag. `models.json` MUST be a **top-level JSON array** —
 ai-hwaccel's `load_models` only parses the first object from a `{"models":[…]}`
 wrapper (guarded by the `hardware_data_files` test).
+
+**Client bundle**: `dist/hoosh-client.cyr` (2.13.2, ADR 021) is made from `src/client/client.cyr` by `cyrius distlib client`,
+carries VERSION, and is committed; CI fails on a stale one. Every `[deps.X]` in `cyrius.cyml` is `optional = true` and named in
+the `gateway` feature, or a consumer of the client would be given it too.
 
 ## Development Process
 
@@ -74,6 +78,9 @@ wrapper (guarded by the `hardware_data_files` test).
   released. Measure with a `-D HOOSH_ALLOC_PROBE` build and `scripts/memory-growth.py` (`--chunks N` for streams;
   `--cache-max`, `--hits`, `--audit`, `--otlp`, `--provider` for the keepers and provider shapes).
 - **Vec arena over HashMap** — when indices are known, direct access beats hashing.
+- **Read a client's message through `turns.cyr`** (2.13.2), not by searching for a key: a "content" inside a tool call's
+  arguments is not the message's. **Read a provider's socket through `upstream_read`** (`clientwatch.cyr`, ADR 018), or a client
+  that leaves holds its worker.
 - **Do not panic in library code** — return error codes / `Result`; reserve fatal exits for `main`.
 
 ## DO NOT

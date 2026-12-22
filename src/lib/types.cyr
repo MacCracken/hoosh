@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "2.13.1";
+var HOOSH_VERSION = "2.13.2";
 
 # ================================================================
 # Error types
@@ -205,10 +205,13 @@ enum Strategy {
 #   +48 fixes       GEN_FIX_* bits (2.12.5): what this request's OpenAI-shaped body has to say differently
 #   +56 cache       GEN_CACHE_*: the client asked for its prompt to be cached, and for how long (2.13.0)
 #   +64 temp asked, +72 top_p asked: as at +16 and +24, and never changed (2.13.1)
+#   +80 tool_choice, its raw JSON value, and +88 its length; 0 when the client sent none, or no tools (2.13.2)
+#   +96 images     the request's images, set aside (images.cyr), or 0 (2.13.2)
 #
 # Cyrius carries no floats here, so the fractional params are scaled ints and
 # re-rendered by _sb_add_milli on the way out.
 var GEN_UNSET = 0 - 1;
+const GEN_SIZE = 104;
 
 # Set from what OpenAI's own endpoint takes (provider.cyr openai_shape), or from a refusal that said so
 # (openai_refusal_fix). Per request, as every option here.
@@ -231,7 +234,7 @@ fn genopts_new(effort, max_tokens, temp_milli, top_p_milli) {
 
 # 2.10.3: in `a`, the request arena on the chat path (reqmem.cyr). A request's options live as long as its job.
 fn genopts_new_a(a, effort, max_tokens, temp_milli, top_p_milli) {
-    var g = alloc_via(a, 80);
+    var g = alloc_via(a, GEN_SIZE);
     if (g == 0) { return 0; }
     store64(g, effort);
     store64(g + 8, max_tokens);
@@ -243,6 +246,9 @@ fn genopts_new_a(a, effort, max_tokens, temp_milli, top_p_milli) {
     store64(g + 56, GEN_CACHE_OFF);
     store64(g + 64, temp_milli);
     store64(g + 72, top_p_milli);
+    store64(g + 80, 0);
+    store64(g + 88, 0);
+    store64(g + 96, 0);
     return g;
 }
 
@@ -255,6 +261,27 @@ fn gen_has_fix(g, bit) {
     if (g == 0) { return 0; }
     if ((load64(g + 48) & bit) != 0) { return 1; }
     return 0;
+}
+
+fn gen_set_tool_choice(g, p, n) {
+    if (g == 0) { return 0; }
+    store64(g + 80, p);
+    store64(g + 88, n);
+    return 0;
+}
+fn gen_set_images(g, imgs) { if (g != 0) { store64(g + 96, imgs); } return 0; }
+
+fn gen_tool_choice(g) {
+    if (g == 0) { return 0; }
+    return load64(g + 80);
+}
+fn gen_tool_choice_len(g) {
+    if (g == 0) { return 0; }
+    return load64(g + 88);
+}
+fn gen_images(g) {
+    if (g == 0) { return 0; }
+    return load64(g + 96);
 }
 
 fn gen_effort_name(g) {

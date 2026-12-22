@@ -64,7 +64,7 @@ jobs:
         # stdout by design. Same shape daimon and kavach use.
         run: |
           drift=0
-          for f in src/main.cyr src/lib/*.cyr tests/*.tcyr tests/*.bcyr; do
+          for f in src/main.cyr src/lib/*.cyr src/client/*.cyr docs/examples/*.cyr tests/*.tcyr tests/*.bcyr; do
             [ -f "$f" ] || continue
             if ! cyrius fmt "$f" --check > /dev/null 2>&1; then
               echo "needs fmt: $f"
@@ -80,7 +80,7 @@ jobs:
         # Hard gate: any `warn` line fails the build.
         run: |
           fail=0
-          for f in src/main.cyr src/lib/*.cyr; do
+          for f in src/main.cyr src/lib/*.cyr src/client/*.cyr docs/examples/*.cyr; do
             [ -f "$f" ] || continue
             out=$(cyrius lint "$f" 2>&1 || true)
             echo "$out" | grep -qE '^[[:space:]]*warn ' && { echo "lint: warnings in $f"; echo "$out"; fail=1; }
@@ -98,6 +98,16 @@ jobs:
           CYRIUS_DCE=1 cyrius build src/main.cyr build/hoosh
           echo "hoosh: $(wc -c < build/hoosh) bytes"
 
+      - name: Client bundle
+        # 2.13.2: dist/hoosh-client.cyr is what a consumer's `[deps.hoosh]` gets, so the committed one must be what
+        # src/client makes at this VERSION. The example is built for the wire smoke's `client` run.
+        run: |
+          cyrius distlib client
+          git diff --exit-code -- dist/ || {
+            echo "::error::dist/ is stale: run 'cyrius distlib client' and commit it"; exit 1; }
+          test -z "$(git status --porcelain -- dist/)" || { echo "::error::dist/ has files that are not committed"; exit 1; }
+          cyrius build docs/examples/tool-loop.cyr build/tool-loop
+
       - name: Verify ELF
         run: xxd -l 4 build/hoosh | grep -q "7f45 4c46"
 
@@ -112,7 +122,8 @@ jobs:
         # 2.10.2: what a strict client reads off a real gateway at stub providers: every provider refusal and error
         # path is JSON, the catalog's tier, tools and kind, the held body under reloads. handlers.cyr reads main.cyr's
         # globals, so the unit tests cannot reach a whole request.
-        timeout-minutes: 3
+        # 2.13.2: all of it takes about a minute on the development machine, half of that waiting for clients to leave.
+        timeout-minutes: 5
         run: python3 scripts/wire-smoke.py build/hoosh
 
       - name: Test suite
@@ -120,7 +131,9 @@ jobs:
         # embedding parser's no-progress guard and exponent clamp: their tests loop forever without them),
         # and a job's default timeout is 6 hours. Fail in minutes instead.
         timeout-minutes: 5
-        run: cyrius test tests/hoosh.tcyr
+        run: |
+          cyrius test tests/hoosh.tcyr
+          cyrius test tests/client.tcyr
 
       - name: Dependency policy
         # CLAUDE.md lists `cyrius deny` in the cleanliness check, but CI never

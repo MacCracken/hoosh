@@ -1,7 +1,11 @@
-# `reasoning_content` on the way back in: some providers require it, some refuse it, and hoosh passes it to both — open
+# `reasoning_content` on the way back in: some providers require it, some refuse it, and hoosh passes it to both — RESOLVED
 
-**Status:** 🟡 **OPEN** — run against 2.13.1 on 2026-12-22 with stubs that keep each provider's published rule. No real provider.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — thinking on the way back in*).
+Both points are in. A buffered reply has `message.reasoning_content`, and the field a client sends back goes to each provider in the
+form proposed here; it is also left out for OpenAI's own endpoint, and for a Mistral model that `[[models]]` says does not reason.
+`scripts/wire-smoke.py`'s `replay` run has stubs that refuse by each provider's rule. **Not run on a real provider.** thoth can send
+the thinking always. Anthropic's signed blocks are on the roadmap.
+**Placement:** 2.13.2.
 **Discovered:** 2026-12-22, in thoth 0.63.1.
 **Severity:** Medium. thoth has a workaround for the hard failure.
 **Affects:** hoosh 2.13.1.

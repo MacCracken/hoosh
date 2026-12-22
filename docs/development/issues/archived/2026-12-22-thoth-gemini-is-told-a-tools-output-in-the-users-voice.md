@@ -1,8 +1,13 @@
-# Gemini is told a tool's output in the user's voice, and never that it called one — open
+# Gemini is told a tool's output in the user's voice, and never that it called one — RESOLVED
 
-**Status:** 🟡 **OPEN** — run against 2.13.1 on 2026-12-22 with a stub in Gemini's place. The roadmap has it as "Gemini gets no tool
-history", on demand. This is the demand.
-**Placement:** unpinned — backlog.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — a tool loop on Gemini*).
+Calls and results go as `functionCall` and `functionResponse`, paired by id and named, and a tool's words are never the user's.
+The thought signature goes to the client as `extra_content.google.thought_signature` on the call; hoosh keeps the last 1024 as well,
+so a client that does not send it back is served too. `max_tokens`, `temperature`, `top_p`, `reasoning_effort` and `tool_choice`
+reach Gemini. `scripts/wire-smoke.py`'s `gemini` run has the reproduction, against a stub that refuses by Google's rules. **Not run on
+the real API.** thoth should send a call's `extra_content` back with it where it can. The design is
+[ADR 020](../../../decisions/020-gemini-gets-its-tool-calls-back-signed.md).
+**Placement:** 2.13.2.
 **Discovered:** 2026-12-22, driving thoth 0.63.0 through 2.13.1.
 **Severity:** High. It is an injection path, not only a loss of quality.
 **Affects:** hoosh 2.13.1 and every version with the Gemini builder.

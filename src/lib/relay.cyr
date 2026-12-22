@@ -1,0 +1,365 @@
+# relay.cyr — a provider's stream on its way to the client: what each event says, as the client's own chunks.
+#
+# 2.13.2: from handlers.cyr, so the tests run it. The remote half reads sandhi's events over TLS, and the local half,
+# which was handle_chat_stream's own loop, reads a plaintext socket's lines. Both answer with a StreamEnd.
+
+# Stream one SSE chunk wrapping a content token (already escaped from the provider), one carrying an
+# extended-thinking delta (2.5.0) and one carrying tool_calls (passed through verbatim). 2.10.3: built in this
+# thread's chunk buffer (provider_err.cyr sse_delta_send), where each kept about 600 bytes on the heap per chunk.
+# Each propagates a dead peer, so the caller can stop pulling from the provider.
+fn _sse_chunk(cfd, model, content, content_len) {
+    return sse_content_send(cfd, model, content, content_len);
+}
+
+fn _sse_reasoning_chunk(cfd, model, content, content_len) {
+    return sse_reasoning_send(cfd, model, content, content_len);
+}
+
+fn _sse_tool_chunk(cfd, model, tool_calls) {
+    return sse_tool_send(cfd, model, tool_calls);
+}
+
+# _sse_error_chunk: send the upstream-error frame built by provider_err.cyr. The BODY lives there (and
+# is unit-tested there); this is only the send, which needs a socket.
+fn _sse_error_chunk(cfd, model, status, message) {
+    var d = upstream_error_sse_body(req_arena(), model, status, message);
+    return http_sse_event(cfd, d, strlen(d));
+}
+
+# Send the final SSE stop chunk. 2.8.0: with the finish reason the provider gave (outcome.cyr) — every stream
+# used to end "stop", so a reply cut at max_tokens, a call for tools and a classifier refusal all read as a clean
+# finish — and, before [DONE], the usage chunk when the client asked for one (stream_options.include_usage).
+# `usage` is 0 for none, else the chunk's Str (outcome_usage_chunk).
+fn _sse_stop(cfd, model, finish, usage) {
+    var s = outcome_stop_chunk_a(req_arena(), model, finish);    # 2.10.3: the request arena, and no copy
+    http_sse_event(cfd, str_data(s), str_len(s));
+    if (usage != 0) { http_sse_event(cfd, str_data(usage), str_len(usage)); }
+    http_sse_done(cfd);
+    return 0;
+}
+
+# SSE event callback for incremental remote streaming (sandhi_http_stream
+# contract: return nonzero to continue, 0 to stop). ctx layout, REMOTE_CTX bytes:
+#   +0 cfd   +8 model   +16 provider   +24 what of the reply has gone out, SENT_*   +32 the stream's outcome
+#   (outcome.cyr, 2.8.0)   +40 Gemini's tool calls sent so far (2.13.2)
+const REMOTE_CTX = 48;
+enum RemoteSent {
+    SENT_NONE    = 0;
+    SENT_THOUGHT = 1;     # only thinking (2.13.1)
+    SENT_ANSWER  = 2;     # text or a tool call
+}
+# Each event's data is the provider's SSE payload; the per-provider extractor
+# (already used on the non-streaming path) pulls the delta text out of it.
+# Convert an Anthropic streaming event into an OpenAI tool_call delta and emit
+# it. `content_block_start` (tool_use) carries the id+name; `input_json_delta`
+# carries incremental `partial_json` argument fragments. Returns 1 if emitted, -1 once the client is gone.
+# 2.11.2 (ADR 013): this runs for every event of an Anthropic stream, so its records and the delta it writes are on
+# the stack, and its fields are appended in place. Through 2.11.1 each tool-call fragment kept a builder, two field
+# records, a copy of each field and the delta's copy on the heap. A delta past the stack buffer grows on the heap, as
+# any builder does, and leaks only that.
+fn _emit_anthropic_tool_delta(cfd, model, data, dlen, st) {
+    var is_start = _cmp_substr(data, dlen, "content_block_start", 19) >= 0;
+    var is_delta = _cmp_substr(data, dlen, "input_json_delta", 16) >= 0;
+    if (is_start == 0 && is_delta == 0) { return 0; }
+    var idx = _json_extract_int(data, dlen, "index", 5);
+    var hdr[SB_HDR];
+    var buf[512];
+    if (is_start == 1) {
+        if (_cmp_substr(data, dlen, "tool_use", 8) < 0) { return 0; }
+        var idb[16];
+        var nmb[16];
+        var idf = _json_obj_str_field_in(data, dlen, "id", 2, &idb);
+        var nmf = _json_obj_str_field_in(data, dlen, "name", 4, &nmb);
+        if (idf == 0 || nmf == 0) { return 0; }
+        outcome_tool_started(st, idx);             # 2.8.0: fragments for this index may now be forwarded
+        var sb = sb_on(&hdr, &buf, 512);
+        str_builder_add_cstr(sb, "[{\"index\":");
+        str_builder_add_int(sb, idx);
+        str_builder_add_cstr(sb, ",\"id\":\"");
+        sb_add_bytes(sb, load64(idf), load64(idf + 8));
+        str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+        sb_add_bytes(sb, load64(nmf), load64(nmf + 8));
+        str_builder_add_cstr(sb, "\",\"arguments\":\"\"}}]");
+        if (_sse_tool_chunk(cfd, model, sb_cstr(sb)) < 0) { return 0 - 1; }
+        return 1;
+    }
+    var pjb[16];
+    var pjf = _json_obj_str_field_in(data, dlen, "partial_json", 12, &pjb);
+    if (pjf == 0) { return 0; }
+    # 2.8.0: arguments for a block whose START was never forwarded belong to no call — see outcome.cyr's tool
+    # guard. Dropped and counted, never sent headerless.
+    if (outcome_tool_known(st, idx) == 0) {
+        outcome_note_orphan(st);
+        return 0;
+    }
+    var sb2 = sb_on(&hdr, &buf, 512);
+    str_builder_add_cstr(sb2, "[{\"index\":");
+    str_builder_add_int(sb2, idx);
+    str_builder_add_cstr(sb2, ",\"function\":{\"arguments\":\"");
+    # partial_json is already escaped to fit the event string — emit verbatim.
+    sb_add_bytes(sb2, load64(pjf), load64(pjf + 8));
+    str_builder_add_cstr(sb2, "\"}}]");
+    outcome_note_relayed(st, load64(pjf + 8));
+    if (_sse_tool_chunk(cfd, model, sb_cstr(sb2)) < 0) { return 0 - 1; }
+    return 1;
+}
+
+# An OpenAI-shaped tool_calls delta, passed through (`tc`, JSON). Returns 1, or -1 once the client is gone.
+fn _sse_tool_pass(cfd, model, tc, st) {
+    outcome_note_calls(st, tc);
+    if (_sse_tool_chunk(cfd, model, tc) < 0) { return 0 - 1; }
+    return 1;
+}
+
+# What one event says, as the client's chunks: the thinking first, then the text (spans, outcome.cyr). Returns 1 when
+# it had any text, 0 when it had none, and -1 once the client is gone.
+fn _sse_text_chunks(cfd, model, st, think, text) {
+    outcome_note_relayed(st, load64(think + 8) + load64(text + 8));
+    if (load64(think + 8) > 0) {
+        if (_sse_reasoning_chunk(cfd, model, load64(think), load64(think + 8)) < 0) { return 0 - 1; }
+    }
+    if (load64(text + 8) == 0) { return 0; }
+    if (_sse_chunk(cfd, model, load64(text), load64(text + 8)) < 0) { return 0 - 1; }
+    return 1;
+}
+
+fn _remote_stream_cb(ctx, ev) {
+    var data = sandhi_sse_event_data(ev);
+    if (data == 0) { return 1; }
+    var dlen = strlen(data);
+    if (dlen == 0) { return 1; }
+    var prov = load64(ctx + 16);
+    # OpenAI-compat terminates the stream with a literal `[DONE]` sentinel.
+    if (dlen == 6) {
+        if (memeq(data, "[DONE]", 6) == 1) { return 0; }
+    }
+    # ⚠ 2.6.5 — AN IN-STREAM ERROR EVENT WAS SILENTLY DROPPED. A provider that has already sent `200 OK`
+    # cannot change its status either, so it reports a mid-stream failure as an EVENT: Anthropic sends
+    # `event: error` with `{"type":"error","error":{"type":…,"message":…}}`, and OpenAI-compatible
+    # backends put a top-level `"error"` object in a data frame. This callback looked only for text,
+    # thinking and tool deltas, so such a frame extracted to empty everywhere and was skipped — the
+    # stream then ended normally and the client received a clean, successful, EMPTY completion.
+    #
+    # That is the same laundering the buffered path did, arriving by a different road, and it is the one
+    # that actually bit: measured live, a request the non-streaming path answered fine came back from the
+    # streaming path as `finish_reason:"stop"` with no content and NOTHING in hoosh's log. Forward it.
+    if (_sse_is_error_event(ev, data, dlen) == 1) {
+        var perr = _sse_error_message(data, dlen);
+        _sse_error_chunk(load64(ctx), load64(ctx + 8), 0, perr);
+        hlog_error(perr);
+        return 0;                                  # stop pulling: the provider is done talking
+    }
+    var st = load64(ctx + 32);                    # 2.8.0: finish reason, usage, tool guard (outcome.cyr)
+    if (prov == PROV_ANTHROPIC) { outcome_feed_anthropic(st, data, dlen); }
+    elif (prov == PROV_GOOGLE) { outcome_feed_gemini(st, data, dlen); }
+    else { outcome_feed_openai(st, data, dlen); }
+    # 2.10.3: each delta is read where it is in the event (jsonlite.cyr _json_str_span, outcome.cyr stream_text_openai),
+    # with no copy per event.
+    var tsp[16];
+    var ksp[16];
+    store64(&ksp + 8, 0);
+    if (prov == PROV_ANTHROPIC) {
+        # content_block_delta carries delta.text; other event types have no
+        # "text":"..." and extract to empty (skipped below).
+        _json_str_span(data, dlen, "text", 4, &tsp);
+        # 2.5.0 extended thinking: a thinking_delta -> emit a `reasoning_content` chunk (separate from the answer
+        # content so the client can fold it). Empty on text/signature/message events. Only sent when the request
+        # enabled thinking (budget_tokens), so this is inert for a normal turn.
+        _json_str_span(data, dlen, "thinking", 8, &ksp);
+    } elif (prov == PROV_GOOGLE) {
+        gemini_text(req_arena(), data, dlen, &ksp, &tsp);     # 2.13.2: every part, and which of them is thinking
+    } else {
+        stream_text_openai(req_arena(), data, dlen, &ksp, &tsp);
+    }
+    # 2.13.1: a chunk the client did not take stops the pull, as on a local stream; before, the provider was read, and
+    # paid, to its end. sandhi calls a stream stopped here a clean one, so nothing is asked again for that client.
+    var text = _sse_text_chunks(load64(ctx), load64(ctx + 8), st, &ksp, &tsp);
+    if (text < 0) { return 0; }
+    # Tool-call deltas, converted per provider to OpenAI tool_call delta chunks.
+    var tools = 0;
+    if (prov == PROV_ANTHROPIC) {
+        tools = _emit_anthropic_tool_delta(load64(ctx), load64(ctx + 8), data, dlen, st);
+    } else {
+        # Gemini streams complete functionCall parts: the non-stream converter, each as one delta. OpenAI-compat
+        # tool_call deltas pass straight through.
+        var tc = 0;
+        if (prov == PROV_GOOGLE) { tc = _gemini_tool_calls(data, dlen, ctx + 40); }
+        else { tc = _extract_openai_tool_calls(data, dlen); }
+        if (tc != 0) { tools = _sse_tool_pass(load64(ctx), load64(ctx + 8), tc, st); }
+    }
+    if (tools < 0) { return 0; }
+    if (text + tools > 0) { store64(ctx + 24, SENT_ANSWER); }
+    elif (load64(&ksp + 8) > 0 && load64(ctx + 24) == SENT_NONE) { store64(ctx + 24, SENT_THOUGHT); }
+    return 1;
+}
+
+# Build the streaming request body for a remote provider. Tools are forwarded on
+# all three families; their streaming tool deltas are converted in
+# _remote_stream_cb.
+fn _remote_stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
+    var prov = route_provider(route);
+    var body = 0;
+    if (prov == PROV_ANTHROPIC) {
+        body = _build_anthropic_body_x(req_arena(), model, msg_raw, msg_len, 1, tools_raw, tools_len, gen,
+          catalog_find_on(PROV_ANTHROPIC, route_base_url(route), model));
+    } elif (prov == PROV_GOOGLE) {
+        body = _build_gemini_body(model, msg_raw, msg_len, tools_raw, tools_len, gen);
+    } else {
+        # 2.10.3: in the request arena (reqmem.cyr); sandhi has sent it before the stream's first read. OpenAI's shape
+        # for Ollama too (_remote_stream_url).
+        body = _build_chat_body_raw_x(req_arena(), model, msg_raw, msg_len, tools_raw, tools_len, gen, 0, route, 1);
+    }
+    return images_put_back(req_arena(), body, gen_images(gen));      # 2.13.2 (images.cyr)
+}
+
+# Build the streaming request URL for a remote provider. 2.13.1: Ollama is asked on its OpenAI-shaped endpoint. The
+# relay reads server-sent events, and /api/chat streams lines of JSON, in which it found no event: the client got an
+# empty reply, or the answer to a second, buffered request.
+fn _remote_stream_url(route, model) {
+    if (route_provider(route) == PROV_GOOGLE) {
+        return _gemini_url_stream(route_base_url(route), model, route_api_key(route));
+    }
+    if (route_provider(route) == PROV_OLLAMA) { return _provider_url(route_base_url(route), "/v1/chat/completions"); }
+    return _provider_url(route_base_url(route), _provider_path(route));
+}
+
+# How a stream went (_remote_stream_run, _local_stream_run).
+enum StreamEnd {
+    STREAM_NONE  = 0;     # there was none: refused, or never answered
+    STREAM_WHOLE = 1;
+    STREAM_CUT   = 2;     # some of it came
+    STREAM_LEFT  = 3;     # none of it had come when the client left (2.13.2)
+}
+
+# Ask a remote provider for a stream and relay it to the client (_remote_stream_cb, with its ctx). It is whole, however
+# the connection was closed, when the provider said how it finished or the callback stopped it: at [DONE], at the
+# provider's own error, or because the client left. One that ends without a word of its end is cut even where HTTP
+# ended it, which a proxy does for a server behind it that died. Returns a STREAM_*.
+fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx) {
+    var sbody = _remote_stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
+    var surl = _remote_stream_url(route, model);
+    var hdrs = _provider_headers(route);
+    # 2.9.3: in this thread's scratch arena (provider.cyr _remote_arena). Through 2.9.2 every remote
+    # stream kept ~6.4 MB resident on the never-freeing heap (measured: 16 → 592 MB over 90 streams).
+    # The callback copies what it keeps (text, tool fields, usage) out of sandhi's event buffers, and
+    # sres is read here, before a later remote call resets the arena.
+    var sres = sandhi_http_stream_opts_a(_remote_arena(), surl, "POST", hdrs, sbody, strlen(sbody),
+      &_remote_stream_cb, ctx, _remote_stream_opts(route));
+    if (outcome_finish(load64(ctx + 32)) != FIN_NONE || sandhi_stream_stopped(sres) == 1) { return STREAM_WHOLE; }
+    return _stream_unfinished(sandhi_stream_events(sres) > 0);
+}
+
+# A stream that ended with no word of its end, and with `some` of it here or none. 2.13.2: a client that left ends its
+# stream (clientwatch.cyr), and then nothing was cut and nothing is asked again.
+fn _stream_unfinished(some) {
+    if (client_gone() == 1) {
+        if (some == 0) { return STREAM_LEFT; }
+        return STREAM_WHOLE;
+    }
+    if (some == 0) { return STREAM_NONE; }
+    return STREAM_CUT;
+}
+
+# ── a local provider's stream (plain http) ──
+
+# What a line of it was (_local_stream_line).
+enum LocalLine {
+    LINE_NOTHING = 0;     # a comment, an event's name, a blank
+    LINE_DATA    = 1;
+    LINE_LAST    = 2;     # nothing more is wanted: the reply's end, the provider's own error, or a client that left
+}
+
+# One line of a local provider's stream, p[0..n) with a NUL after it: Ollama's are JSON, the others' server-sent events.
+fn _local_stream_line(cfd, model, st, is_ollama, p, n) {
+    if (is_ollama == 0) {
+        if (n < 5 || memeq(p, "data:", 5) == 0) { return LINE_NOTHING; }
+        p = p + 5;
+        n = n - 5;
+        if (n > 0 && load8(p) == 32) {
+            p = p + 1;
+            n = n - 1;
+        }
+        if (n >= 6 && memeq(p, "[DONE]", 6) == 1) { return LINE_LAST; }
+    }
+    if (n == 0) { return LINE_NOTHING; }
+    # 2.13.2: the provider's own error, Ollama's {"error":"..."} among them. It was read for text, had none, and the
+    # reply ended as a whole one.
+    if (_sse_is_error_data(p, n) == 1) {
+        var said = _sse_error_message(p, n);
+        _sse_error_chunk(cfd, model, 0, said);
+        hlog_error(said);
+        return LINE_LAST;
+    }
+    var tsp[16];       # 2.10.3: a token's span in the line (outcome.cyr stream_text_*), read with no copy
+    var ksp[16];       # 2.13.1: and its thinking's
+    var last = 0;
+    var tc = 0;
+    if (is_ollama == 1) {
+        last = outcome_feed_ollama(st, p, n);          # 2.8.0: the final line's counts + done_reason
+        stream_text_ollama(req_arena(), p, n, &ksp, &tsp);
+        # 2.6.1: ...and its tool calls. Reading only "content" meant a locally streamed tool call was parsed off the
+        # wire and then thrown away. Converted out of Ollama's native shape, exactly as the non-streaming path does.
+        tc = _ollama_tool_calls(p, n);
+    } else {
+        outcome_feed_openai(st, p, n);                 # 2.8.0
+        stream_text_openai(req_arena(), p, n, &ksp, &tsp);
+        tc = _extract_openai_tool_calls(p, n);         # 2.6.1: the shape the remote relay already decodes
+    }
+    # 2.5.11: a chunk write that fails, i.e. a client that hung up, ends the stream. Before, hoosh drained the WHOLE
+    # upstream response into a closed socket: a worker and real provider tokens spent on a request that had already
+    # left, and something an unauthenticated caller could do in a loop.
+    if (_sse_text_chunks(cfd, model, st, &ksp, &tsp) < 0) { return LINE_LAST; }
+    if (tc != 0 && _sse_tool_pass(cfd, model, tc, st) < 0) { return LINE_LAST; }
+    if (last == 1) { return LINE_LAST; }
+    return LINE_DATA;
+}
+
+# Relay a local provider's stream from `bfd`, past its head, until it ends: a StreamEnd. upstream_read (clientwatch.cyr)
+# keeps the client's stream alive while the provider is silent, and ends this one after HTTP_IO_TIMEOUT_S of silence or
+# when the client has left. 2.13.2: a stream that ends with no finish reason, no [DONE] and no Ollama "done":true was
+# cut: a server that ran out of memory in the middle of an answer closes its connection as one that is done does. The
+# last line is read without its line break, which the end of a stream may leave out.
+fn _local_stream_run(bfd, cfd, model, is_ollama, st) {
+    var scr = stream_scratch();        # 2.10.0: the line and read buffers are this thread's (http_client.cyr)
+    if (scr == 0) { return STREAM_NONE; }
+    var rbuf = scr + SS_READ;
+    var line = scr + SS_LINE;
+    var cap = SS_SIZE - SS_LINE - 1;
+    var len = 0;
+    var some = 0;
+    var open = 1;
+    while (open == 1) {
+        var n = upstream_read(bfd, rbuf, SS_LINE - SS_READ);
+        if (n <= 0) {
+            open = 0;
+            store8(rbuf, 10);
+            n = 1;
+        }
+        var i = 0;
+        while (i < n) {
+            var ch = load8(rbuf + i);
+            if (ch == 10) {
+                store8(line + len, 0);
+                var what = _local_stream_line(cfd, model, st, is_ollama, line, len);
+                if (what == LINE_LAST) { return STREAM_WHOLE; }
+                if (what == LINE_DATA) { some = 1; }
+                len = 0;
+            } elif (ch != 13) {
+                if (len == cap && cap + 1 < REMOTE_MAX_BYTES) {       # as long an event as a remote stream takes
+                    var longer = stream_line_grow(req_arena(), line, cap);
+                    if (longer != 0) {
+                        line = longer;
+                        cap = cap * 2 + 1;
+                    }
+                }
+                if (len < cap) {
+                    store8(line + len, ch);
+                    len = len + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (outcome_finish(st) != FIN_NONE) { return STREAM_WHOLE; }
+    return _stream_unfinished(some);
+}

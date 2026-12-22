@@ -452,7 +452,8 @@ fn catalog_parse_openai(a, body, len, out, filter) {
             var arch = bayan_json_v_obj_get_by_cstr(m, "architecture");
             if (arch != 0) {
                 var mods = bayan_json_v_obj_get_by_cstr(arch, "input_modalities");
-                store64(e + CAT_E_VISION, _cat_arr_has(mods, "image"));
+                # 2.13.2: a listing with no input_modalities says nothing of images, where it was read as "none"
+                if (mods != 0) { store64(e + CAT_E_VISION, _cat_arr_has(mods, "image")); }
             }
             vec_push(out, e);
         }
@@ -1097,6 +1098,15 @@ fn catalog_claude_version(model) {
         }
         i = i + 1;
     }
+    return 0;
+}
+
+# 1 for a Claude that refuses a tool_choice of "any" or of one tool (2.13.2; platform.claude.com, "Tool use", read
+# 2026-12-22): Fable and Mythos from 5, Opus and Sonnet from 5.5.
+fn catalog_claude_free_choice(model) {
+    var v = catalog_claude_version(model);
+    if (_cat_has(model, "fable") == 1 || _cat_has(model, "mythos") == 1) { return v >= 500; }
+    if (_cat_has(model, "opus") == 1 || _cat_has(model, "sonnet") == 1) { return v >= 505; }
     return 0;
 }
 

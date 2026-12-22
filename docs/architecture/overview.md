@@ -92,9 +92,15 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `types.cyr` | Provider enum (`PROV_*`), `provider_name`, error codes, `HOOSH_VERSION` |
 | `router.cyr` / `route.cyr` | Provider selection (4 strategies) over the routes that serve text (2.12.2: a second array, so a speech route costs text selection nothing), speech selection (`router_select_speech`), the first enabled route of a provider type (2.9.21) + route records |
 | `jsonlite.cyr` | Byte-level JSON field readers (2.6.5): value position, string/int extraction, object and span ends, raw values, JSON escaping (2.9.22 gathered the last three here); one object's own members, whatever is nested in them (2.13.1) |
+| `turns.cyr` | One message of a client's, read once: its role, content parts, tool calls, thinking and the call it answers (2.13.2). Every provider's body is built from these; the writers for Ollama and OpenAI-shaped providers, which name each one's thinking gets (`thinking_in`), and `tool_choice` |
+| `images.cyr` | A request's images, set aside while it is read and put back in the finished body, their digests for the cache key, and what cannot be sent to a route (2.13.2, [ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md)) |
+| `gemini.cyr` | Google's shape, both ways: contents, `functionCall` / `functionResponse`, `generationConfig`, `toolConfig`, and its answer read back (2.13.2, most of it new) |
+| `toolsig.cyr` | The thought signatures of the last 1024 Gemini tool calls, for a client that does not send them back (2.13.2, [ADR 020](../decisions/020-gemini-gets-its-tool-calls-back-signed.md)) |
+| `clientwatch.cyr` | The client a thread is answering, looked at each second while a provider is silent; every read of a provider's socket, TLS's included, goes through its `upstream_read` (2.13.2, [ADR 018](../decisions/018-a-client-is-watched-while-a-provider-is-silent.md)) |
+| `relay.cyr` | A provider's stream on its way to the client, remote and local, and how it ended (2.13.2 split from `handlers.cyr`) |
 | `jsonsplice.cyr` | Client JSON that goes into a provider's body as JSON, checked first (2.12.4): `json_object_strict` (one whole RFC 8259 object, one pass, no allocation, no recursion), and the splice of a tool call's `arguments` string or of an object, `{}` when it is not one |
-| `provider.cyr` | Forward to backends (local raw socket / remote sandhi), request shaping (Anthropic/Gemini) + response extraction + tool-call surfacing; Ollama's embeddings answer as OpenAI's list (2.9.22) |
-| `http_client.cyr` / `http_server.cyr` | Raw HTTP request/response, header building; per-thread scratch blocks for local responses and local streams (2.10.0); a local stream's keep-alive step (`sse_idle_next`, 2.9.22); the error envelope's writers and the deferred response descriptor (`_resp_*`, 2.10.2), and a response head on the stack |
+| `provider.cyr` | Forward to backends (local raw socket / remote sandhi), request shaping (Anthropic; Gemini's is `gemini.cyr` since 2.13.2) + response extraction + tool-call surfacing; Ollama's embeddings answer as OpenAI's list (2.9.22) |
+| `http_client.cyr` / `http_server.cyr` | Raw HTTP request/response, header building; per-thread scratch blocks for local responses and local streams (2.10.0); the request body's limit and `Expect: 100-continue` (2.13.2); the error envelope's writers and the deferred response descriptor (`_resp_*`, 2.10.2), and a response head on the stack |
 | `handlers.cyr` | Request handlers — chat (`_chat_prep`/`_chat_forward`/`_chat_assemble`), streaming, speech (2.12.2), health, models, tokens, cost, metrics |
 | `models.cyr` | The model listings (2.9.22 split from `handlers.cyr`): `/v1/models`' body (`models_list_json_a`), one entry per id, a local backend's own list, the catalog and table fallbacks, `_cat_literal`; since 2.10.2 `/v1/models/catalog`'s body too, built once per change and held (`models_catalog_body`, [ADR 013](../decisions/013-request-memory.md)) |
 | `reqparse.cyr` | Pure request helpers (2.9.16/17 splits): body fields, the cache key and warming body, the hardware inputs, `/v1/batch`'s body, the POST-only path list (2.9.21, from `main.cyr`), `add_devices`' sizes (2.9.22) |
@@ -132,6 +138,9 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `health.cyr` | Background provider probing + per-route circuit breaker; `router_select` routes around unhealthy backends; `/v1/health`'s verdict and body (2.9.21) |
 | `auth.cyr` | Bearer-token auth (constant-time) |
 | `logging.cyr` | Structured operational logging (sakshi) + the coarse clock ticker (`hoosh_now_ms`) |
+
+`src/client/client.cyr` — the client bundle's source (2.13.2, [ADR 021](../decisions/021-a-client-bundle-behind-an-optional-gateway.md)),
+made into `dist/hoosh-client.cyr` by `cyrius distlib client`. The gateway does not include it.
 
 `src/vendor/` — committed single-file distlib bundles: `bote-core.cyr` (MCP
 JSON-RPC core), `majra.cyr` (pub/sub) and `szal-mcp.cyr` (szál's MCP tools, 2.12.1). Vendored rather than `[deps]` because

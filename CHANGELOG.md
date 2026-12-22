@@ -5,6 +5,113 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.13.2] — 2026-12-22
+
+**Six issues closed: a client that leaves lets go of its worker, a local stream that is cut says so, a tool's output is not
+the user's words on Gemini, images reach every provider, thinking can go back in, and there is a client bundle.**
+
+**3510 assertions** in 234 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(633/1122, 56%), the security scan, six fuzz targets (`fuzz/messages.fcyr` is new), the shutdown smoke test and
+the wire smoke test (585 checks, 411 in 2.13.1). The x86_64, aarch64 and AGNOS builds compile.
+
+⚠ **Not checked on a real provider.** Everything here was run against stubs that keep each provider's published rules, read
+on 2026-12-22. Least certain: a Mistral model that does not reason being sent a thinking part (`[[models]]
+reasoning = false` stops it), vLLM's `reasoning` on the way in, and an image beside a tool's result on Gemini. The aarch64
+and AGNOS builds were not run.
+
+⚠ **What changes on the wire.**
+- **A local provider that refuses a stream** is an error in a 200 stream, as a remote one has been. It was a 502.
+- **A client that closes the side it writes on** right after its request (`nc -N`) counts as one that left, and gets no
+  answer.
+- **A buffered reply has `message.reasoning_content`** when the provider sent thinking.
+- **Tool calls from Gemini** have new ids (`gm_…`), an `index` in a stream, and
+  `extra_content.google.thought_signature`. A client should send that back with the call; one that does not is served too.
+- **A Gemini route does what it is asked:** `max_tokens`, `temperature`, `top_p` and `reasoning_effort` did nothing there.
+  Gemini counts its thinking in `max_tokens`, so a small one that was ignored can now cut an answer short.
+- **`tool_choice` is sent on.** It was read by nothing.
+- **New 400s,** before a provider is asked: an image for a model known to have no vision, an image by `https:` url on Gemini
+  or Ollama, and on those two a part that is neither text nor an image.
+- **A request body may be 8 MiB.** It was 1 MiB. `[server] max_body_bytes` changes it.
+
+### Fixed — a client that has left (`clientwatch.cyr`, `relay.cyr`, `retry.cyr`, `http_client.cyr`)
+
+[ADR 018](docs/decisions/018-a-client-is-watched-while-a-provider-is-silent.md),
+[issue](docs/development/issues/archived/2026-12-22-thoth-a-client-that-has-left-is-not-seen-before-the-first-byte.md).
+
+- **Seven clients that hung up could stop the gateway.** Until a provider's first byte hoosh never looked at the client, so
+  each held a worker for 300 seconds, and as long again for each retry. It is seen within about a second now, on http and
+  https routes, buffered and streamed. The provider's connection is closed, and nobody is asked again.
+- **A stream's head and its keep-alives go out while a local provider is still silent,** as on remote routes, so a client can
+  tell a slow model from a dead gateway.
+- It is logged as a client that left, not as the provider's failure.
+
+### Fixed — a local stream that is cut (`relay.cyr`)
+
+- **Ollama, vLLM or llama.cpp dying in the middle of an answer** gave the client `finish_reason: "stop"` and `[DONE]`. The
+  stream ends with an error and the log says so, as 2.13.1 did for remote ones. A line of Ollama's `{"error": …}` is that
+  error
+  ([issue](docs/development/issues/archived/2026-12-22-thoth-a-local-stream-that-is-cut-ends-as-a-whole-one.md)).
+
+### Fixed — a tool loop on Gemini (`gemini.cyr`, `toolsig.cyr`)
+
+[ADR 020](docs/decisions/020-gemini-gets-its-tool-calls-back-signed.md),
+[issue](docs/development/issues/archived/2026-12-22-thoth-gemini-is-told-a-tools-output-in-the-users-voice.md).
+
+- **⚠ A tool's output was sent as the user's own words,** and the call it answered was left out. A file or a web page a model
+  had read could give it orders in the user's name. Calls and results go as `functionCall` and `functionResponse`.
+- **The thought signature** Gemini 3 and later refuse a call without goes to the client and is taken back from it. hoosh keeps
+  the last 1024 as well, for a client that drops it.
+- **`generationConfig` and `toolConfig`** are written. `reasoning_effort` becomes the level or the budget the model has, and
+  asks for the thinking to be shown.
+
+### Fixed — images (`images.cyr`, `turns.cyr`, `http_server.cyr`)
+
+[ADR 019](docs/decisions/019-images-are-set-aside-while-a-request-is-read.md),
+[issue](docs/development/issues/archived/2026-11-14-selah-vision-image-parts-reach-only-openai-shaped-providers.md).
+
+- **An `image_url` part goes in each provider's own shape:** an `image` block for Anthropic, `inlineData` for Gemini, `images`
+  for Ollama. Gemini lost the whole message, and the other two were sent a part they do not know.
+- **A large image does not hold others up.** Its base64 is set aside while the request is read. With 5 MB, hoosh takes about
+  50 ms, and small requests beside it wait 4 ms at most.
+- ⚠ **Large text still does.** 7 MB of plain text hold small requests for up to 0.26 s, where 1 MiB was the most before.
+  `max_body_bytes = 1048576` is the old bound.
+- **`Expect: 100-continue`** is answered. curl waited a second for that before each large body.
+
+### Fixed — thinking on the way back in (`turns.cyr`, `provider.cyr`)
+
+[Issue](docs/development/issues/archived/2026-12-22-thoth-reasoning-content-on-the-way-back-in.md). A client can send
+`reasoning_content` on every assistant message now, whoever serves it:
+
+| Provider | Goes as |
+|---|---|
+| Groq, OpenAI's own endpoint, Anthropic, Gemini | left out |
+| Mistral | a thinking part; left out where `[[models]]` says `reasoning = false` |
+| vLLM, Ollama's `/v1` | `reasoning` |
+| Ollama's `/api/chat` | `thinking` |
+| DeepSeek, OpenRouter, llama.cpp and the rest | `reasoning_content` |
+
+- **`tool_choice`** goes in each provider's words. Ollama has none: `"none"` sends it no tools, and the log says when a call
+  was asked for that it cannot be made to give. The same for a Claude that refuses a forced call.
+- **A `developer` message** is a system message on Anthropic and Gemini. It was the user's.
+
+### Added — a client bundle (`dist/hoosh-client.cyr`)
+
+[ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway.md),
+[issue](docs/development/issues/archived/2026-11-15-pramana-no-client-bundle-for-tool-calling.md).
+
+- **Chat with tools, the model list and the health check,** with a bearer token, over sandhi and bayan. It waits for its
+  answer, returns error codes and never aborts. Streaming is not in it. `docs/examples/tool-loop.cyr` is a whole tool loop.
+- **A consumer gets the one file.** The gateway's own dependencies are `optional` behind a default feature, so
+  `[deps.hoosh]` brings in none of them. The gateway builds as before.
+
+### Benchmarks
+
+53 rows, five new. Against 2.13.1's, built again and run in turn on a quiet machine (load below 1 at the start):
+`provider_body_arena` 1.64 µs (1.19) and `anthropic_body_tool_call_4k` 53.9 µs (50.2), since each message is read as one now.
+The rest are within noise. Through a whole gateway a 20 KB request takes 0.84 ms (0.81), and one of 1 MB 18.9 ms (18.0). New:
+`gemini_body_tool_call_4k` 54.2 µs, `images_none_4k` 5.5 µs, `image_1mb_to_anthropic` 3.5 ms. What a request keeps in
+memory is what it was in 2.13.1, and so is the process at rest.
+
 ## [2.13.1] — 2026-12-22
 
 **A model's thinking reaches the client whoever serves it, and a temperature goes only to a model that takes one.**

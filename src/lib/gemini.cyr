@@ -1,0 +1,561 @@
+# gemini.cyr — Google's shape: a chat as a :generateContent body, and its answer read back (split from provider.cyr,
+# and most of it new, in 2.13.2).
+#
+# Through 2.13.1 a Gemini body had a message's string content and nothing else. An assistant's tool calls were left out,
+# and the result of one was sent under the role "user": a file the model had asked to read came to it as the words of
+# the person it was working for, and an instruction in that file as theirs. The body had no generationConfig either, so
+# max_tokens, temperature, top_p and reasoning_effort did nothing.
+#
+# Requires: turns.cyr, toolsig.cyr, reqmem.cyr, jsonlite.cyr, outcome.cyr (_oc_piece), provider.cyr (_tools_convert,
+# _sb_add_call_args), catalog.cyr (_cat_has, _cat_prefix), provider_err.cyr (rand_96), types.cyr.
+
+# ── which Gemini ──
+
+# "gemini-2.5-flash" -> 205, "gemini-3-pro-preview" -> 300, "models/gemini-3.1-pro" -> 301; 0 for a Gemini whose name
+# has no number where the others do ("gemini-helium", "gemini-flash-latest"), -1 for any other model ("gemma-3-27b").
+fn gemini_version(model) {
+    if (_cat_prefix(model, "models/") == 1) { model = model + 7; }
+    if (_cat_prefix(model, "gemini-") == 0) { return 0 - 1; }
+    var i = 7;
+    var major = 0;
+    while (load8(model + i) >= 48 && load8(model + i) <= 57 && major < 100) {
+        major = major * 10 + load8(model + i) - 48;
+        i = i + 1;
+    }
+    if (i == 7) { return 0; }
+    var minor = 0;
+    if (load8(model + i) == 46) {
+        i = i + 1;
+        while (load8(model + i) >= 48 && load8(model + i) <= 57 && minor < 10) {
+            minor = minor * 10 + load8(model + i) - 48;
+            i = i + 1;
+        }
+    }
+    return major * 100 + minor;
+}
+
+# 1 for a Gemini that signs its tool calls and refuses one that comes back without: 3 and later. A name with no number
+# is taken for a new one; a signature sent to a model that does not ask for it is let be.
+fn gemini_signs(model) {
+    var v = gemini_version(model);
+    return v == 0 || v >= 300;
+}
+
+# The thinking levels a model takes, a bit for each of GEM_LEVELS' words (ai.google.dev, "Gemini thinking", read
+# 2026-12-22). A model this does not know gets the three they nearly all take.
+const GEM_MINIMAL = 1;
+const GEM_LOW     = 2;
+const GEM_MEDIUM  = 4;
+const GEM_HIGH    = 8;
+const GEM_XHIGH   = 16;
+
+fn _gemini_levels(model) {
+    if (_cat_has(model, "gemini-helium") == 1) { return 31; }
+    if (_cat_has(model, "gemini-4-neon") == 1 || _cat_has(model, "gemini-4-hydrogen") == 1) { return 30; }
+    if (_cat_has(model, "gemini-3-pro") == 1) { return 10; }
+    if (_cat_has(model, "gemini-3-flash") == 1 || _cat_has(model, "gemini-3.6-flash") == 1) { return 15; }
+    if (_cat_has(model, "-flash-lite") == 1) { return 15; }
+    return 14;
+}
+
+fn _gemini_level_name(bit) {
+    if (bit == GEM_MINIMAL) { return "minimal"; }
+    if (bit == GEM_LOW) { return "low"; }
+    if (bit == GEM_MEDIUM) { return "medium"; }
+    if (bit == GEM_HIGH) { return "high"; }
+    return "xhigh";
+}
+
+# The level for a client's reasoning_effort: its own word when the model has it, else the next one up, else the next
+# one down. These models can not be told not to think, so "none" is the least they have.
+fn gemini_level(model, word) {
+    var has = _gemini_levels(model);
+    var want = GEM_XHIGH;                                   # "xhigh" and "max"
+    if (streq(word, "none") == 1 || streq(word, "minimal") == 1) { want = GEM_MINIMAL; }
+    if (streq(word, "low") == 1) { want = GEM_LOW; }
+    if (streq(word, "medium") == 1) { want = GEM_MEDIUM; }
+    if (streq(word, "high") == 1) { want = GEM_HIGH; }
+    var b = want;
+    while (b <= GEM_XHIGH) {
+        if ((has & b) != 0) { return _gemini_level_name(b); }
+        b = b * 2;
+    }
+    b = want / 2;
+    while (b > 1) {
+        if ((has & b) != 0) { return _gemini_level_name(b); }
+        b = b / 2;
+    }
+    return "low";
+}
+
+# Gemini 2.5's thinking budget for it, in tokens: Google's own figures for OpenAI's words. A reply's max_tokens covers
+# the thinking too, so it gets half of them at most, and never fewer than the smallest budget they all take.
+fn gemini_budget(model, word, max_tokens) {
+    if (streq(word, "none") == 1) {
+        if (_cat_has(model, "2.5-pro") == 1) { return 128; }        # the one that can not be turned off
+        return 0;
+    }
+    var b = 24576;
+    if (streq(word, "minimal") == 1 || streq(word, "low") == 1) { b = 1024; }
+    if (streq(word, "medium") == 1) { b = 8192; }
+    if (max_tokens > 0 && b > max_tokens / 2) { b = max_tokens / 2; }
+    if (b < 512) { b = 512; }
+    return b;
+}
+
+# ,"generationConfig":{..} with what the client asked for, or nothing when it asked for nothing. A client that names an
+# effort is sent the thinking as well, as reasoning_content; Gemini sends none unless told to.
+fn _sb_add_gemini_config(sb, model, gen) {
+    var mt = gen_max_tokens(gen);
+    var word = gen_effort_name(gen);
+    var v = gemini_version(model);
+    if (v < 0 || (v > 0 && v < 205)) { word = 0; }          # Gemma, and Gemini before 2.5: no such setting
+    if (mt <= 0 && gen_temp(gen) == GEN_UNSET && gen_top_p(gen) == GEN_UNSET && word == 0) { return 0; }
+    var some = 0;
+    str_builder_add_cstr(sb, ",\"generationConfig\":{");
+    if (mt > 0) {
+        str_builder_add_cstr(sb, "\"maxOutputTokens\":");
+        str_builder_add_int(sb, mt);
+        some = 1;
+    }
+    if (gen_temp(gen) != GEN_UNSET) {
+        if (some == 1) { str_builder_putc(sb, ','); }
+        str_builder_add_cstr(sb, "\"temperature\":");
+        _sb_add_milli(sb, gen_temp(gen));
+        some = 1;
+    }
+    if (gen_top_p(gen) != GEN_UNSET) {
+        if (some == 1) { str_builder_putc(sb, ','); }
+        str_builder_add_cstr(sb, "\"topP\":");
+        _sb_add_milli(sb, gen_top_p(gen));
+        some = 1;
+    }
+    if (word != 0) {
+        if (some == 1) { str_builder_putc(sb, ','); }
+        str_builder_add_cstr(sb, "\"thinkingConfig\":{");
+        if (v == 0 || v >= 300) {
+            str_builder_add_cstr(sb, "\"thinkingLevel\":\"");
+            str_builder_add_cstr(sb, gemini_level(model, word));
+            str_builder_putc(sb, 34);
+        } else {
+            str_builder_add_cstr(sb, "\"thinkingBudget\":");
+            str_builder_add_int(sb, gemini_budget(model, word, mt));
+        }
+        if (streq(word, "none") == 0) { str_builder_add_cstr(sb, ",\"includeThoughts\":true"); }
+        str_builder_putc(sb, '}');
+    }
+    str_builder_putc(sb, '}');
+    return 1;
+}
+
+# ,"toolConfig":{..} for a tool_choice other than "auto", which is what Gemini does unasked.
+fn _sb_add_gemini_choice(sb, gen) {
+    var name[16];
+    var kind = tool_choice_kind(gen_tool_choice(gen), gen_tool_choice_len(gen), &name);
+    if (kind == CHOICE_AUTO) { return 0; }
+    str_builder_add_cstr(sb, ",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"");
+    if (kind == CHOICE_NONE) { str_builder_add_cstr(sb, "NONE\""); } else { str_builder_add_cstr(sb, "ANY\""); }
+    if (kind == CHOICE_ONE) {
+        str_builder_add_cstr(sb, ",\"allowedFunctionNames\":[");
+        _sb_add_quoted(sb, &name);
+        str_builder_putc(sb, ']');
+    }
+    str_builder_add_cstr(sb, "}}");
+    return 1;
+}
+
+# ── the conversation ──
+
+# The calls made so far, latest first: a result names only the call's id, and Gemini wants the function's name on it.
+# A record: the one before it, then two spans, the id and the name.
+const GC_PREV = 0;
+const GC_ID   = 8;
+const GC_NAME = 24;
+const GC_SIZE = 40;
+
+fn _gemini_call_named(calls, id, out) {
+    while (calls != 0) {
+        if (load64(calls + GC_ID + 8) == load64(id + 8)) {
+            if (memeq(load64(calls + GC_ID), load64(id), load64(id + 8)) == 1) {
+                memcpy(out, calls + GC_NAME, 16);
+                return 1;
+            }
+        }
+        calls = load64(calls + GC_PREV);
+    }
+    return 0;
+}
+
+# "id":".." with Gemini's own id for the call hoosh named `id`, when there is one: it is in hoosh's (gemini_call_id), or
+# kept (`gid`, toolsig.cyr). Both the call and its result have it, or neither does.
+fn _sb_add_gemini_id(sb, id, gid) {
+    if (load64(id + 8) > 3 && memeq(load64(id), "gm_", 3) == 1) {
+        str_builder_add_cstr(sb, "\"id\":\"");
+        sb_add_bytes(sb, load64(id) + 3, load64(id + 8) - 3);
+        str_builder_add_cstr(sb, "\",");
+        return 1;
+    }
+    if (load64(gid + 8) == 0) { return 0; }
+    str_builder_add_cstr(sb, "\"id\":");
+    _sb_add_quoted(sb, gid);
+    str_builder_putc(sb, ',');
+    return 1;
+}
+
+# The parts of a content that is a list: its texts and its images. Returns how many went in, the first after a comma
+# when `n` were there before it.
+fn _gemini_list_parts(sb, t, n, texts) {
+    var part[PART_SIZE];
+    var img[IMG_SIZE];
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        var span = &part + PART_SPAN;
+        if (texts == 1 && load64(&part + PART_KIND) == PART_TEXT && load64(span + 8) > 0) {
+            if (n > 0) { str_builder_putc(sb, ','); }
+            str_builder_add_cstr(sb, "{\"text\":");
+            _sb_add_quoted(sb, span);
+            str_builder_putc(sb, '}');
+            n = n + 1;
+        }
+        if (load64(&part + PART_KIND) == PART_IMAGE && image_data(load64(span), load64(span + 8), &img) == 1) {
+            if (n > 0) { str_builder_putc(sb, ','); }
+            str_builder_add_cstr(sb, "{\"inlineData\":{\"mimeType\":");
+            _sb_add_quoted(sb, &img + IMG_MIME);
+            str_builder_add_cstr(sb, ",\"data\":");
+            _sb_add_quoted(sb, &img + IMG_DATA);
+            str_builder_add_cstr(sb, "}}");
+            n = n + 1;
+        }
+        i = part_next(t, i, &part);
+    }
+    return n;
+}
+
+# An assistant's calls, as functionCall parts after the `n` already there. Each goes with its signature: the client's
+# own copy, else the one hoosh kept. A model that asks for one gets, on the first call of a message with neither, the
+# value Google gives for a call that some other model made. Returns the head of `calls` with these on it.
+fn _gemini_calls(a, sb, t, n, model, calls) {
+    var call[CALL_SIZE];
+    var gid[16];
+    var kept[16];
+    var some = 0;                  # calls of this message
+    var i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        if (load64(&call + CALL_NAME + 8) > 0) {
+            var id = &call + CALL_ID;
+            toolsig_get(a, load64(id), load64(id + 8), &gid, &kept);
+            var sig = &call + CALL_SIG;
+            if (load64(sig + 8) == 0) { sig = &kept; }
+            if (n + some > 0) { str_builder_putc(sb, ','); }
+            str_builder_add_cstr(sb, "{\"functionCall\":{");
+            _sb_add_gemini_id(sb, id, &gid);
+            str_builder_add_cstr(sb, "\"name\":");
+            _sb_add_quoted(sb, &call + CALL_NAME);
+            str_builder_add_cstr(sb, ",\"args\":");
+            _sb_add_call_args(sb, load64(&call + CALL_FN), load64(&call + CALL_FN + 8), load64(&call + CALL_NAME),
+              load64(&call + CALL_NAME + 8), 1);
+            str_builder_putc(sb, '}');
+            if (load64(sig + 8) > 0) {
+                str_builder_add_cstr(sb, ",\"thoughtSignature\":");
+                _sb_add_quoted(sb, sig);
+            } elif (some == 0 && gemini_signs(model) == 1) {
+                str_builder_add_cstr(sb, ",\"thoughtSignature\":\"skip_thought_signature_validator\"");
+            }
+            str_builder_putc(sb, '}');
+            some = some + 1;
+            var rec = alloc_via(a, GC_SIZE);
+            if (rec != 0) {
+                store64(rec + GC_PREV, calls);
+                memcpy(rec + GC_ID, id, 16);
+                memcpy(rec + GC_NAME, &call + CALL_NAME, 16);
+                calls = rec;
+            }
+        }
+        i = call_next(t, i, &call);
+    }
+    return calls;
+}
+
+# What a tool answered, as a functionResponse part. A result of a call that is not in the conversation keeps the name
+# the client gave it, or has none to give; Gemini refuses it then, which is better than being told it as the user.
+fn _gemini_result(a, sb, t, calls) {
+    var id = t + TURN_ID;
+    var gid[16];
+    var kept[16];
+    var name[16];
+    toolsig_get(a, load64(id), load64(id + 8), &gid, &kept);
+    memcpy(&name, t + TURN_NAME, 16);
+    _gemini_call_named(calls, id, &name);
+    str_builder_add_cstr(sb, "{\"functionResponse\":{");
+    _sb_add_gemini_id(sb, id, &gid);
+    str_builder_add_cstr(sb, "\"name\":\"");
+    if (load64(&name + 8) > 0) { sb_add_bytes(sb, load64(&name), load64(&name + 8)); }
+    else { str_builder_add_cstr(sb, "unknown"); }
+    str_builder_add_cstr(sb, "\",\"response\":{\"result\":\"");
+    turn_text(sb, t);
+    str_builder_add_cstr(sb, "\"}}}");
+    return 0;
+}
+
+# A user's or an assistant's message as one content, or nothing at all when there is nothing in it Gemini can be told.
+# Returns the calls made so far, with this message's.
+fn _gemini_message(a, sb, t, first, model, calls) {
+    var from = sb_len(sb);
+    if (first == 0) { str_builder_putc(sb, ','); }
+    var word = "user";
+    if (load64(t + TURN_ROLE) == TR_ASSISTANT) { word = "model"; }
+    str_builder_add_cstr(sb, "{\"role\":\"");
+    str_builder_add_cstr(sb, word);
+    str_builder_add_cstr(sb, "\",\"parts\":[");
+    var n = 0;
+    var s[16];
+    if (turn_has_list(t) == 1) {
+        n = _gemini_list_parts(sb, t, 0, 1);
+    } elif (turn_string(t, &s) == 1) {
+        str_builder_add_cstr(sb, "{\"text\":");
+        _sb_add_quoted(sb, &s);
+        str_builder_putc(sb, '}');
+        n = 1;
+    }
+    if (load64(t + TURN_ROLE) == TR_ASSISTANT && load64(t + TURN_CALLS) >= 0) {
+        var had = calls;
+        calls = _gemini_calls(a, sb, t, n, model, calls);
+        if (calls != had) { n = n + 1; }
+    }
+    if (n == 0) {
+        store64(sb + 8, from);               # nothing was said: as if it had not been written
+        return calls;
+    }
+    str_builder_add_cstr(sb, "]}");
+    return calls;
+}
+
+# A :generateContent body from the client's messages, in the request arena.
+fn _build_gemini_body(model, messages_raw, messages_len, tools_raw, tools_len, gen) {
+    return _build_gemini_body_a(req_arena(), model, messages_raw, messages_len, tools_raw, tools_len, gen);
+}
+
+# In `a` (2.11.2, ADR 013), every part appended and read in place.
+#
+# The system messages go to systemInstruction, joined with a line break. An assistant's calls are functionCall parts,
+# and their results functionResponse parts under "user", where Gemini has them: all the results of one message's calls
+# in one content, which it insists on. Images a tool returned come after them.
+fn _build_gemini_body_a(a, model, messages_raw, messages_len, tools_raw, tools_len, gen) {
+    var sys_sb = sb_room_a(a, messages_len + 16);
+    var sb = sb_room_a(a, messages_len * 2 + 256);
+    var pics = 0;                      # the images of the results being answered
+    var pics_n = 0;
+    var results = 0;                   # their content is open
+    var calls = 0;
+    var t[TURN_SIZE];
+    str_builder_putc(sb, '[');
+    var i = turn_next(messages_raw, messages_len, turns_open(messages_raw, messages_len), &t);
+    while (i >= 0) {
+        var role = load64(&t + TURN_ROLE);
+        if (role == TR_SYSTEM) {
+            var had = sb_len(sys_sb);
+            if (had > 0) { str_builder_add_cstr(sys_sb, "\\n"); }
+            if (turn_text(sys_sb, &t) == 0) { store64(sys_sb + 8, had); }
+        } elif (role == TR_TOOL) {
+            if (results == 1) { str_builder_putc(sb, ','); }
+            else {
+                if (sb_len(sb) > 1) { str_builder_putc(sb, ','); }
+                str_builder_add_cstr(sb, "{\"role\":\"user\",\"parts\":[");
+                results = 1;
+            }
+            _gemini_result(a, sb, &t, calls);
+            if (turn_has_list(&t) == 1) {
+                if (pics == 0) { pics = sb_room_a(a, messages_len + 64); }
+                pics_n = _gemini_list_parts(pics, &t, pics_n, 0);
+            }
+        } else {
+            if (results == 1) {
+                pics_n = _gemini_results_end(sb, pics, pics_n);
+                results = 0;
+            }
+            calls = _gemini_message(a, sb, &t, sb_len(sb) == 1, model, calls);
+        }
+        i = turn_next(messages_raw, messages_len, i, &t);
+    }
+    if (results == 1) { _gemini_results_end(sb, pics, pics_n); }
+    str_builder_putc(sb, ']');
+
+    var body = sb_room_a(a, sb_len(sb) + sb_len(sys_sb) + tools_len + 640);
+    str_builder_putc(body, '{');
+    if (sb_len(sys_sb) > 0) {
+        str_builder_add_cstr(body, "\"systemInstruction\":{\"parts\":[{\"text\":\"");
+        sb_add_bytes(body, load64(sys_sb), sb_len(sys_sb));
+        str_builder_add_cstr(body, "\"}]},");
+    }
+    str_builder_add_cstr(body, "\"contents\":");
+    sb_add_bytes(body, load64(sb), sb_len(sb));
+    if (tools_raw != 0 && tools_len > 0) {
+        str_builder_add_cstr(body, ",\"tools\":[{\"functionDeclarations\":");
+        str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "parameters"));
+        str_builder_add_cstr(body, "}]");
+        _sb_add_gemini_choice(body, gen);
+    }
+    _sb_add_gemini_config(body, model, gen);
+    str_builder_putc(body, '}');
+    return sb_cstr(body);
+}
+
+# The end of a content of results: the images that came with them, then its close. Returns 0, how many wait after it.
+fn _gemini_results_end(sb, pics, pics_n) {
+    if (pics_n > 0) {
+        str_builder_putc(sb, ',');
+        sb_add_bytes(sb, load64(pics), sb_len(pics));
+        store64(pics + 8, 0);
+    }
+    str_builder_add_cstr(sb, "]}");
+    return 0;
+}
+
+# Gemini :generateContent body from a bare prompt (single user turn), in the request arena (2.11.2).
+fn _build_gemini_body_prompt(prompt) {
+    var sb = sb_room_a(req_arena(), 96 + strlen(prompt));
+    str_builder_add_cstr(sb, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"");
+    str_builder_add_cstr(sb, prompt);
+    str_builder_add_cstr(sb, "\"}]}]}");
+    return sb_cstr(sb);
+}
+
+# ── the answer ──
+
+# The index of the first of candidates[0].content.parts in p[0..len), a reply or one event of a stream, or -1.
+fn _gemini_parts_at(p, len) {
+    var i = _json_own_value(p, len, _json_ws(p, len, 0), "candidates", 10);
+    if (i < 0 || load8(p + i) != 91) { return 0 - 1; }
+    i = _json_own_value(p, len, _json_ws(p, len, i + 1), "content", 7);
+    i = _json_own_value(p, len, i, "parts", 5);
+    if (i < 0 || load8(p + i) != 91) { return 0 - 1; }
+    return _json_ws(p, len, i + 1);
+}
+
+# The index of the part after the one at p[i].
+fn _gemini_part_after(p, len, i) {
+    i = _json_ws(p, len, _json_value_end(p, len, i));
+    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    return i;
+}
+
+# The text of its parts, and the thinking of those marked `thought`, as stream_text_openai has them (outcome.cyr): all
+# of them. Through 2.13.1 the first "text" was the answer, whichever part it was in, and the rest were lost.
+fn gemini_text(a, p, len, think, text) {
+    _oc_spans_clear(think, text);
+    var i = _gemini_parts_at(p, len);
+    if (i < 0) { return 0; }
+    while (i < len && load8(p + i) == 123) {
+        var out = text;
+        var th = _json_own_value(p, len, i, "thought", 7);
+        if (th >= 0 && load8(p + th) == 't') { out = think; }
+        _oc_piece(a, p, len, _json_own_value(p, len, i, "text", 4), out);
+        i = _gemini_part_after(p, len, i);
+    }
+    return 0;
+}
+
+# 1 when p[0..n) is an id every provider takes as it is, short enough to go in one of hoosh's: OpenAI allows 40 bytes.
+fn _gemini_id_fits(p, n) {
+    if (n < 1 || n > 37) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        elif (c >= 65 && c <= 90) { ok = 1; }
+        elif (c >= 48 && c <= 57) { ok = 1; }
+        elif (c == 45 || c == 95) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The id the client gets for a call, into `out` (48 bytes): Gemini's own after "gm_", or one of hoosh's where Gemini
+# gave none, or one that does not fit. Returns its length. No two calls have the same: through 2.13.1 the first call of
+# every event was "call_0", so a client could not tell a second round's from the first's.
+fn gemini_call_id(gid, out) {
+    var n = load64(gid + 8);
+    if (_gemini_id_fits(load64(gid), n) == 1) {
+        memcpy(out, "gm_", 3);
+        memcpy(out + 3, load64(gid), n);
+        store8(out + 3 + n, 0);
+        return n + 3;
+    }
+    var r[16];
+    rand_96(&r);
+    memcpy(out, "hoosh_", 6);
+    var i = 0;
+    while (i < 12) {
+        var b = load8(&r + i) & 255;
+        store8(out + 6 + i * 2, _chat_hex(b >> 4));
+        store8(out + 7 + i * 2, _chat_hex(b & 15));
+        i = i + 1;
+    }
+    store8(out + 30, 0);
+    return 30;
+}
+
+# The functionCall parts of a reply, or of one event of a stream, as OpenAI's tool_calls (a cstr in the request arena),
+# or 0. `seq` is 0 for a reply. For a stream it is the calls sent so far, and each call has its place among them as
+# `index`, by which a client tells the calls of one message apart.
+#
+# A signature goes out on its call, and is kept (toolsig.cyr) for a client that does not send it back.
+fn _gemini_tool_calls(rb, rbl, seq) {
+    if (_cmp_substr(rb, rbl, "\"functionCall\"", 14) < 0) { return 0; }
+    var i = _gemini_parts_at(rb, rbl);
+    if (i < 0) { return 0; }
+    var sb = sb_room_a(req_arena(), rbl * 2 + 128);
+    var idb[48];
+    var id[16];
+    var gid[16];
+    var sig[16];
+    var name[16];
+    var first = 1;
+    str_builder_putc(sb, '[');
+    while (i < rbl && load8(rb + i) == 123) {
+        var fc = _json_own_value(rb, rbl, i, "functionCall", 12);
+        var nm = _json_own_value(rb, rbl, fc, "name", 4);
+        if (nm >= 0 && _oc_str_at(rb, rbl, nm, &name) == 1) {
+            memset(&gid, 0, 16);
+            memset(&sig, 0, 16);
+            var v = _json_own_value(rb, rbl, fc, "id", 2);
+            if (v >= 0) { _oc_str_at(rb, rbl, v, &gid); }
+            v = _json_own_value(rb, rbl, i, "thoughtSignature", 16);
+            if (v >= 0) { _oc_str_at(rb, rbl, v, &sig); }
+            store64(&id, &idb);
+            store64(&id + 8, gemini_call_id(&gid, &idb));
+            if (load8(&idb) == 'g') { memset(&gid, 0, 16); }         # the id has it
+            toolsig_put(&idb, load64(&id + 8), &gid, &sig);
+            if (first == 0) { str_builder_putc(sb, ','); }
+            first = 0;
+            str_builder_putc(sb, '{');
+            if (seq != 0) {
+                str_builder_add_cstr(sb, "\"index\":");
+                str_builder_add_int(sb, load64(seq));
+                str_builder_putc(sb, ',');
+                store64(seq, load64(seq) + 1);
+            }
+            str_builder_add_cstr(sb, "\"id\":");
+            _sb_add_quoted(sb, &id);
+            str_builder_add_cstr(sb, ",\"type\":\"function\",\"function\":{\"name\":");
+            _sb_add_quoted(sb, &name);
+            str_builder_add_cstr(sb, ",\"arguments\":\"");
+            v = _json_own_value(rb, rbl, fc, "args", 4);
+            if (v >= 0 && load8(rb + v) == 123) { _json_esc_span(sb, rb + v, _json_span_end(rb, rbl, v) - v); }
+            else { str_builder_add_cstr(sb, "{}"); }
+            str_builder_add_cstr(sb, "\"}");
+            if (load64(&sig + 8) > 0) {
+                str_builder_add_cstr(sb, ",\"extra_content\":{\"google\":{\"thought_signature\":");
+                _sb_add_quoted(sb, &sig);
+                str_builder_add_cstr(sb, "}}");
+            }
+            str_builder_putc(sb, '}');
+        }
+        i = _gemini_part_after(rb, rbl, i);
+    }
+    if (first == 1) { return 0; }
+    str_builder_putc(sb, ']');
+    return sb_cstr(sb);
+}

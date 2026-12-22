@@ -1,0 +1,600 @@
+# hoosh's client: chat with tools, the model list and health, for a Cyrius program that talks to a hoosh gateway.
+# 2.13.2, for docs/development/issues/archived/2026-11-15-pramana-no-client-bundle-for-tool-calling.md. It ships as
+# dist/hoosh-client.cyr (`cyrius distlib client`), over the stdlib's sandhi and bayan, and nothing of the gateway is in
+# it, as none of it is in the gateway. docs/examples/tool-loop.cyr is a whole program on it.
+#
+#     var c = hooshc_new(str_from("http://127.0.0.1:8088"));
+#     var r = hooshc_request_new_a(arena, str_from("claude-sonnet-5-6"));
+#     hooshc_user(r, str_from("What is 2 + 2?"));
+#     var p = hooshc_chat(c, r);
+#     if (hooshc_error(p) == HOOSHC_OK) { str_println(hooshc_text(p)); }
+#
+# - NOTHING HERE ENDS THE PROGRAM. A request remembers the first thing that went wrong while it was built, and
+#   hooshc_chat says so, so the calls that build one need no checking. Every reader takes a 0 reply.
+# - EVERYTHING A REQUEST MAKES IS IN ITS ALLOCATOR, its replies included: with an arena, one reset frees a whole
+#   conversation. Strings are Str and are not copied: what a request is given must stay as it is until it is sent.
+# - A client is only read once it is set up, so threads can share one. A request is one thread's.
+# - Synchronous, one connection a call. A program that streams, or keeps connections, has hooshc_request_json and
+#   hooshc_reply_a for the two ends and its own transport between them.
+
+include "lib/alloc.cyr"
+include "lib/string.cyr"
+include "lib/str.cyr"
+include "lib/vec.cyr"
+include "lib/bayan.cyr"
+include "lib/sandhi.cyr"
+
+# hooshc_error's answers.
+enum HooshcError {
+    HOOSHC_OK          = 0;
+    HOOSHC_NO_MEMORY   = 1;
+    HOOSHC_BAD_REQUEST = 2;     # the client or the request is not whole: nothing was sent
+    HOOSHC_UNREACHABLE = 3;     # no answer: the connection, TLS, or an answer that is not HTTP or is past the limit
+    HOOSHC_TIMED_OUT   = 4;
+    HOOSHC_REFUSED     = 5;     # an answer that is not 2xx: hooshc_status and hooshc_message say which and why
+    HOOSHC_BAD_ANSWER  = 6;     # a 2xx whose body is not what was asked for
+}
+
+# ── the client ──
+
+const _HC_BASE  = 0;      # the gateway's address, a cstr with no / at its end
+const _HC_HDRS  = 8;      # sandhi's headers
+const _HC_OPTS  = 16;     # sandhi's options
+const _HC_ALLOC = 24;
+const _HC_SIZE  = 32;
+
+const HOOSHC_CONNECT_MS = 10000;
+const HOOSHC_READ_MS    = 600000;     # a reply that is not streamed says nothing until it is whole
+const HOOSHC_MAX_BYTES  = 8388608;
+
+# A client of the gateway at `base` ("http://127.0.0.1:8088"; an OpenAI client's address, with /v1, will do). 0 when
+# there is no memory for one.
+fn hooshc_new_a(a, base: Str): i64 {
+    if (base == 0) { return 0; }
+    var n = str_len(base);
+    var p = str_data(base);
+    while (n > 0 && load8(p + n - 1) == 47) { n = n - 1; }
+    if (n >= 3) { if (memeq(p + n - 3, "/v1", 3) == 1) { n = n - 3; } }
+    var c = alloc_via(a, _HC_SIZE);
+    var b = alloc_via(a, n + 1);
+    var h = sandhi_headers_new_a(a);
+    var o = sandhi_http_options_new_a(a);
+    if (c == 0 || b == 0 || h == 0 || o == 0) { return 0; }
+    memcpy(b, p, n);
+    store8(b + n, 0);
+    if (sandhi_headers_add_a(a, h, "Content-Type", "application/json") != 0) { return 0; }
+    store64(c + _HC_BASE, b);
+    store64(c + _HC_HDRS, h);
+    store64(c + _HC_OPTS, o);
+    store64(c + _HC_ALLOC, a);
+    sandhi_http_options_max_response_bytes(o, HOOSHC_MAX_BYTES);
+    hooshc_timeouts(c, HOOSHC_CONNECT_MS, HOOSHC_READ_MS, 0);
+    return c;
+}
+
+fn hooshc_new(base: Str): i64 { return hooshc_new_a(default_alloc(), base); }
+
+# The token of a gateway that asks for one ([auth] tokens). HOOSHC_BAD_REQUEST for one no header can carry, and then the
+# client has none.
+fn hooshc_token(c, token: Str): i64 {
+    if (c == 0) { return HOOSHC_NO_MEMORY; }
+    sandhi_headers_remove(load64(c + _HC_HDRS), "Authorization");
+    if (token == 0) { return HOOSHC_OK; }
+    var n = str_len(token);
+    var i = 0;
+    while (i < n) {
+        var b = load8(str_data(token) + i) & 255;
+        if (b < 33 || b > 126) { return HOOSHC_BAD_REQUEST; }
+        i = i + 1;
+    }
+    if (n == 0) { return HOOSHC_BAD_REQUEST; }
+    var a = load64(c + _HC_ALLOC);
+    var v = alloc_via(a, n + 8);
+    if (v == 0) { return HOOSHC_NO_MEMORY; }
+    memcpy(v, "Bearer ", 7);
+    memcpy(v + 7, str_data(token), n);
+    store8(v + 7 + n, 0);
+    if (sandhi_headers_add_a(a, load64(c + _HC_HDRS), "Authorization", v) != 0) { return HOOSHC_NO_MEMORY; }
+    return HOOSHC_OK;
+}
+
+# Milliseconds to connect, of silence while the answer is waited for, and in all; 0 for no limit.
+fn hooshc_timeouts(c, connect_ms, read_ms, total_ms): i64 {
+    if (c == 0) { return HOOSHC_NO_MEMORY; }
+    var o = load64(c + _HC_OPTS);
+    sandhi_http_options_connect_ms(o, connect_ms);
+    sandhi_http_options_read_ms(o, read_ms);
+    sandhi_http_options_write_ms(o, read_ms);
+    sandhi_http_options_total_ms(o, total_ms);
+    return HOOSHC_OK;
+}
+
+# sandhi's options, for what is not set above: a TLS policy, a connection pool, the largest answer.
+fn hooshc_options(c): i64 {
+    if (c == 0) { return 0; }
+    return load64(c + _HC_OPTS);
+}
+
+# ── a request ──
+
+const _HCR_ALLOC = 0;
+const _HCR_BODY  = 8;      # a bayan object
+const _HCR_MSGS  = 16;     # its "messages"
+const _HCR_TOOLS = 24;     # its "tools", or 0 before the first
+const _HCR_FAIL  = 32;     # the first thing that went wrong
+const _HCR_SIZE  = 40;
+
+fn _hcr_fail(r, why): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    if (load64(r + _HCR_FAIL) == HOOSHC_OK) { store64(r + _HCR_FAIL, why); }
+    return load64(r + _HCR_FAIL);
+}
+
+# obj[name] = val, where a value that could not be made is a failure of the request.
+fn _hcr_put(r, obj, name: cstring, val): i64 {
+    if (r == 0) { return 0; }
+    var a = load64(r);
+    if (obj == 0 || val == 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    var key = str_from_a(a, name);
+    if (key == 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    if (bayan_json_v_obj_set_a(a, obj, key, val) < 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    return 0;
+}
+
+# The same with a text, which the caller must have given.
+fn _hcr_put_str(r, obj, name: cstring, s: Str): i64 {
+    if (r == 0) { return 0; }
+    if (s == 0) { return _hcr_fail(r, HOOSHC_BAD_REQUEST); }
+    return _hcr_put(r, obj, name, bayan_json_v_str_new_a(load64(r), s));
+}
+
+fn _hcr_obj(r): i64 {
+    if (r == 0) { return 0; }
+    return bayan_json_v_obj_new_a(load64(r));
+}
+
+fn hooshc_request_new_a(a, model: Str): i64 {
+    var r = alloc_via(a, _HCR_SIZE);
+    if (r == 0) { return 0; }
+    store64(r + _HCR_ALLOC, a);
+    store64(r + _HCR_TOOLS, 0);
+    store64(r + _HCR_FAIL, HOOSHC_OK);
+    store64(r + _HCR_BODY, bayan_json_v_obj_new_a(a));
+    store64(r + _HCR_MSGS, bayan_json_v_arr_new_a(a));
+    _hcr_put_str(r, load64(r + _HCR_BODY), "model", model);
+    _hcr_put(r, load64(r + _HCR_BODY), "messages", load64(r + _HCR_MSGS));
+    return r;
+}
+
+fn hooshc_request_new(model: Str): i64 { return hooshc_request_new_a(default_alloc(), model); }
+
+# Any message, as a bayan object: {"role":..,"content":..}. The calls below make the usual ones; an image is a content
+# list with an image_url part in it.
+fn hooshc_add_message(r, msg): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    if (msg == 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    if (bayan_json_v_arr_push_a(load64(r), load64(r + _HCR_MSGS), msg) < 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    return load64(r + _HCR_FAIL);
+}
+
+fn _hcr_say(r, role: cstring, text: Str): i64 {
+    var m = _hcr_obj(r);
+    if (r != 0) { _hcr_put_str(r, m, "role", str_from_a(load64(r), role)); }
+    _hcr_put_str(r, m, "content", text);
+    return hooshc_add_message(r, m);
+}
+
+fn hooshc_system(r, text: Str): i64 { return _hcr_say(r, "system", text); }
+fn hooshc_user(r, text: Str): i64 { return _hcr_say(r, "user", text); }
+fn hooshc_assistant(r, text: Str): i64 { return _hcr_say(r, "assistant", text); }
+
+# The reply `p` as the conversation's next message, with its calls and its thinking: some providers refuse a tool's
+# result without the thinking that led to the call, and Gemini signs its calls. Parts of `p` are used as they are, so
+# it must last as long as the request does.
+fn hooshc_assistant_reply(r, p): i64 {
+    if (hooshc_error(p) != HOOSHC_OK) { return _hcr_fail(r, HOOSHC_BAD_REQUEST); }
+    var from = load64(p + _HCP_MSG);
+    if (from == 0) { return _hcr_fail(r, HOOSHC_BAD_REQUEST); }
+    var m = _hcr_obj(r);
+    if (r != 0) { _hcr_put_str(r, m, "role", str_from_a(load64(r), "assistant")); }
+    _hcr_put_str(r, m, "content", hooshc_text(p));
+    if (str_len(hooshc_reasoning(p)) > 0) { _hcr_put_str(r, m, "reasoning_content", hooshc_reasoning(p)); }
+    if (hooshc_calls(p) > 0) { _hcr_put(r, m, "tool_calls", load64(p + _HCP_CALLS)); }
+    return hooshc_add_message(r, m);
+}
+
+# What the tool answered to the call `id` (hooshc_call_id). Every call of a reply wants one, in the messages right
+# after it.
+fn hooshc_tool_result(r, id: Str, text: Str): i64 {
+    var m = _hcr_obj(r);
+    if (r != 0) { _hcr_put_str(r, m, "role", str_from_a(load64(r), "tool")); }
+    _hcr_put_str(r, m, "tool_call_id", id);
+    _hcr_put_str(r, m, "content", text);
+    return hooshc_add_message(r, m);
+}
+
+# Offer a tool. `parameters` is its JSON schema as a bayan object, or 0 for a tool that takes nothing.
+fn hooshc_tool(r, name: Str, description: Str, parameters): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    var a = load64(r);
+    if (load64(r + _HCR_TOOLS) == 0) {
+        store64(r + _HCR_TOOLS, bayan_json_v_arr_new_a(a));
+        _hcr_put(r, load64(r + _HCR_BODY), "tools", load64(r + _HCR_TOOLS));
+    }
+    if (parameters == 0) {
+        parameters = _hcr_obj(r);
+        _hcr_put_str(r, parameters, "type", str_from_a(a, "object"));
+        _hcr_put(r, parameters, "properties", _hcr_obj(r));
+    }
+    var f = _hcr_obj(r);
+    _hcr_put_str(r, f, "name", name);
+    _hcr_put_str(r, f, "description", description);
+    _hcr_put(r, f, "parameters", parameters);
+    var t = _hcr_obj(r);
+    _hcr_put_str(r, t, "type", str_from_a(a, "function"));
+    _hcr_put(r, t, "function", f);
+    if (load64(r + _HCR_FAIL) != HOOSHC_OK) { return load64(r + _HCR_FAIL); }
+    if (bayan_json_v_arr_push_a(a, load64(r + _HCR_TOOLS), t) < 0) { return _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    return HOOSHC_OK;
+}
+
+# Any other field of the request, as a bayan value. Set each once.
+fn hooshc_set(r, name: cstring, val): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    _hcr_put(r, load64(r + _HCR_BODY), name, val);
+    return load64(r + _HCR_FAIL);
+}
+
+fn _hcr_set_str(r, name: cstring, s: Str): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    _hcr_put_str(r, load64(r + _HCR_BODY), name, s);
+    return load64(r + _HCR_FAIL);
+}
+
+fn _hcr_set_milli(r, name: cstring, milli): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    return hooshc_set(r, name, bayan_json_v_float_new_a(load64(r), f64_div(f64_from(milli), f64_from(1000))));
+}
+
+# "auto", "none" or "required", or with hooshc_tool_choice_one the one tool that must be called. Not every provider can
+# be told; hoosh's CHANGELOG (2.13.2) says what becomes of it.
+fn hooshc_tool_choice(r, word: Str): i64 { return _hcr_set_str(r, "tool_choice", word); }
+
+fn hooshc_tool_choice_one(r, name: Str): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    var f = _hcr_obj(r);
+    _hcr_put_str(r, f, "name", name);
+    var t = _hcr_obj(r);
+    _hcr_put_str(r, t, "type", str_from_a(load64(r), "function"));
+    _hcr_put(r, t, "function", f);
+    return hooshc_set(r, "tool_choice", t);
+}
+
+fn hooshc_max_tokens(r, n): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    return hooshc_set(r, "max_tokens", bayan_json_v_int_new_a(load64(r), n));
+}
+
+# In thousandths: 700 is 0.7.
+fn hooshc_temperature_milli(r, milli): i64 { return _hcr_set_milli(r, "temperature", milli); }
+fn hooshc_top_p_milli(r, milli): i64 { return _hcr_set_milli(r, "top_p", milli); }
+
+# "none", "minimal", "low", "medium", "high" or "xhigh".
+fn hooshc_reasoning_effort(r, word: Str): i64 { return _hcr_set_str(r, "reasoning_effort", word); }
+
+# The request's body, or 0 when it is not whole (hooshc_request_error says why).
+fn hooshc_request_json(r): Str {
+    if (hooshc_request_error(r) != HOOSHC_OK) { return 0; }
+    var s = bayan_json_v_build_a(load64(r), load64(r + _HCR_BODY));
+    if (s == 0) { _hcr_fail(r, HOOSHC_NO_MEMORY); }
+    return s;
+}
+
+fn hooshc_request_error(r): i64 {
+    if (r == 0) { return HOOSHC_NO_MEMORY; }
+    if (load64(r + _HCR_FAIL) != HOOSHC_OK) { return load64(r + _HCR_FAIL); }
+    if (bayan_json_v_arr_len(load64(r + _HCR_MSGS)) == 0) { return HOOSHC_BAD_REQUEST; }
+    return HOOSHC_OK;
+}
+
+# ── what came back ──
+# One record for a chat's reply, the model list and health. Every reader takes 0, which is what there is when there was
+# no memory for a record, and a text that is not there is the empty Str.
+
+const _HCP_ERROR   = 0;
+const _HCP_STATUS  = 8;       # HTTP's, or 0 when there was no answer
+const _HCP_MESSAGE = 16;
+const _HCP_DOC     = 24;      # the body as a bayan value, or 0
+const _HCP_CHOICE  = 32;      # choices[0]
+const _HCP_MSG     = 40;      # and its message
+const _HCP_CALLS   = 48;      # the message's tool_calls, or the list's data
+const _HCP_COUNT   = 56;      # how many of those there are
+const _HCP_ARGS    = 64;      # each call's arguments as a bayan value, 8 bytes a call
+const _HCP_SIZE    = 72;
+
+var _hc_nothing: i64[2];      # the empty Str
+
+fn _hc_empty(): Str {
+    store64(&_hc_nothing, "");
+    store64(&_hc_nothing + 8, 0);
+    return &_hc_nothing;
+}
+
+# The text obj[name], or the empty Str.
+fn _hc_str(obj, name: cstring): Str {
+    if (obj == 0) { return _hc_empty(); }
+    if (bayan_json_v_is_obj(obj) == 0) { return _hc_empty(); }
+    var v = bayan_json_v_obj_get_by_cstr(obj, name);
+    if (v == 0) { return _hc_empty(); }
+    if (bayan_json_v_is_str(v) == 0) { return _hc_empty(); }
+    return bayan_json_v_str(v);
+}
+
+# obj[name] when it is an object (list = 0) or an array (1), else 0.
+fn _hc_in(obj, name: cstring, list): i64 {
+    if (obj == 0) { return 0; }
+    if (bayan_json_v_is_obj(obj) == 0) { return 0; }
+    var v = bayan_json_v_obj_get_by_cstr(obj, name);
+    if (v == 0) { return 0; }
+    if (list == 1) { if (bayan_json_v_is_arr(v) == 1) { return v; } return 0; }
+    if (bayan_json_v_is_obj(v) == 1) { return v; }
+    return 0;
+}
+
+fn _hc_reply_new(a, error, status, message: Str): i64 {
+    var p = alloc_via(a, _HCP_SIZE);
+    if (p == 0) { return 0; }
+    memset(p, 0, _HCP_SIZE);
+    store64(p + _HCP_ERROR, error);
+    store64(p + _HCP_STATUS, status);
+    store64(p + _HCP_MESSAGE, message);
+    return p;
+}
+
+# An answer's status and body as a reply record: refused with hoosh's own words, or its body as a value.
+fn _hc_answer(a, status, body, len): i64 {
+    var p = _hc_reply_new(a, HOOSHC_OK, status, 0);
+    if (p == 0) { return 0; }
+    var doc = 0;
+    if (body != 0 && len > 0) { doc = bayan_json_v_parse_buf_a(a, body, len); }
+    store64(p + _HCP_DOC, doc);
+    if (status < 200 || status > 299) {
+        store64(p + _HCP_ERROR, HOOSHC_REFUSED);
+        var e = _hc_in(doc, "error", 0);
+        if (e != 0) { store64(p + _HCP_MESSAGE, _hc_str(e, "message")); }
+        else { store64(p + _HCP_MESSAGE, _hc_str(doc, "error")); }
+        return p;
+    }
+    if (doc == 0) { store64(p + _HCP_ERROR, HOOSHC_BAD_ANSWER); }
+    return p;
+}
+
+# A call's arguments as a value: an object, or 0 for a text that is not one, which a model can write. No text at all is
+# how some providers send a call without arguments.
+fn _hc_arguments(a, call): i64 {
+    var f = _hc_in(call, "function", 0);
+    var obj = _hc_in(f, "arguments", 0);
+    if (obj != 0) { return obj; }
+    var s = _hc_str(f, "arguments");
+    if (str_len(s) == 0) { return bayan_json_v_obj_new_a(a); }
+    var v = bayan_json_v_parse_buf_a(a, str_data(s), str_len(s));
+    if (v == 0) { return 0; }
+    if (bayan_json_v_is_obj(v) == 0) { return 0; }
+    return v;
+}
+
+# The answer to a chat request, from its HTTP status and body. hooshc_chat's own reader, for a program with a transport
+# of its own and for tests on recorded answers. The body is read in place and must last as long as the reply.
+fn hooshc_reply_a(a, status, body, len): i64 {
+    var p = _hc_answer(a, status, body, len);
+    if (hooshc_error(p) != HOOSHC_OK) { return p; }
+    var choices = _hc_in(load64(p + _HCP_DOC), "choices", 1);
+    var choice = 0;
+    if (choices != 0) { if (bayan_json_v_arr_len(choices) > 0) { choice = bayan_json_v_arr_get(choices, 0); } }
+    var msg = _hc_in(choice, "message", 0);
+    if (msg == 0) {
+        store64(p + _HCP_ERROR, HOOSHC_BAD_ANSWER);
+        return p;
+    }
+    store64(p + _HCP_CHOICE, choice);
+    store64(p + _HCP_MSG, msg);
+    var calls = _hc_in(msg, "tool_calls", 1);
+    if (calls == 0) { return p; }
+    var n = bayan_json_v_arr_len(calls);
+    if (n == 0) { return p; }
+    var args = alloc_via(a, n * 8);
+    if (args == 0) {
+        store64(p + _HCP_ERROR, HOOSHC_NO_MEMORY);
+        return p;
+    }
+    var i = 0;
+    while (i < n) {
+        store64(args + i * 8, _hc_arguments(a, bayan_json_v_arr_get(calls, i)));
+        i = i + 1;
+    }
+    store64(p + _HCP_CALLS, calls);
+    store64(p + _HCP_COUNT, n);
+    store64(p + _HCP_ARGS, args);
+    return p;
+}
+
+fn hooshc_error(p): i64 {
+    if (p == 0) { return HOOSHC_NO_MEMORY; }
+    return load64(p + _HCP_ERROR);
+}
+
+fn hooshc_status(p): i64 {
+    if (p == 0) { return 0; }
+    return load64(p + _HCP_STATUS);
+}
+
+# Why it failed, in hoosh's words when it said, else sandhi's or nothing.
+fn hooshc_message(p): Str {
+    if (p == 0) { return _hc_empty(); }
+    if (load64(p + _HCP_MESSAGE) == 0) { return _hc_empty(); }
+    return load64(p + _HCP_MESSAGE);
+}
+
+fn _hc_msg_str(p, name: cstring): Str {
+    if (p == 0) { return _hc_empty(); }
+    return _hc_str(load64(p + _HCP_MSG), name);
+}
+
+# The answer; empty when the model only called tools.
+fn hooshc_text(p): Str { return _hc_msg_str(p, "content"); }
+
+# What it thought on the way, where the provider shows it.
+fn hooshc_reasoning(p): Str { return _hc_msg_str(p, "reasoning_content"); }
+
+# "stop", "length" (cut at max_tokens), "tool_calls" or "content_filter".
+fn hooshc_finish(p): Str {
+    if (p == 0) { return _hc_empty(); }
+    return _hc_str(load64(p + _HCP_CHOICE), "finish_reason");
+}
+
+fn hooshc_model(p): Str {
+    if (p == 0) { return _hc_empty(); }
+    return _hc_str(load64(p + _HCP_DOC), "model");
+}
+
+# The whole body as a bayan value, for a field with no reader here, or 0.
+fn hooshc_body(p): i64 {
+    if (p == 0) { return 0; }
+    return load64(p + _HCP_DOC);
+}
+
+# A count of the usage, or -1 when hoosh sent none.
+fn _hc_usage(p, name: cstring): i64 {
+    var u = _hc_in(hooshc_body(p), "usage", 0);
+    if (u == 0) { return 0 - 1; }
+    var v = bayan_json_v_obj_get_by_cstr(u, name);
+    if (v == 0) { return 0 - 1; }
+    if (bayan_json_v_is_int(v) == 0) { return 0 - 1; }
+    return bayan_json_v_int(v);
+}
+
+fn hooshc_prompt_tokens(p): i64 { return _hc_usage(p, "prompt_tokens"); }
+fn hooshc_completion_tokens(p): i64 { return _hc_usage(p, "completion_tokens"); }
+
+# In millionths of a dollar; -1 when hoosh does not know the model's price.
+fn hooshc_cost_micro_usd(p): i64 { return _hc_usage(p, "cost_micro_usd"); }
+
+# Who answered: "anthropic", "ollama", ...
+fn hooshc_provider(p): Str { return _hc_str(_hc_in(hooshc_body(p), "usage", 0), "provider"); }
+
+# ── its tool calls ──
+
+fn hooshc_calls(p): i64 {
+    if (p == 0) { return 0; }
+    if (load64(p + _HCP_ARGS) == 0) { return 0; }
+    return load64(p + _HCP_COUNT);
+}
+
+fn _hc_call(p, i): i64 {
+    if (i < 0 || i >= hooshc_calls(p)) { return 0; }
+    return bayan_json_v_arr_get(load64(p + _HCP_CALLS), i);
+}
+
+fn hooshc_call_id(p, i): Str { return _hc_str(_hc_call(p, i), "id"); }
+fn hooshc_call_name(p, i): Str { return _hc_str(_hc_in(_hc_call(p, i), "function", 0), "name"); }
+
+# Its arguments: a bayan object, or 0 when what the model wrote is no JSON object. hooshc_call_arguments_text is what it
+# wrote, to tell it so.
+fn hooshc_call_arguments(p, i): i64 {
+    if (_hc_call(p, i) == 0) { return 0; }
+    return load64(load64(p + _HCP_ARGS) + i * 8);
+}
+
+fn hooshc_call_arguments_text(p, i): Str { return _hc_str(_hc_in(_hc_call(p, i), "function", 0), "arguments"); }
+
+# ── the calls ──
+
+# The gateway's answer to one request: sandhi's response, or a reply record for a failure at `fail`.
+fn _hc_send(c, a, path: cstring, body: Str, fail): i64 {
+    var base = load64(c + _HC_BASE);
+    var bn = strlen(base);
+    var pn = strlen(path);
+    var url = alloc_via(a, bn + pn + 1);
+    if (url == 0) { return 0; }
+    memcpy(url, base, bn);
+    memcpy(url + bn, path, pn + 1);
+    var resp = 0;
+    if (body != 0) {
+        resp = sandhi_http_post_opts_a(a, url, load64(c + _HC_HDRS), str_data(body), str_len(body),
+          load64(c + _HC_OPTS));
+    } else {
+        resp = sandhi_http_get_opts_a(a, url, load64(c + _HC_HDRS), load64(c + _HC_OPTS));
+    }
+    if (resp == 0) { return 0; }
+    var kind = sandhi_http_err_kind(resp);
+    if (kind == SANDHI_OK) { return resp; }
+    var why = HOOSHC_UNREACHABLE;
+    if (kind == SANDHI_ERR_TIMEOUT) { why = HOOSHC_TIMED_OUT; }
+    var said = 0;
+    if (sandhi_http_err_message(resp) != 0) { said = str_from_a(a, sandhi_http_err_message(resp)); }
+    store64(fail, _hc_reply_new(a, why, 0, said));
+    return 0;
+}
+
+# Send the request and wait for its answer: a reply record in the request's allocator, whose hooshc_error is HOOSHC_OK
+# or why not, or 0 when there was no memory for one, which hooshc_error calls HOOSHC_NO_MEMORY.
+fn hooshc_chat(c, r): i64 {
+    if (c == 0 || r == 0) { return 0; }
+    var a = load64(r);
+    var body = hooshc_request_json(r);
+    if (body == 0) { return _hc_reply_new(a, hooshc_request_error(r), 0, 0); }
+    var fail = 0;
+    var resp = _hc_send(c, a, "/v1/chat/completions", body, &fail);
+    if (resp == 0) { return fail; }
+    return hooshc_reply_a(a, sandhi_http_status(resp), sandhi_http_body(resp), sandhi_http_body_len(resp));
+}
+
+# The models the gateway offers: hooshc_models, then hooshc_model_id and hooshc_model_owner for each.
+fn hooshc_list_a(a, c): i64 {
+    if (c == 0) { return 0; }
+    var fail = 0;
+    var resp = _hc_send(c, a, "/v1/models", 0, &fail);
+    if (resp == 0) { return fail; }
+    return hooshc_list_reply_a(a, sandhi_http_status(resp), sandhi_http_body(resp), sandhi_http_body_len(resp));
+}
+
+fn hooshc_list(c): i64 { return hooshc_list_a(default_alloc(), c); }
+
+fn hooshc_list_reply_a(a, status, body, len): i64 {
+    var p = _hc_answer(a, status, body, len);
+    if (hooshc_error(p) != HOOSHC_OK) { return p; }
+    var data = _hc_in(load64(p + _HCP_DOC), "data", 1);
+    if (data == 0) {
+        store64(p + _HCP_ERROR, HOOSHC_BAD_ANSWER);
+        return p;
+    }
+    store64(p + _HCP_CALLS, data);
+    store64(p + _HCP_COUNT, bayan_json_v_arr_len(data));
+    return p;
+}
+
+fn hooshc_models(p): i64 {
+    if (p == 0) { return 0; }
+    if (load64(p + _HCP_CALLS) == 0 || load64(p + _HCP_ARGS) != 0) { return 0; }
+    return load64(p + _HCP_COUNT);
+}
+
+fn _hc_model(p, i): i64 {
+    if (i < 0 || i >= hooshc_models(p)) { return 0; }
+    return bayan_json_v_arr_get(load64(p + _HCP_CALLS), i);
+}
+
+fn hooshc_model_id(p, i): Str { return _hc_str(_hc_model(p, i), "id"); }
+fn hooshc_model_owner(p, i): Str { return _hc_str(_hc_model(p, i), "owned_by"); }
+
+# HOOSHC_OK when the gateway is up with a provider that answers, HOOSHC_REFUSED when it is up and none does, else why it
+# could not be asked. It needs no token.
+fn hooshc_health_a(a, c): i64 {
+    if (c == 0) { return HOOSHC_NO_MEMORY; }
+    var fail = 0;
+    var resp = _hc_send(c, a, "/v1/health", 0, &fail);
+    if (resp == 0) { return hooshc_error(fail); }
+    return hooshc_error(_hc_answer(a, sandhi_http_status(resp), sandhi_http_body(resp), sandhi_http_body_len(resp)));
+}
+
+fn hooshc_health(c): i64 { return hooshc_health_a(default_alloc(), c); }

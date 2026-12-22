@@ -68,7 +68,7 @@ within 14 days of confirmation.
   enables it.
 - **Request parsing**: request bodies are read by hand-written byte scanners
   (`jsonlite.cyr`, `reqparse.cyr`), not a general JSON parser. Four fuzz
-  targets (`fuzz/*.fcyr`) run in CI, and a body is capped at 1 MiB (a larger
+  targets (`fuzz/*.fcyr`) run in CI, and a body is capped at 8 MiB unless `[server] max_body_bytes` says otherwise (a larger
   `Content-Length` is answered 413 before anything is allocated for it).
 - **Audit chain**: the key comes from `[audit] signing_key`, which takes
   `$NAME`; keep it secret. Without one, a random 32-byte key is generated per

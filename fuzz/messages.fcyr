@@ -1,0 +1,205 @@
+# Fuzz: a client's messages on their way into each provider's body (2.13.2) — src/lib/turns.cyr, images.cyr, gemini.cyr
+# and provider.cyr's builders themselves, not a mirror of them.
+#
+# The messages are the client's bytes, and hoosh writes three shapes from them. The judge is bayan's tree parser, which
+# shares no code with the readers under test:
+#   - messages that are JSON make a body that is JSON, for Anthropic, Gemini, Ollama and every OpenAI-shaped provider;
+#   - what a tool said is never in a Gemini body as a text of the user's;
+#   - a body whose images were set aside is, once they are put back, the bytes it was, JSON or not.
+#
+# Exits non-zero only on a violation; a crash or hang is caught by CI's build+run under `timeout`.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/io.cyr"
+include "lib/hashmap.cyr"
+include "lib/fnptr.cyr"
+include "lib/chrono.cyr"
+include "lib/freelist.cyr"
+include "lib/bayan.cyr"
+include "lib/ct.cyr"
+include "lib/sigil.cyr"
+include "lib/sakshi.cyr"
+include "lib/ai-hwaccel.cyr"
+include "lib/tyche.cyr"
+include "lib/rosnet.cyr"
+include "lib/tentib.cyr"
+include "lib/cmdit.cyr"
+include "lib/hisab.cyr"
+include "lib/goonj.cyr"
+include "lib/naad.cyr"
+include "lib/svara.cyr"
+include "lib/varna.cyr"
+include "lib/shabdakosh.cyr"
+include "lib/shabda.cyr"
+include "src/vendor/bote-core.cyr"
+include "src/vendor/majra.cyr"
+include "src/vendor/szal-mcp.cyr"
+include "src/lib/types.cyr"
+include "src/lib/reqmem.cyr"
+include "src/lib/keep.cyr"
+include "src/lib/logging.cyr"
+include "src/lib/dlp.cyr"
+include "src/lib/ratelimit.cyr"
+include "src/lib/auth.cyr"
+include "src/lib/http_server.cyr"
+include "src/lib/jsonlite.cyr"
+include "src/lib/jsonsplice.cyr"
+include "src/lib/compact.cyr"
+include "src/lib/provider_err.cyr"
+include "src/lib/catalog.cyr"
+include "src/lib/outcome.cyr"
+include "src/lib/tentib_local.cyr"
+include "src/lib/svara_local.cyr"
+include "src/lib/urlparse.cyr"
+include "src/lib/mcp.cyr"
+include "src/lib/compression.cyr"
+include "src/lib/semantic.cyr"
+include "src/lib/trace.cyr"
+include "src/lib/route.cyr"
+include "src/lib/cache.cyr"
+include "src/lib/http_client.cyr"
+include "src/lib/clientwatch.cyr"
+include "src/lib/events.cyr"
+include "src/lib/hardware.cyr"
+include "src/lib/router.cyr"
+var _router = 0;                   # main.cyr's
+include "src/lib/health.cyr"
+include "src/lib/budget.cyr"
+include "src/lib/audit.cyr"
+include "src/lib/storage.cyr"
+include "src/lib/otlp.cyr"
+include "src/lib/turns.cyr"
+include "src/lib/images.cyr"
+include "src/lib/toolsig.cyr"
+include "src/lib/gemini.cyr"
+include "src/lib/provider.cyr"
+include "src/lib/retry.cyr"
+include "src/lib/relay.cyr"
+include "src/lib/reqparse.cyr"
+include "src/lib/cfgparse.cyr"
+include "src/lib/wq.cyr"
+include "src/lib/cli.cyr"
+include "src/lib/keyindex.cyr"
+include "src/lib/pricing.cyr"
+include "src/lib/metadata.cyr"
+include "src/lib/models.cyr"
+include "src/lib/metrics.cyr"
+
+fn _fail(what, p, n) {
+    println(what);
+    sys_write(1, p, n);
+    println("");
+    return 1;
+}
+
+fn _is_json(a, p, n) { return bayan_json_v_parse_buf_a(a, p, n) != 0; }
+
+# 1 when some content of the Gemini body has a text part that holds the tool's words.
+fn _tool_speaks(a, b) {
+    var turns = bayan_json_v_obj_get_by_cstr(bayan_json_v_parse_buf_a(a, b, strlen(b)), "contents");
+    var i = 0;
+    while (i < bayan_json_v_arr_len(turns)) {
+        var parts = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(turns, i), "parts");
+        var j = 0;
+        while (j < bayan_json_v_arr_len(parts)) {
+            var t = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(parts, j), "text");
+            if (t != 0) { if (str_contains(bayan_json_v_str(t), str_from_a(a, "TOOLSAID")) == 1) { return 1; } }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+var _jsons = 0;
+
+# `whole` is 1 for the corpus itself, whose tool messages are tool messages.
+fn _hammer(m, n, whole) {
+    req_arena_begin();
+    var a = req_arena();
+    var r[24];
+    images_set_aside(a, m, n, &r);
+    var back = images_put_back(a, load64(&r), load64(&r + 16));
+    if (memeq(back, m, n) == 0) { return _fail("FAIL: the images are not back where they were:", m, n); }
+    var is = _is_json(a, m, n);
+    var tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]";
+    var g = _build_gemini_body_a(a, "gemini-3.8-flash", m, n, tools, strlen(tools), 0);
+    var c = _build_anthropic_body_x(a, "claude-haiku-4-5", m, n, 0, tools, strlen(tools), 0, 0);
+    var o = _ollama_messages_convert_a(a, m, n);
+    var d = _openai_messages_convert_a(a, m, n, THINK_PART, 0);
+    if (is == 0) { return 0; }
+    _jsons = _jsons + 1;
+    if (_is_json(a, g, strlen(g)) == 0) { return _fail("FAIL: Gemini's body is not JSON, from:", m, n); }
+    if (_is_json(a, c, strlen(c)) == 0) { return _fail("FAIL: Anthropic's body is not JSON, from:", m, n); }
+    if (o != 0) { if (_is_json(a, o, strlen(o)) == 0) { return _fail("FAIL: Ollama's messages are not JSON, from:", m, n); } }
+    if (d != 0) { if (_is_json(a, d, strlen(d)) == 0) { return _fail("FAIL: Mistral's messages are not JSON, from:", m, n); } }
+    if (whole == 1) { if (_tool_speaks(a, g) == 1) { return _fail("FAIL: a tool speaks as the user, from:", m, n); } }
+    return 0;
+}
+
+fn _long(c, n) {
+    var p = alloc(n + 1);
+    memset(p, c, n);
+    store8(p + n, 0);
+    return p;
+}
+
+fn _cat(x, y) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, x);
+    str_builder_add_cstr(sb, y);
+    return sb_cstr(sb);
+}
+
+fn main() {
+    alloc_init();
+    crypto_tls_main_init();
+    toolsig_init();
+    var corpus = vec_new();
+    vec_push(corpus, "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\\n\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}]");
+    vec_push(corpus, "[{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"r \\\"q\\\"\",\"tool_calls\":[{\"id\":\"gm_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"S\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"gm_1\",\"content\":\"TOOLSAID\"}]");
+    vec_push(corpus, "[ {\"content\":\"\",\"role\":\"assistant\",\"reasoning\":\"r\"} , {\"tool_call_id\":\"x\",\"content\":[{\"type\":\"text\",\"text\":\"TOOLSAID\"}],\"role\":\"tool\",\"name\":\"g\"}]");
+    vec_push(corpus, _cat(_cat("[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", _long('A', 260)), "\"}},{\"type\":\"text\",\"text\":\"hoosh-img-a:0\"}]}]"));
+    var alphabet = "{}[]\":,\\ 0tan";
+    var alen = strlen(alphabet);
+    var buf = alloc(4096);
+    var ci = 0;
+    while (ci < vec_len(corpus)) {
+        var s = vec_get(corpus, ci);
+        var n = strlen(s);
+        if (_hammer(s, n, 1) != 0) { return 1; }
+        var at = 0;
+        while (at < n) {
+            # Cut here, with nothing behind the cut but the NUL every body has.
+            memcpy(buf, s, at);
+            store8(buf + at, 0);
+            if (_hammer(buf, at, 0) != 0) { return 1; }
+            # This byte replaced by each of the alphabet's, dropped, and doubled.
+            memcpy(buf, s, n + 1);
+            var k = 0;
+            while (k < alen) {
+                store8(buf + at, load8(alphabet + k));
+                if (_hammer(buf, n, 0) != 0) { return 1; }
+                k = k + 1;
+            }
+            memcpy(buf, s, at);
+            memcpy(buf + at, s + at + 1, n - at);
+            if (_hammer(buf, n - 1, 0) != 0) { return 1; }
+            store8(buf + at, load8(s + at));
+            memcpy(buf + at + 1, s + at, n - at + 1);
+            if (_hammer(buf, n + 1, 0) != 0) { return 1; }
+            at = at + 1;
+        }
+        ci = ci + 1;
+    }
+    if (_jsons < 1000) { return _fail("FAIL: too few of the inputs were JSON to say anything", "", 0); }
+    println("messages: ok");
+    return 0;
+}
+
+var r = main();
+sys_exit(r);

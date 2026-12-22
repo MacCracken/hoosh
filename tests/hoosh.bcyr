@@ -74,6 +74,7 @@ include "src/lib/trace.cyr"
 include "src/lib/route.cyr"
 include "src/lib/cache.cyr"
 include "src/lib/http_client.cyr"
+include "src/lib/clientwatch.cyr"
 include "src/lib/events.cyr"
 include "src/lib/hardware.cyr"
 include "src/lib/router.cyr"
@@ -84,8 +85,13 @@ include "src/lib/budget.cyr"
 include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
 include "src/lib/otlp.cyr"
+include "src/lib/turns.cyr"
+include "src/lib/images.cyr"
+include "src/lib/toolsig.cyr"
+include "src/lib/gemini.cyr"
 include "src/lib/provider.cyr"
 include "src/lib/retry.cyr"
+include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
 include "src/lib/cfgparse.cyr"
 include "src/lib/wq.cyr"
@@ -715,7 +721,7 @@ fn main() {
     i = 0;
     while (i < 100000) {
         req_arena_begin();
-        _cache_key_a(ra, b_llama3, rb_body, rb_blen);
+        _cache_key_a(ra, b_llama3, rb_body, rb_blen, 0);
         i = i + 1;
     }
     bench_batch_stop(b, 100000);
@@ -728,7 +734,7 @@ fn main() {
     i = 0;
     while (i < 100000) {
         req_arena_begin();
-        _chat_completion_body_a(ra, b_llama3, rb_text, 42, 17, 0, 0, 0, 0, rb_prov, FIN_STOP);
+        _chat_completion_body_a(ra, b_llama3, rb_text, 0, 42, 17, 0, 0, 0, 0, rb_prov, FIN_STOP);
         i = i + 1;
     }
     bench_batch_stop(b, 100000);
@@ -776,6 +782,82 @@ fn main() {
         i = i + 1;
     }
     bench_batch_stop(b, 5000);
+    bench_report(b);
+
+    # 2.13.2: the same history for Gemini, with the call and its result as Gemini's own parts (gemini.cyr).
+    var gm_model = _b_s("gemini-3.8-flash");
+    toolsig_init();
+    b = bench_new("gemini_body_tool_call_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        _build_gemini_body_a(ra, gm_model, js_msgs, js_mlen, js_tools, js_tlen, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+
+    # 2.13.2: what a request with no image in it pays for those that have one (images.cyr), over the same 4 KB, and what
+    # a megabyte of image costs from the client's body to the provider's.
+    var im_out[24];
+    b = bench_new("images_none_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 20000) {
+        images_set_aside(ra, js_msgs, js_mlen, &im_out);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20000);
+    bench_report(b);
+
+    var im_sb = str_builder_new();
+    str_builder_add_cstr(im_sb, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is this?\"},{\"type\":\"image_url\",");
+    str_builder_add_cstr(im_sb, "\"image_url\":{\"url\":\"data:image/png;base64,");
+    i = 0;
+    while (i < 16384) {
+        str_builder_add_cstr(im_sb, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9Q");
+        i = i + 1;
+    }
+    str_builder_add_cstr(im_sb, "\"}}]}]");
+    var im_msgs = str_data(str_builder_build(im_sb));
+    var im_len = strlen(im_msgs);
+    b = bench_new("image_1mb_to_anthropic");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100) {
+        req_arena_begin();
+        images_set_aside(ra, im_msgs, im_len, &im_out);
+        var im_body = _build_anthropic_body_x(ra, b_llama3, load64(&im_out), load64(&im_out + 8), 0, 0, 0, 0, 0);
+        images_put_back(ra, im_body, load64(&im_out + 16));
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100);
+    bench_report(b);
+    req_arena_begin();
+
+    # 2.13.2: a turn's thinking on its way back to a provider with its own name for it, and one that has none in it.
+    var th_msgs = _b_s("[{\"role\":\"user\",\"content\":\"What is 17 times 3?\"},{\"role\":\"assistant\",\"content\":\"51\",\"reasoning_content\":\"17 times 3 is 51.\"},{\"role\":\"user\",\"content\":\"And times 4?\"}]");
+    var th_len = strlen(th_msgs);
+    b = bench_new("thinking_back_renamed");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100000) {
+        req_arena_begin();
+        _openai_messages_convert_a(ra, th_msgs, th_len, THINK_NAMED, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100000);
+    bench_report(b);
+
+    b = bench_new("thinking_back_none");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100000) {
+        _openai_messages_convert_a(ra, rb_msgs, rb_mlen, THINK_NAMED, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100000);
     bench_report(b);
 
     # 2.13.0: the same for a client that asks for the prompt cache: its breakpoints, and the messages as blocks.

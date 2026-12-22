@@ -1,0 +1,551 @@
+# turns.cyr — a client's message, read once, and written in a provider's shape (2.13.2).
+#
+# A TURN is one message of the client's `messages`: its role, where its content is, its tool calls, its thinking, and
+# the call it answers. Every provider's body is built from these, so what a message says is read in one place. Through
+# 2.13.1 each builder looked for the keys it knew, anywhere in the message, and copied what it did not know or left it
+# out. So an image went to a provider in a shape it does not take, a Gemini body had no tool calls in it and gave their
+# results as the user's words, and `reasoning_content` went to providers that refuse it.
+#
+# The members are the message's own (_json_member): a "content" inside a tool call's arguments is not the message's.
+# Nothing is decoded. A span is the client's own bytes between the quotes, and goes between quotes again.
+#
+# Requires: reqmem.cyr (the builders), jsonlite.cyr (the member walk), outcome.cyr (_oc_str_at), compression.cyr
+# (_cmp_substr), types.cyr (Provider).
+
+enum TurnRole {
+    TR_USER      = 0;     # and any role not named here
+    TR_SYSTEM    = 1;     # "system", and "developer", OpenAI's newer word for it
+    TR_ASSISTANT = 2;
+    TR_TOOL      = 3;     # "tool", and "function", its older word
+}
+
+const TURN_P       = 0;      # the message object, and its length at +8
+const TURN_LEN     = 8;
+const TURN_ROLE    = 16;
+const TURN_CONTENT = 24;     # the index of its content's value, or -1
+const TURN_CALLS   = 32;     # the index of its tool_calls array, or -1: none, or an empty one
+const TURN_THINK   = 40;     # its thinking, as a span: reasoning_content, or `reasoning` where there is none
+const TURN_ID      = 56;     # tool_call_id, a span
+const TURN_NAME    = 72;     # name, a span
+const TURN_SIZE    = 88;
+
+# 1 when the key in `key` (_json_member) is `name`.
+fn _key_is(key, name) {
+    var n = strlen(name);
+    if (load64(key + 8) != n) { return 0; }
+    return memeq(load64(key), name, n);
+}
+
+# 1 when the span at `s` is `word`.
+fn _span_is(s, word) { return _key_is(s, word); }
+
+fn _turn_role(p, len, i) {
+    var s[16];
+    if (_oc_str_at(p, len, i, &s) == 0) { return TR_USER; }
+    if (_span_is(&s, "assistant") == 1) { return TR_ASSISTANT; }
+    if (_span_is(&s, "system") == 1 || _span_is(&s, "developer") == 1) { return TR_SYSTEM; }
+    if (_span_is(&s, "tool") == 1 || _span_is(&s, "function") == 1) { return TR_TOOL; }
+    return TR_USER;
+}
+
+# The message object p[0..len) into `t` (TURN_SIZE bytes).
+fn turn_read(p, len, t) {
+    memset(t, 0, TURN_SIZE);
+    store64(t + TURN_P, p);
+    store64(t + TURN_LEN, len);
+    store64(t + TURN_CONTENT, 0 - 1);
+    store64(t + TURN_CALLS, 0 - 1);
+    var key[16];
+    var named = 0;                    # the thinking came as reasoning_content
+    var i = _json_member(p, len, 1, &key);
+    while (i >= 0) {
+        if (_key_is(&key, "role") == 1) { store64(t + TURN_ROLE, _turn_role(p, len, i)); }
+        elif (_key_is(&key, "content") == 1) { store64(t + TURN_CONTENT, i); }
+        elif (_key_is(&key, "tool_calls") == 1) {
+            if (load8(p + i) == 91) {
+                var c = _json_ws(p, len, i + 1);
+                if (c < len && load8(p + c) == 123) { store64(t + TURN_CALLS, i); }
+            }
+        }
+        elif (_key_is(&key, "reasoning_content") == 1) { named = named | _oc_str_at(p, len, i, t + TURN_THINK); }
+        elif (_key_is(&key, "reasoning") == 1) { if (named == 0) { _oc_str_at(p, len, i, t + TURN_THINK); } }
+        elif (_key_is(&key, "tool_call_id") == 1) { _oc_str_at(p, len, i, t + TURN_ID); }
+        elif (_key_is(&key, "name") == 1) { _oc_str_at(p, len, i, t + TURN_NAME); }
+        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+    }
+    return 0;
+}
+
+# The messages array in p[0..len): `i = turn_next(p, len, turns_open(p, len), t)` reads the first message into `t`, and
+# the same with `i` each one after it; -1 when there is no other.
+fn turns_open(p, len) {
+    var i = 0;
+    while (i < len && load8(p + i) != 91) { i = i + 1; }
+    return i + 1;
+}
+
+fn turn_next(p, len, i, t) {
+    i = _json_ws(p, len, i);
+    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    if (i >= len || load8(p + i) != 123) { return 0 - 1; }
+    var e = _json_span_end(p, len, i);
+    turn_read(p + i, e - i, t);
+    return e;
+}
+
+# ── content ──
+# A string, or a list of parts: {"type":"text","text":".."} and {"type":"image_url","image_url":{"url":".."}}.
+
+enum PartKind {
+    PART_TEXT  = 1;
+    PART_IMAGE = 2;
+    PART_OTHER = 3;     # not one hoosh knows (audio, a file, or a provider's own): the provider is given it, or not
+}
+
+const PART_KIND = 0;
+const PART_AT   = 8;      # the part's own bytes, from here to PART_END, in the message
+const PART_END  = 16;
+const PART_SPAN = 24;     # the text, or the image's url, as a span
+const PART_MARK = 40;     # the index of its cache_control, or -1
+const PART_SIZE = 48;
+
+fn turn_has_list(t) {
+    var c = load64(t + TURN_CONTENT);
+    if (c < 0) { return 0; }
+    return load8(load64(t) + c) == 91;
+}
+
+# The string content of `t` into the span `out`: 1, or 0 when it is empty, null, absent or a list.
+fn turn_string(t, out) {
+    store64(out, 0);
+    store64(out + 8, 0);
+    var c = load64(t + TURN_CONTENT);
+    if (c < 0) { return 0; }
+    return _oc_str_at(load64(t), load64(t + TURN_LEN), c, out);
+}
+
+# The parts of a list content, as turn_next: `i = part_next(t, load64(t + TURN_CONTENT) + 1, part)`.
+fn part_next(t, i, part) {
+    var p = load64(t);
+    var len = load64(t + TURN_LEN);
+    i = _json_ws(p, len, i);
+    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    if (i >= len || load8(p + i) == 93) { return 0 - 1; }
+    var e = _json_value_end(p, len, i);
+    if (e <= i) { return 0 - 1; }
+    memset(part, 0, PART_SIZE);
+    store64(part + PART_KIND, PART_OTHER);
+    store64(part + PART_AT, i);
+    store64(part + PART_END, e);
+    store64(part + PART_MARK, 0 - 1);
+    if (load8(p + i) == 34) {                      # a bare string among them is its text
+        _oc_str_at(p, len, i, part + PART_SPAN);
+        store64(part + PART_KIND, PART_TEXT);
+        return e;
+    }
+    if (load8(p + i) == 123) { _part_read(p, len, i, part); }
+    return e;
+}
+
+fn _part_read(p, len, i, part) {
+    var key[16];
+    var type[16];
+    store64(&type, 0);
+    store64(&type + 8, 0);
+    var text = 0 - 1;
+    var image = 0 - 1;
+    i = _json_member(p, len, i + 1, &key);
+    while (i >= 0) {
+        if (_key_is(&key, "type") == 1) { _oc_str_at(p, len, i, &type); }
+        elif (_key_is(&key, "text") == 1) { text = i; }
+        elif (_key_is(&key, "image_url") == 1) { image = i; }
+        elif (_key_is(&key, "cache_control") == 1) { store64(part + PART_MARK, i); }
+        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+    }
+    if (image >= 0 && _span_is(&type, "image_url") == 1) {
+        if (load8(p + image) == 123) { image = _json_own_value(p, len, image, "url", 3); }
+        if (image >= 0 && _oc_str_at(p, len, image, part + PART_SPAN) == 1) { store64(part + PART_KIND, PART_IMAGE); }
+        return 0;
+    }
+    if (text < 0 || load8(p + text) != 34) { return 0; }
+    if (load64(&type + 8) > 0 && _span_is(&type, "text") == 0 && _span_is(&type, "input_text") == 0) { return 0; }
+    _oc_str_at(p, len, text, part + PART_SPAN);
+    store64(part + PART_KIND, PART_TEXT);
+    return 0;
+}
+
+# The turn's text: its string content, or its text parts with a line break between two. Returns the bytes added.
+fn turn_text(sb, t) {
+    var s[16];
+    var had = sb_len(sb);
+    if (turn_has_list(t) == 0) {
+        if (turn_string(t, &s) == 1) { sb_add_bytes(sb, load64(&s), load64(&s + 8)); }
+        return sb_len(sb) - had;
+    }
+    var part[PART_SIZE];
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        if (load64(&part + PART_KIND) == PART_TEXT && load64(&part + PART_SPAN + 8) > 0) {
+            if (sb_len(sb) > had) { str_builder_add_cstr(sb, "\\n"); }
+            sb_add_bytes(sb, load64(&part + PART_SPAN), load64(&part + PART_SPAN + 8));
+        }
+        i = part_next(t, i, &part);
+    }
+    return sb_len(sb) - had;
+}
+
+# ── an image's url ──
+
+const IMG_MIME = 0;       # "image/png", a span
+const IMG_DATA = 16;      # its base64, a span
+const IMG_SIZE = 32;
+
+# 1 when the url is `data:<type>;base64,<data>`, and `out` says where the two are. 0 is a url to fetch it from. A
+# client may write "image\/png": the bytes go out as they came, and JSON reads both the same.
+fn image_data(url, n, out) {
+    if (n < 13 || memeq(url, "data:", 5) == 0) { return 0; }
+    var i = 5;
+    var type_end = 0;
+    while (i + 8 <= n && i < 160) {
+        if (load8(url + i) == 44) { return 0; }
+        if (load8(url + i) == 59) {
+            if (type_end == 0) { type_end = i; }
+            if (memeq(url + i, ";base64,", 8) == 1) {
+                store64(out + IMG_MIME, url + 5);
+                store64(out + IMG_MIME + 8, type_end - 5);
+                store64(out + IMG_DATA, url + i + 8);
+                store64(out + IMG_DATA + 8, n - i - 8);
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── tool calls ──
+
+const CALL_ID    = 0;      # spans: the id, the function's name
+const CALL_NAME  = 16;
+const CALL_FN    = 32;     # the function object, as a span
+const CALL_SIG   = 48;     # extra_content.google.thought_signature (gemini.cyr), a span
+const CALL_AT    = 64;     # the call's own bytes, from here to CALL_END, in the message
+const CALL_END   = 72;
+const CALL_SIZE  = 80;
+
+# The turn's calls, as turn_next: `i = call_next(t, load64(t + TURN_CALLS) + 1, call)`.
+fn call_next(t, i, call) {
+    var p = load64(t);
+    var len = load64(t + TURN_LEN);
+    i = _json_ws(p, len, i);
+    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    if (i >= len || load8(p + i) != 123) { return 0 - 1; }
+    memset(call, 0, CALL_SIZE);
+    var e = _json_span_end(p, len, i);
+    store64(call + CALL_AT, i);
+    store64(call + CALL_END, e);
+    var key[16];
+    var m = _json_member(p, len, i + 1, &key);
+    while (m >= 0) {
+        if (_key_is(&key, "id") == 1) { _oc_str_at(p, len, m, call + CALL_ID); }
+        elif (_key_is(&key, "function") == 1 && load8(p + m) == 123) {
+            store64(call + CALL_FN, p + m);
+            store64(call + CALL_FN + 8, _json_span_end(p, len, m) - m);
+            var nm = _json_own_value(p, len, m, "name", 4);
+            if (nm >= 0) { _oc_str_at(p, len, nm, call + CALL_NAME); }
+        }
+        elif (_key_is(&key, "extra_content") == 1) {
+            var g = _json_own_value(p, len, m, "google", 6);
+            var sig = _json_own_value(p, len, g, "thought_signature", 17);
+            if (sig >= 0) { _oc_str_at(p, len, sig, call + CALL_SIG); }
+        }
+        m = _json_member(p, len, _json_value_end(p, len, m), &key);
+    }
+    return e;
+}
+
+# ── what a provider does with the thinking a client sends back (2.13.2) ──
+# DeepSeek refuses a request with tools whose assistant messages come back without it. Groq and Anthropic refuse the
+# field, Mistral wants it as a part of the content, and vLLM and Ollama call it something else. thoth found the rules
+# and their pages (docs/sources.md).
+
+enum ThinkIn {
+    THINK_AS_IS = 0;      # the client's own field: DeepSeek, OpenRouter, llama.cpp, LM Studio and the rest
+    THINK_DROP  = 1;
+    THINK_NAMED = 2;      # `reasoning`
+    THINK_PART  = 3;      # a {"type":"thinking"} part before the text
+}
+
+# For an OpenAI-shaped body. OpenAI's own endpoint has never sent any and its messages have no field for it. An `openai`
+# route to another address is some other server that speaks its protocol, and gets the field. `reasons` is what the
+# provider's list says of the model: 0 when it says that it does not think.
+fn thinking_in(prov, base, reasons) {
+    if (prov == PROV_GROQ) { return THINK_DROP; }
+    if (prov == PROV_VLLM || prov == PROV_OLLAMA) { return THINK_NAMED; }
+    if (prov == PROV_MISTRAL) {
+        if (reasons == 0) { return THINK_DROP; }
+        return THINK_PART;
+    }
+    if (prov == PROV_OPENAI && url_is_openai(base) == 1) { return THINK_DROP; }
+    return THINK_AS_IS;
+}
+
+fn _sb_add_quoted(sb, span) {
+    str_builder_putc(sb, 34);
+    sb_add_bytes(sb, load64(span), load64(span + 8));
+    str_builder_putc(sb, 34);
+    return 0;
+}
+
+# The tool_calls of `t` as the client sent them, without the `extra_content` hoosh put there for Gemini.
+fn _calls_without_extra(sb, t) {
+    var p = load64(t);
+    var len = load64(t + TURN_LEN);
+    var call[CALL_SIZE];
+    var key[16];
+    var first = 1;
+    str_builder_putc(sb, '[');
+    var i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        if (first == 0) { str_builder_putc(sb, ','); }
+        first = 0;
+        str_builder_putc(sb, '{');
+        var some = 0;
+        var m = _json_member(p, len, load64(&call + CALL_AT) + 1, &key);
+        while (m >= 0) {
+            var e = _json_value_end(p, len, m);
+            if (_key_is(&key, "extra_content") == 0) { some = _sb_add_member(sb, some, &key, p + m, e - m); }
+            m = _json_member(p, len, e, &key);
+        }
+        str_builder_putc(sb, '}');
+        i = call_next(t, i, &call);
+    }
+    str_builder_putc(sb, ']');
+    return 0;
+}
+
+# `"key":value`, after a comma when there was `some` before it. Returns 1, the next one's `some`.
+fn _sb_add_member(sb, some, key, v, n) {
+    if (some == 1) { str_builder_putc(sb, ','); }
+    _sb_add_quoted(sb, key);
+    str_builder_putc(sb, ':');
+    sb_add_bytes(sb, v, n);
+    return 1;
+}
+
+# Mistral's: [{"type":"thinking","thinking":[{"type":"text","text":".."}]}, then what the content had.
+fn _sb_add_thinking_content(sb, t) {
+    str_builder_add_cstr(sb, "[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":");
+    _sb_add_quoted(sb, t + TURN_THINK);
+    str_builder_add_cstr(sb, "}]}");
+    var s[16];
+    if (turn_string(t, &s) == 1) {
+        str_builder_add_cstr(sb, ",{\"type\":\"text\",\"text\":");
+        _sb_add_quoted(sb, &s);
+        str_builder_putc(sb, '}');
+    }
+    if (turn_has_list(t) == 1) {
+        var part[PART_SIZE];
+        var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+        while (i >= 0) {
+            str_builder_putc(sb, ',');
+            sb_add_bytes(sb, load64(t) + load64(&part + PART_AT), load64(&part + PART_END) - load64(&part + PART_AT));
+            i = part_next(t, i, &part);
+        }
+    }
+    str_builder_putc(sb, ']');
+    return 0;
+}
+
+# One assistant message, member by member, with its thinking as `mode` says.
+fn _openai_message(sb, t, mode, keep_extra) {
+    var p = load64(t);
+    var len = load64(t + TURN_LEN);
+    var thinks = load64(t + TURN_THINK + 8) > 0;
+    var key[16];
+    var some = 0;
+    str_builder_putc(sb, '{');
+    var i = _json_member(p, len, 1, &key);
+    while (i >= 0) {
+        var e = _json_value_end(p, len, i);
+        if (mode != THINK_AS_IS && (_key_is(&key, "reasoning_content") == 1 || _key_is(&key, "reasoning") == 1)) {
+            # left out here, and written below when the provider takes it
+        } elif (mode == THINK_PART && thinks == 1 && _key_is(&key, "content") == 1) {
+            # with the thinking, below
+        } elif (keep_extra == 0 && load64(t + TURN_CALLS) == i) {
+            if (some == 1) { str_builder_putc(sb, ','); }
+            str_builder_add_cstr(sb, "\"tool_calls\":");
+            _calls_without_extra(sb, t);
+            some = 1;
+        } else {
+            some = _sb_add_member(sb, some, &key, p + i, e - i);
+        }
+        i = _json_member(p, len, e, &key);
+    }
+    if (thinks == 1 && mode == THINK_NAMED) {
+        str_builder_add_cstr(sb, ",\"reasoning\":");
+        _sb_add_quoted(sb, t + TURN_THINK);
+    }
+    if (thinks == 1 && mode == THINK_PART) {
+        str_builder_add_cstr(sb, ",\"content\":");
+        _sb_add_thinking_content(sb, t);
+    }
+    str_builder_putc(sb, '}');
+    return 0;
+}
+
+# The messages for an OpenAI-shaped provider, or 0 when they go as the client sent them, which is nearly always: they do
+# when no message has any thinking or a Gemini signature in it, found by one look for their keys.
+fn _openai_messages_convert_a(a, raw, len, mode, keep_extra) {
+    var thinks = 0;
+    if (mode != THINK_AS_IS) { thinks = _cmp_substr(raw, len, "\"reasoning", 10) >= 0; }
+    var extra = 0;
+    if (keep_extra == 0) { extra = _cmp_substr(raw, len, "\"extra_content\"", 15) >= 0; }
+    if (thinks == 0 && extra == 0) { return 0; }
+    var sb = sb_room_a(a, len + 1024);
+    var t[TURN_SIZE];
+    var first = 1;
+    str_builder_putc(sb, '[');
+    var i = turn_next(raw, len, turns_open(raw, len), &t);
+    while (i >= 0) {
+        if (first == 0) { str_builder_putc(sb, ','); }
+        first = 0;
+        if (load64(&t + TURN_ROLE) == TR_ASSISTANT) { _openai_message(sb, &t, mode, keep_extra); }
+        else { sb_add_bytes(sb, load64(&t), load64(&t + TURN_LEN)); }
+        i = turn_next(raw, len, i, &t);
+    }
+    str_builder_putc(sb, ']');
+    return sb_cstr(sb);
+}
+
+# ── Ollama's /api/chat ──
+# Its messages are nearly OpenAI's. Three things are not: a tool call's `arguments` are an object (2.6.1: a string is
+# refused, "Value looks like object, but can't find closing '}' symbol"), the thinking is `thinking`, and content is a
+# string with the images beside it, as base64 with no `data:` before it (both 2.13.2). A message with none of the three
+# goes as the client sent it.
+#
+# Returns the messages as a cstr in `a`, or 0 when all of them go as they are.
+fn _ollama_messages_convert_a(a, raw, len) {
+    var sb = sb_room_a(a, len + 256);
+    var t[TURN_SIZE];
+    var any = 0;
+    var first = 1;
+    str_builder_putc(sb, '[');
+    var i = turn_next(raw, len, turns_open(raw, len), &t);
+    while (i >= 0) {
+        if (first == 0) { str_builder_putc(sb, ','); }
+        first = 0;
+        var thinks = 0;
+        if (load64(&t + TURN_ROLE) == TR_ASSISTANT) { thinks = load64(&t + TURN_THINK + 8) > 0; }
+        if (load64(&t + TURN_CALLS) >= 0 || thinks == 1 || turn_has_list(&t) == 1) {
+            _ollama_message(sb, &t);
+            any = 1;
+        } else {
+            sb_add_bytes(sb, load64(&t), load64(&t + TURN_LEN));
+        }
+        i = turn_next(raw, len, i, &t);
+    }
+    str_builder_putc(sb, ']');
+    if (any == 0) { return 0; }
+    return sb_cstr(sb);
+}
+
+fn _ollama_messages_convert(raw, len) { return _ollama_messages_convert_a(default_alloc(), raw, len); }
+
+fn _ollama_message(sb, t) {
+    var role = load64(t + TURN_ROLE);
+    var word = "user";
+    if (role == TR_SYSTEM) { word = "system"; }
+    if (role == TR_ASSISTANT) { word = "assistant"; }
+    if (role == TR_TOOL) { word = "tool"; }
+    str_builder_add_cstr(sb, "{\"role\":\"");
+    str_builder_add_cstr(sb, word);
+    str_builder_add_cstr(sb, "\",\"content\":\"");
+    turn_text(sb, t);
+    str_builder_putc(sb, 34);
+    if (role == TR_ASSISTANT && load64(t + TURN_THINK + 8) > 0) {
+        str_builder_add_cstr(sb, ",\"thinking\":");
+        _sb_add_quoted(sb, t + TURN_THINK);
+    }
+    if (role == TR_TOOL && load64(t + TURN_ID + 8) > 0) {
+        str_builder_add_cstr(sb, ",\"tool_call_id\":");
+        _sb_add_quoted(sb, t + TURN_ID);
+    }
+    if (turn_has_list(t) == 1) { _ollama_images(sb, t); }
+    if (load64(t + TURN_CALLS) >= 0) { _ollama_calls(sb, t); }
+    str_builder_putc(sb, '}');
+    return 0;
+}
+
+# ,"images":["<base64>",..]. A url to fetch has been refused by then (images.cyr images_refused).
+fn _ollama_images(sb, t) {
+    var part[PART_SIZE];
+    var img[IMG_SIZE];
+    var n = 0;
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        if (load64(&part + PART_KIND) == PART_IMAGE
+          && image_data(load64(&part + PART_SPAN), load64(&part + PART_SPAN + 8), &img) == 1) {
+            if (n == 0) { str_builder_add_cstr(sb, ",\"images\":["); } else { str_builder_putc(sb, ','); }
+            _sb_add_quoted(sb, &img + IMG_DATA);
+            n = n + 1;
+        }
+        i = part_next(t, i, &part);
+    }
+    if (n > 0) { str_builder_putc(sb, ']'); }
+    return n;
+}
+
+fn _ollama_calls(sb, t) {
+    var call[CALL_SIZE];
+    var first = 1;
+    str_builder_add_cstr(sb, ",\"tool_calls\":[");
+    var i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        if (load64(&call + CALL_NAME + 8) > 0) {
+            if (first == 0) { str_builder_putc(sb, ','); }
+            first = 0;
+            str_builder_add_cstr(sb, "{\"id\":");
+            _sb_add_quoted(sb, &call + CALL_ID);
+            str_builder_add_cstr(sb, ",\"type\":\"function\",\"function\":{\"name\":");
+            _sb_add_quoted(sb, &call + CALL_NAME);
+            str_builder_add_cstr(sb, ",\"arguments\":");
+            # a STRING holding the OBJECT Ollama requires, or that object already
+            _sb_add_call_args(sb, load64(&call + CALL_FN), load64(&call + CALL_FN + 8), load64(&call + CALL_NAME),
+              load64(&call + CALL_NAME + 8), 1);
+            str_builder_add_cstr(sb, "}}");
+        }
+        i = call_next(t, i, &call);
+    }
+    str_builder_putc(sb, ']');
+    return 0;
+}
+
+# ── tool_choice (2.13.2: read by nothing until then) ──
+
+enum ToolChoice {
+    CHOICE_AUTO     = 0;      # "auto", absent, or a shape hoosh does not know
+    CHOICE_NONE     = 1;
+    CHOICE_REQUIRED = 2;      # "required", and Mistral's "any"
+    CHOICE_ONE      = 3;      # {"type":"function","function":{"name":".."}}
+}
+
+# What the raw value p[0..n) of a tool_choice asks for; `name` receives the one tool's name, a span.
+fn tool_choice_kind(p, n, name) {
+    store64(name, 0);
+    store64(name + 8, 0);
+    if (p == 0 || n < 2) { return CHOICE_AUTO; }
+    if (load8(p) == 34) {
+        var s[16];
+        store64(&s, p + 1);
+        store64(&s + 8, n - 2);
+        if (_span_is(&s, "none") == 1) { return CHOICE_NONE; }
+        if (_span_is(&s, "required") == 1 || _span_is(&s, "any") == 1) { return CHOICE_REQUIRED; }
+        return CHOICE_AUTO;
+    }
+    var f = _json_own_value(p, n, 0, "function", 8);
+    var nm = _json_own_value(p, n, f, "name", 4);
+    if (nm < 0) { return CHOICE_AUTO; }
+    if (_oc_str_at(p, n, nm, name) == 0) { return CHOICE_AUTO; }
+    return CHOICE_ONE;
+}

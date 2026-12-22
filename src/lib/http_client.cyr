@@ -66,22 +66,6 @@ fn stream_line_grow(a, line, cap) {
     return b;
 }
 
-# A local stream's silence after one backend read (2.7.0 keep-alive). `idle_s` is the silence so far, `n` what
-# sys_read returned on a socket whose read times out every SSE_KEEPALIVE_S (http_server.cyr). A timeout (-EAGAIN)
-# adds SSE_KEEPALIVE_S, and the caller sends an SSE comment so a proxy's idle timeout does not cut the stream; data
-# resets the silence to 0. Returns the new silence, or -1 when the stream should end: the backend closed or failed,
-# or HTTP_IO_TIMEOUT_S passed with nothing from it. handle_chat_stream's local loop; the tests had a copy of it
-# through 2.9.21.
-fn sse_idle_next(idle_s, n) {
-    if (n == 0 - EAGAIN) {
-        var idle = idle_s + SSE_KEEPALIVE_S;
-        if (idle >= HTTP_IO_TIMEOUT_S) { return 0 - 1; }
-        return idle;
-    }
-    if (n <= 0) { return 0 - 1; }
-    return 0;
-}
-
 # Generic request header for an arbitrary method (GET/POST/DELETE/...).
 # method must be a cstr like "POST" or "DELETE"; a single space follows it.
 # Returns the header length, or -1 if it would not fit in `cap` bytes.
@@ -185,8 +169,11 @@ fn http_req_local(method, base_url, path, body, body_len) {
     var hdr = scr + LH_HDR;
     var hlen = _build_req_header(hdr, method, path, host, body_len, 2048);
     if (hlen < 0) { sock_close(fd); return 0; }
-    sys_write(fd, hdr, hlen);
-    if (body_len > 0) { sys_write(fd, body, body_len); }
+    # 2.13.2: through http_write_all, since a body with an image in it is longer than one write may take.
+    if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
+        sock_close(fd);
+        return 0;
+    }
     # One byte of headroom: the read cap stays at HTTP_RESP_CAP, but
     # jsonlite's extractors do `store8(body + len, 0)` on the returned span,
     # which lands one past the allocation when a provider fills the buffer
@@ -196,7 +183,7 @@ fn http_req_local(method, base_url, path, body, body_len) {
     var total = 0;
     var n = 1;
     while (n > 0 && total < HTTP_RESP_CAP) {
-        n = sys_read(fd, rbuf + total, HTTP_RESP_CAP - total);
+        n = upstream_read(fd, rbuf + total, HTTP_RESP_CAP - total);      # 2.13.2: clientwatch.cyr
         if (n > 0) { total = total + n; }
     }
     sys_close(fd);
@@ -237,8 +224,10 @@ fn http_post_stream(base_url, path, body, body_len) {
     var hdr = scr + LH_HDR;
     var hlen = _build_post_header(hdr, path, host, body_len, 2048);
     if (hlen < 0) { sock_close(fd); return 0 - 1; }
-    sys_write(fd, hdr, hlen);
-    sys_write(fd, body, body_len);
+    if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
+        sock_close(fd);
+        return 0 - 1;
+    }
     return fd;
 }
 
@@ -247,7 +236,7 @@ fn http_post_stream(base_url, path, body, body_len) {
 fn stream_skip_headers(fd, buf, buf_sz) {
     var total = 0;
     while (total < buf_sz - 1) {
-        var n = sys_read(fd, buf + total, 1);
+        var n = upstream_read(fd, buf + total, 1);
         if (n <= 0) { return 0 - 1; }
         total = total + 1;
         if (total >= 4) {

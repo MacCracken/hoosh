@@ -1,0 +1,310 @@
+# images.cyr — a request's images, set aside while hoosh reads it (2.13.2, ADR 019).
+#
+# A screenshot is megabytes of base64 in the middle of a chat request. hoosh reads a request many times before it
+# sends it: the checks, the DLP scan, the token estimate, compaction, the cache key, and the provider's own shape. Each
+# walks the whole body, most of them under _chat_lock, and the estimate would count an image as a million tokens of
+# text and have compaction drop the conversation around it.
+#
+# So the first thing done with a body is to take each image's base64 out of it, and leave a short marker in its place:
+#
+#     {"type":"image_url","image_url":{"url":"data:image/png;base64,hoosh-img-a:0"}}
+#
+# Everything reads that small body, and the converters (turns.cyr, provider.cyr, gemini.cyr) move the marker wherever
+# their provider wants the data. The last thing done to a finished provider body puts the data back.
+#
+# - Only a string under a "url" or "image_url" key that is a `data:image/...;base64,` url is taken, and only when all of
+#   it is base64. So the DLP scan does not read an image's data, where an AWS key's pattern or an operator's own word
+#   would be a chance match. A client that means to hide text from the scan could always encode it.
+# - The marker's letter is one the request has nowhere else in it, so what a client or a web page wrote is never taken
+#   for a marker, and an image goes only where hoosh put it.
+# - The data stays where it is, in the request's own buffer, which lives as long as the job. Nothing is decoded.
+#
+# Requires: reqmem.cyr, jsonlite.cyr, turns.cyr (image_data), compression.cyr (_cmp_substr), sigil (sha256),
+# metadata.cyr, catalog.cyr, route.cyr.
+
+const IMAGES_MAX  = 256;       # in one request; any past it stay in the body
+const IMAGES_MIN  = 256;       # base64 shorter than this stays too: it costs nothing to read
+const IMAGE_TOKENS = 1600;     # what an image is taken to cost before the provider says: Anthropic's most for one
+
+# The table: how many, their bytes, the marker's letter, the buffer the finished body goes in and its size, then a
+# {pointer, length} for each.
+const IMGS_N      = 0;
+const IMGS_BYTES  = 8;
+const IMGS_LETTER = 16;
+const IMGS_OUT    = 24;
+const IMGS_OUTCAP = 32;
+const IMGS_ENT    = 40;
+
+const IMG_MARK_LEN = 12;       # "hoosh-img-a:" and then the number
+
+fn images_count(imgs) {
+    if (imgs == 0) { return 0; }
+    return load64(imgs + IMGS_N);
+}
+
+# 1 when p[0..n) is all base64, `\/` for `/` included, as some JSON writers have it.
+fn _is_base64(p, n) {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        var ok = 0;
+        if (c >= 97 && c <= 122) { ok = 1; }
+        elif (c >= 65 && c <= 90) { ok = 1; }
+        elif (c >= 47 && c <= 57) { ok = 1; }                         # '/' and the digits
+        elif (c == 43 || c == 61) { ok = 1; }
+        elif (c == 92 && i + 1 < n && load8(p + i + 1) == 47) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Every image of the body into a new table in `a`, or 0 when it has none to take.
+fn _images_find(a, body, len) {
+    var tab = 0;
+    var img[IMG_SIZE];
+    var i = 0;
+    while (i < len) {
+        if (load8(body + i) != 34) { i = i + 1; continue; }
+        var q = _json_quote_at(body, len, i);
+        var v = _json_ws(body, len, q + 1);
+        var is_url = 0;
+        if (v < len && load8(body + v) == 58) {
+            if (q - i == 4 && memeq(body + i + 1, "url", 3) == 1) { is_url = 1; }
+            if (q - i == 10 && memeq(body + i + 1, "image_url", 9) == 1) { is_url = 1; }
+        }
+        i = q + 1;
+        if (is_url == 0) { continue; }
+        v = _json_ws(body, len, v + 1);
+        if (v >= len || load8(body + v) != 34) { continue; }
+        var e = _json_quote_at(body, len, v);
+        i = e + 1;
+        if (e >= len || image_data(body + v + 1, e - v - 1, &img) == 0) { continue; }
+        var n = load64(&img + IMG_DATA + 8);
+        if (n < IMAGES_MIN || memeq(load64(&img + IMG_MIME), "image", 5) == 0) { continue; }
+        if (_is_base64(load64(&img + IMG_DATA), n) == 0) { continue; }
+        if (tab == 0) {
+            tab = alloc_via(a, IMGS_ENT + IMAGES_MAX * 16);
+            if (tab == 0) { return 0; }
+            memset(tab, 0, IMGS_ENT);
+        }
+        var k = load64(tab + IMGS_N);
+        if (k == IMAGES_MAX) { return tab; }
+        memcpy(tab + IMGS_ENT + k * 16, &img + IMG_DATA, 16);
+        store64(tab + IMGS_N, k + 1);
+        store64(tab + IMGS_BYTES, load64(tab + IMGS_BYTES) + n);
+    }
+    return tab;
+}
+
+# "hoosh-img-<letter>:" at p (IMG_MARK_LEN bytes).
+fn _images_mark(p, letter) {
+    memcpy(p, "hoosh-img-", 10);
+    store8(p + 10, letter);
+    store8(p + 11, 58);
+    return 0;
+}
+
+# The k-th of the stretches of the body that are no image's data, a span: there is one before each image and one after
+# the last.
+fn _images_between(body, len, tab, k, out) {
+    var from = body;
+    if (k > 0) {
+        var e = tab + IMGS_ENT + (k - 1) * 16;
+        from = load64(e) + load64(e + 8);
+    }
+    var to = body + len;
+    if (k < load64(tab + IMGS_N)) { to = load64(tab + IMGS_ENT + k * 16); }
+    store64(out, from);
+    store64(out + 8, to - from);
+    return 0;
+}
+
+# The first letter whose marker is nowhere in what the client wrote, or 0 when there is none left. An image's own data
+# has no '-' in it, so only the rest is looked through.
+fn _images_letter(body, len, tab) {
+    var mark[16];
+    var s[16];
+    var letter = 97;
+    while (letter <= 122) {
+        _images_mark(&mark, letter);
+        var k = 0;
+        var taken = 0;
+        while (k <= load64(tab + IMGS_N) && taken == 0) {
+            _images_between(body, len, tab, k, &s);
+            if (_cmp_substr(load64(&s), load64(&s + 8), &mark, IMG_MARK_LEN) >= 0) { taken = 1; }
+            k = k + 1;
+        }
+        if (taken == 0) { return letter; }
+        letter = letter + 1;
+    }
+    return 0;
+}
+
+# The body with its images set aside: out[0] its bytes, out[8] their length, out[16] the table, 0 when it has no image,
+# and then the body is the client's own.
+fn images_set_aside(a, body, len, out) {
+    store64(out, body);
+    store64(out + 8, len);
+    store64(out + 16, 0);
+    if (body == 0 || len < IMAGES_MIN) { return 0; }
+    var tab = _images_find(a, body, len);
+    if (tab == 0) { return 0; }
+    var letter = _images_letter(body, len, tab);
+    if (letter == 0) { return 0; }                  # a request with all of them in it keeps its images where they are
+    store64(tab + IMGS_LETTER, letter);
+    var n = load64(tab + IMGS_N);
+    var small = alloc_via(a, len - load64(tab + IMGS_BYTES) + n * 24 + 1);
+    if (small == 0) { return 0; }
+    var s[16];
+    var o = 0;
+    var k = 0;
+    while (k <= n) {
+        _images_between(body, len, tab, k, &s);
+        mem_copy_words(small + o, load64(&s), load64(&s + 8));
+        o = o + load64(&s + 8);
+        if (k < n) {
+            _images_mark(small + o, letter);
+            o = o + IMG_MARK_LEN;
+            o = o + fmt_int_buf(k, small + o);
+        }
+        k = k + 1;
+    }
+    store8(small + o, 0);
+    store64(out, small);
+    store64(out + 8, o);
+    store64(out + 16, tab);
+    return 0;
+}
+
+# A finished provider body (a cstr) with the images back in it, each where its marker is. The same body when the
+# request had none. A second attempt's goes in the first one's buffer: that one was sent, and is done with.
+fn images_put_back(a, body, imgs) {
+    if (images_count(imgs) == 0) { return body; }
+    var len = strlen(body);
+    var need = len + load64(imgs + IMGS_BYTES) + 1;
+    var out = load64(imgs + IMGS_OUT);
+    if (out == 0 || need > load64(imgs + IMGS_OUTCAP)) {
+        out = alloc_via(a, need + 1024);
+        if (out == 0) { return body; }
+        store64(imgs + IMGS_OUT, out);
+        store64(imgs + IMGS_OUTCAP, need + 1024);
+    }
+    var mark[16];
+    _images_mark(&mark, load64(imgs + IMGS_LETTER));
+    var n = load64(imgs + IMGS_N);
+    var cap = load64(imgs + IMGS_OUTCAP);
+    var i = 0;
+    var o = 0;
+    while (i < len) {
+        var at = _cmp_substr(body + i, len - i, &mark, IMG_MARK_LEN);
+        if (at < 0) { at = len - i; }
+        mem_copy_words(out + o, body + i, at);
+        o = o + at;
+        i = i + at;
+        if (i >= len) { break; }
+        i = i + IMG_MARK_LEN;
+        var k = 0;
+        while (i < len && load8(body + i) >= 48 && load8(body + i) <= 57 && k < IMAGES_MAX) {
+            k = k * 10 + load8(body + i) - 48;
+            i = i + 1;
+        }
+        if (k < n) {
+            var dl = load64(imgs + IMGS_ENT + k * 16 + 8);
+            # each marker is in a body once; were one there twice, the second would not have its room
+            if (o + dl + (len - i) < cap) {
+                mem_copy_words(out + o, load64(imgs + IMGS_ENT + k * 16), dl);
+                o = o + dl;
+            }
+        }
+    }
+    store8(out + o, 0);
+    return out;
+}
+
+# What tells this request's images from another's, for the cache key: the body has only their markers in it. The images'
+# digests, one after another, in `a`; out[0] the bytes, out[8] how many. Reads every image, so it is called before the
+# lock is taken, and only for a request that is looked up.
+fn images_digests(a, imgs, out) {
+    store64(out, 0);
+    store64(out + 8, 0);
+    var n = images_count(imgs);
+    if (n == 0) { return 0; }
+    var d = alloc_via(a, n * 32);
+    if (d == 0) { return 0; }
+    var k = 0;
+    while (k < n) {
+        sha256(load64(imgs + IMGS_ENT + k * 16), load64(imgs + IMGS_ENT + k * 16 + 8), d + k * 32);
+        k = k + 1;
+    }
+    store64(out, d);
+    store64(out + 8, n * 32);
+    return n;
+}
+
+# ── who can be sent an image ──
+
+# 1 when it is known that the model reads no images: its provider's list or the operator's [[models]] says so, or
+# hoosh's own table has a row for this very name. A row found by the start of the name does not count: `llama3.2` is no
+# row for `llama3.2-vision`.
+fn model_is_blind(prov, base, model) {
+    var c = catalog_config_find(model);
+    if (c != 0 && cat_e_vision(c) >= 0) { return cat_e_vision(c) == 0; }
+    var e = catalog_find_on(prov, base, model);
+    if (e != 0 && cat_e_vision(e) >= 0) { return cat_e_vision(e) == 0; }
+    return metadata_blind(model);
+}
+
+# Why this route and model cannot be sent what is in these messages, for the client's 400, or 0 when they can be. It is
+# asked before anything is reserved or sent. An image for a model that reads none, or as a url for a provider that
+# fetches none; and for the two shapes hoosh writes part by part, a user's or a tool's part that is neither text nor an
+# image (audio, a file), which would otherwise be left out without a word.
+fn parts_refused(a, route, model, raw, len) {
+    var prov = route_provider(route);
+    var writes = prov == PROV_OLLAMA || prov == PROV_GOOGLE;
+    if (writes == 0 && _cmp_substr(raw, len, "\"image_url\"", 11) < 0) { return 0; }
+    var fetch = 0;                     # a url the provider would have to fetch
+    var some = 0;
+    var other = 0;
+    var t[TURN_SIZE];
+    var part[PART_SIZE];
+    var img[IMG_SIZE];
+    var i = turn_next(raw, len, turns_open(raw, len), &t);
+    while (i >= 0) {
+        if (turn_has_list(&t) == 1) {
+            var j = part_next(&t, load64(&t + TURN_CONTENT) + 1, &part);
+            while (j >= 0) {
+                var kind = load64(&part + PART_KIND);
+                if (kind == PART_IMAGE) {
+                    some = some + 1;
+                    if (image_data(load64(&part + PART_SPAN), load64(&part + PART_SPAN + 8), &img) == 0) { fetch = 1; }
+                }
+                if (kind == PART_OTHER && load64(&t + TURN_ROLE) != TR_ASSISTANT) { other = 1; }
+                j = part_next(&t, j, &part);
+            }
+        }
+        i = turn_next(raw, len, i, &t);
+    }
+    if (some > 0) {
+        if (prov == PROV_TENTIB || model_is_blind(prov, route_base_url(route), model) == 1) {
+            return _parts_refusal(a, model, " takes no images. Send it none, or send them to a model with vision.");
+        }
+        if (fetch == 1 && writes == 1) {
+            return _parts_refusal(a, model,
+              " is on a provider that fetches no image from a url. Send the image itself, as a data:image/...;base64,"
+              + " url.");
+        }
+    }
+    if (other == 1 && writes == 1) {
+        return _parts_refusal(a, model,
+          " is on a provider hoosh can send text and images to, and no other content part.");
+    }
+    return 0;
+}
+
+fn _parts_refusal(a, model, why) {
+    var sb = sb_room_a(a, strlen(model) + strlen(why) + 8);
+    str_builder_add_cstr(sb, _json_text(model));        # decoded: the writers escape
+    str_builder_add_cstr(sb, why);
+    return sb_cstr(sb);
+}
