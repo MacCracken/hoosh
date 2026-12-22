@@ -132,3 +132,28 @@ facts on the wire. `metadata_lend` fills in only what the table holds.
 
 Google's and OpenAI's embedders stay off the catalog's list. Listing them would hand a client that reads no `kind` a model it
 cannot chat with.
+
+## Addendum (2.13.3): recommending from the catalog
+
+`POST /v1/cost/recommend` ranked the exact names on the routes and nothing else. It ranks what the catalog offers now, through the
+same walk (`models_offered`), so that the two cannot differ about what a gateway has. The exact names still count on a route
+whose provider was asked: `claude-haiku-4-5` is what an operator writes, and the provider lists the dated id.
+
+A few names that an operator wrote can be taken at their word. Hundreds of names from a provider cannot, and the cheapest of them
+is where a mistake collects: whatever is priced too low comes first. So:
+
+- **Doubt is compared before cost.** The doubts, worst first: every route that takes the model is failing its probes; the
+  provider does not list it, or has listed nothing yet; its price is a guess. A model with one is the answer only when there is
+  none without.
+- **What a known price is.** `pricing_known` takes the table row with the longest name that the model's begins with, which is right
+  for a bill (a guess is better than nothing) and wrong for a choice. `pricing_sure` takes a row only for the model it names, or
+  for a release of it: a date, a number of three digits or more, or `-latest`. The operator's price and the provider's own are
+  known, and a local model is free.
+- **The route is the router's.** A model is priced where it would be served: the first enabled route that takes it and is
+  healthy. A second provider's lower price for the same name is no use to a client that the router sends to the first.
+- **It must be able to do it.** Unknown is not no: a model of no known kind is a candidate. One with no known context window
+  is not, because nothing says that the request fits.
+- **A local route offers what its server lists,** and until it has listed something, only the names an operator wrote. The compiled
+  table's hosted models are not on it, though a route with no patterns takes any name.
+
+**Not done:** with a strategy other than `priority`, any route that takes a model may serve it, and the first stands for them all.

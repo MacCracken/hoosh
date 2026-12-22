@@ -136,3 +136,37 @@ This decision assumed `thread_create` starts a thread. On AGNOS it does not: `li
 On such a target the accept loop is the one thread. No forever-thread starts, and the loop runs each job itself (`wq_serial_turn`), yielding with `pause`#14 while `accept`#57 has nothing, because `sleep_ms`#41 holds the CPU there. The choice is keyed on `THREADS_CONCURRENT`, the capability, and not on the target's name.
 
 What it costs: one request at a time, so a long stream holds a second client in the listen queue. A batch still drains through its own work-stealing barrier, on that one thread. Health probes after the first sweep, catalog refresh, hardware re-detection and OTLP export do not run. `pool_start` says all of that at startup. With real threads nothing changes: `wq_serial_turn` returns at its first line, and `sock_accept` blocks as it did.
+
+## Update (2.13.3): as many workers as the operator says
+
+**The pool is `[server] workers` threads, from 1 to 64, and 16 when it is not set.** It is read at startup only, as `port` is:
+the threads are made once.
+
+Nothing cryptographic bounds it any more. The 64 lanes of the 2.9.1 update are gone too: since sigil 3.14.0 each operation has
+scratch of its own. So the size is a matter of what a worker costs, and of the locks that all of them share.
+
+Measured on a 16-thread machine that was busy with other work, so the numbers to read are the ratios. The provider is a stub that
+answers at once or after 100 ms, and every prompt is new. The CPU column is with the response cache and the audit chain on, which
+is the most that is done under `_chat_lock`.
+
+| Workers | 100 ms provider, 128 clients | Provider that answers at once, 96 clients | CPU time per request | Memory after |
+|---|---|---|---|---|
+| 7 | 68/s | 5106/s | 208 µs | 12 MB |
+| 16 | 157/s | 9841/s | 203 µs | 16 MB |
+| 32 | 310/s | 12408/s | 200 µs | 18 MB |
+| 64 | 612/s | 12470/s | 199 µs | 27 MB |
+
+- **A provider's time is what a worker spends,** so what a gateway can serve is the pool's size over that time. Seven chats of ten
+  seconds were all there was room for, and the eighth client waited.
+- **The locks are not in the way.** The CPU time of a request does not grow with the pool. Throughput stops growing after 32
+  workers, where the machine has no more threads to give.
+- **16, not 32,** because of what a worker keeps: its buffers have the size of the largest request it has had, about 22 MB after a
+  body of 7.5 MB. That is 350 MB for 16 workers if each has had one, where it was 170 MB for 7. The most is 64 because
+  no more was measured.
+
+**An idle worker waits in the kernel.** The queue was a ring of hoosh's own with nothing to wait on, so a worker with no job
+slept a millisecond and looked again: a pool of 64 would have woken 64,000 times a second to find nothing. The ring is the
+stdlib's channel now (`chan_recv`), whose receivers park on a futex. What the shutdown drain waits for is one atomic count of
+jobs pushed and not yet done, where it was two counts under the ring's lock.
+
+A serial target (the 2.10.1 addendum) ignores `workers`.

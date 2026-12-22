@@ -16,14 +16,11 @@
 # enqueues + waits on BS_COMPLETED. No separate pool — items run on the shared
 # workers. See ADR-009 + ADR-011.
 #
-# Bounds: at most BATCH_MAX_ITEMS items per request. Concurrent crypto threads
-# are capped at WORKER_COUNT (≤7) by the pool. Ports rust-old/src/inference/batch.rs.
+# Bounds: at most BATCH_MAX_ITEMS items per request, and as many at once as the
+# pool has workers. Ports rust-old/src/inference/batch.rs.
 
-# Max items per request, and max workers in flight per wave. The parallel cap
-# is bounded by sigil's crypto scratch banks (SIGIL_CRYPTO_BANKS=8): bank 0 is
-# the main/serial path, so concurrent workers take banks 1..7 — hence ≤7.
+# Max items per request.
 var BATCH_MAX_ITEMS = 64;
-var BATCH_MAX_PARALLEL = 7;
 
 # Atomic add — bumps a batch's completion/failure counters from the pool workers
 # (job_process in pool.cyr) and the runner. Each batch's completion counter is
@@ -65,11 +62,6 @@ var _batch_id_counter = 0;
 # every other allocation). Evicted ids 404 on subsequent polls.
 var _batch_ids = 0;
 var BATCH_MAX_TRACKED = 64;
-
-# Crypto banks are owned permanently by the unified pool workers (pool.cyr); a
-# batch item is just a job those workers run, so there is no longer a separate
-# batch lane pool. Total concurrent crypto threads = WORKER_COUNT (≤7). See
-# [ADR 011].
 
 # Registry lock — the registry map + id list are now touched by multiple pool
 # workers concurrently (POST submit on one worker, GET/cancel on another), so map
@@ -312,13 +304,13 @@ fn handle_batch(cfd, body_ptr, body_len) {
     # the queue while waiting, so a sync batch can't stall the pool even with many
     # concurrent sync batches (each per-batch `completed` counter is local, so
     # concurrent sync batches don't share a barrier). See [ADR 011].
-    # Admission control (2.6.8). wq_push spins forever on a full ring, and this
+    # Admission control (2.6.8). wq_push waits for room on a full ring, and this
     # loop pushes n items FROM a pool worker before reaching the barrier below.
     # Worst-case demand is WORKER_COUNT * BATCH_MAX_ITEMS against WQ_MAX with no
-    # reserve, so under sustained mixed load workers ratchet into the push spin;
-    # once all of them are there nothing calls wq_pop and the state is terminal
+    # reserve, so under sustained mixed load workers ratchet into that wait;
+    # once all of them are there nothing takes a job and the state is terminal
     # — restart required, /v1/health included. Refusing up front means wq_push
-    # is never entered without room, which is what makes the spin unreachable.
+    # is never entered without room, which is what makes the wait unreachable.
     if (WQ_MAX - wq_outstanding() < n) {
         hlog_warn("batch: work queue saturated, refusing sync batch");
         return http_error(cfd, "503", "Service Unavailable",

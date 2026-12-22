@@ -100,6 +100,7 @@ include "src/lib/provider.cyr"
 # 2.8.0: the live catalog's I/O half — asks each route for its models on a pool worker.
 include "src/lib/catalog_fetch.cyr"
 include "src/lib/models.cyr"        # 2.9.22: the model listings, split from handlers.cyr so the tests run them
+include "src/lib/recommend.cyr"     # 2.13.3: /v1/cost/recommend, ranked over what the catalog offers
 include "src/lib/compact.cyr"
 include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
@@ -527,7 +528,7 @@ fn cmd_serve(port) {
     # Unified worker pool (v2.4.0): WORKER_COUNT threads drain the work queue.
     # crypto_tls_main_init() above installed main's thread-local block; pool_start
     # spawns the workers. Batch items share this pool.
-    pool_start();
+    if (pool_start() != 0) { return 1; }
 
     # Background provider health probing (2.5.5) — one thread keeps the
     # per-route health records that router_select consults. Probes once inline

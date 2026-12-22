@@ -1,0 +1,240 @@
+# recommend.cyr — POST /v1/cost/recommend: the cheapest model that can take a request (split from handlers.cyr, and
+# ranked over the live catalog, in 2.13.3).
+#
+# Through 2.13.2 only a route's literal patterns were ranked. A gateway whose routes all say `claude-*` answered 404,
+# and a model its provider lists was never recommended unless somebody had written its name in the config. Now every
+# model GET /v1/models/catalog offers is ranked (models_offered), and the literal patterns still are.
+#
+# A list of hundreds has in it what a list an operator wrote does not, so a candidate is looked at harder:
+# - It goes to the route the router would choose, and is priced there. A model that a second provider lists is no
+#   candidate for that provider when a route before it takes the name.
+# - It has to be a model to chat with, and to have a context window, an output ceiling and capabilities the request
+#   fits in, as far as anybody says.
+# - DOUBT comes before cost. The cheapest model by a guess is mostly a wrong guess: a model nobody has priced finds the
+#   table's price for the one whose name its own begins with, a `-pro` its plain model's. So a model with a doubt about
+#   it is the answer only when there is none without.
+#
+# Requires: models.cyr (models_offered, _cat_literal, _models_live_record), metadata.cyr, pricing.cyr, catalog.cyr,
+# route.cyr, router.cyr, reqmem.cyr, provider_err.cyr (sb_add_json_escaped), bayan.
+
+# Doubts, worst first: their sum orders the candidates before the cost does.
+const DOUBT_PRICE  = 1;      # the price is a guess
+const DOUBT_LISTED = 2;      # the provider does not list it, or has listed nothing yet
+const DOUBT_DOWN   = 4;      # every route that takes it is failing its health probes
+
+# A request's profile, and the best candidate so far.
+const RQ_ROUTER = 0;
+const RQ_IN     = 8;
+const RQ_OUT    = 16;
+const RQ_TOOLS  = 24;
+const RQ_VISION = 32;
+const RQ_SYSTEM = 40;
+const RQ_TIER   = 48;        # the least tier it needs (classify_complexity)
+const RQ_MODEL  = 56;        # 0 while there is none
+const RQ_PROV   = 64;
+const RQ_MTIER  = 72;
+const RQ_COST   = 80;
+const RQ_DOUBT  = 88;
+const RQ_ORDER  = 96;        # its route's place in the router
+const RQ_SIZE   = 104;
+
+# A JSON boolean of the request: 1 for true, 0 for false or none.
+fn _req_bool(pairs, key) {
+    var v = bayan_json_get_by_cstr(pairs, key);
+    if (v == 0) { return 0; }
+    return str_eq_cstr(v, "true");
+}
+
+fn _req_count(pairs, key) {
+    var v = bayan_json_get_by_cstr(pairs, key);
+    if (v == 0) { return 0; }
+    return str_to_int(v);
+}
+
+# The body into `q` (RQ_SIZE bytes), or why it cannot be, for the client's 400. A count below zero is one: it made a
+# cost below zero, and the dearest model the cheapest.
+fn recommend_ask(a, rt, body, len, q) {
+    memset(q, 0, RQ_SIZE);
+    if (len == 0) { return "empty request body"; }
+    var pairs = bayan_json_parse_a(a, str_new_a(a, body, len));
+    if (pairs == 0) { return "invalid JSON"; }
+    store64(q + RQ_ROUTER, rt);
+    store64(q + RQ_IN, _req_count(pairs, "input_tokens"));
+    store64(q + RQ_OUT, _req_count(pairs, "max_output_tokens"));
+    if (load64(q + RQ_IN) < 0 || load64(q + RQ_OUT) < 0) {
+        return "input_tokens and max_output_tokens cannot be below 0";
+    }
+    store64(q + RQ_TOOLS, _req_bool(pairs, "uses_tools"));
+    store64(q + RQ_VISION, _req_bool(pairs, "has_vision"));
+    store64(q + RQ_SYSTEM, _req_bool(pairs, "has_system_prompt"));
+    store64(q + RQ_TIER, classify_complexity(load64(q + RQ_IN), load64(q + RQ_TOOLS), load64(q + RQ_VISION)));
+    return 0;
+}
+
+# The place in the router of the route that `id` goes to: the first enabled one that takes it and is healthy, else the
+# first that takes it, with *down set. -1 for none. With another strategy than priority any of the routes that take it
+# may serve; the first stands for them, as it does in the catalog's `owned_by` and price.
+fn _rec_route(rt, id, down) {
+    var routes = load64(rt + ROUTER_TEXT);
+    var count = load64(rt + ROUTER_TEXT_N);
+    var first = 0 - 1;
+    store64(down, 0);
+    var i = 0;
+    while (i < count) {
+        var r = load64(routes + i * 8);
+        if (route_enabled(r) == 1 && route_matches_model(r, id) == 1) {
+            if (route_healthy(r) == 1) { return i; }
+            if (first < 0) { first = i; }
+        }
+        i = i + 1;
+    }
+    if (first >= 0) { store64(down, DOUBT_DOWN); }
+    return first;
+}
+
+fn _rec_named(r, id) {
+    var pats = load64(r + ROUTE_PATTERNS);
+    var n = load64(r + ROUTE_PATTERNS_N);
+    var i = 0;
+    while (i < n) {
+        if (streq(load64(pats + i * 8), id) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Whether `r` has `id` to serve: 0 when its provider lists it or the operator names it, DOUBT_LISTED when nobody has
+# said so, -1 when it is no candidate. What is on a local server only its list or its operator knows: the compiled
+# table has the hosted models, and a local route with no patterns takes every name in it, for nothing.
+fn _rec_listed(r, id) {
+    if (catalog_config_find(id) != 0) { return 0; }
+    var rec = _models_live_record(r);
+    if (rec != 0) {
+        if (catalog_record_entry(rec, id) != 0) { return 0; }
+        return DOUBT_LISTED;
+    }
+    if (_rec_named(r, id) == 1) { return 0; }
+    if (route_is_remote(r) == 0) { return 0 - 1; }
+    if (route_catalog_live(r) == 1 || load64(r + ROUTE_PATTERNS_N) == 0) { return DOUBT_LISTED; }
+    return 0;
+}
+
+# What `id` is for (CAT_KIND_*, -1 unknown), whoever says so first, in metadata_lend's order.
+fn _rec_kind(id) {
+    var e = catalog_config_find(id);
+    if (e != 0 && cat_e_kind(e) >= 0) { return cat_e_kind(e); }
+    e = catalog_find_any(id);
+    if (e != 0 && cat_e_kind(e) >= 0) { return cat_e_kind(e); }
+    var k = catalog_id_kind(id);
+    if (k >= 0) { return k; }
+    return metadata_kind(id);
+}
+
+# 1 when `id` can do what `q` asks on route `r`; its tier goes to *tier.
+fn _rec_capable(q, r, id, tier) {
+    var kind = _rec_kind(id);
+    if (kind >= 0 && kind != CAT_KIND_CHAT) { return 0; }
+    var said = catalog_config_find(id);
+    if (route_provider(r) == PROV_OPENAI && catalog_openai_no_chat(id) == 1) {
+        if (said == 0) { return 0; }
+        if (cat_e_kind(said) != CAT_KIND_CHAT) { return 0; }        # the operator's word: another server than OpenAI's
+    }
+    var meta[40];
+    if (metadata_lookup(id, &meta) == 0) { return 0; }
+    var in_tok = load64(q + RQ_IN);
+    var out_tok = load64(q + RQ_OUT);
+    if (in_tok > load64(&meta)) { return 0; }                   # first, so that the sum below cannot wrap
+    if (out_tok > load64(&meta)) { return 0; }
+    if (meets_requirements(&meta, load64(q + RQ_TIER), load64(q + RQ_VISION), load64(q + RQ_TOOLS),
+        load64(q + RQ_SYSTEM), in_tok + out_tok) == 0) { return 0; }
+    var e = catalog_find_on(route_provider(r), route_base_url(r), id);
+    if (load64(q + RQ_TOOLS) == 1 && catalog_openai_no_tools(id) == 1) {
+        if (said == 0) { return 0; }
+        if (cat_e_tools(said) != 1) { return 0; }
+    }
+    # A reply longer than the model or the route gives is cut there, without a word (catalog_clamp_out).
+    var cap = catalog_out_cap(e, id);
+    if (cap > 0 && out_tok > cap) { return 0; }
+    cap = route_max_tokens_limit(r);
+    if (cap > 0 && out_tok > cap) { return 0; }
+    store64(tier, load64(&meta + 8));
+    return 1;
+}
+
+# A model the gateway offers, against the best so far: the least doubt, then the least cost, then the route the
+# operator put first, then the first met. models_offered's visitor.
+fn _rec_visit(q, id, cfg, live) {
+    var down = 0;
+    var at = _rec_route(load64(q + RQ_ROUTER), id, &down);
+    if (at < 0) { return 0; }
+    var r = load64(load64(load64(q + RQ_ROUTER) + ROUTER_TEXT) + at * 8);
+    var listed = _rec_listed(r, id);
+    if (listed < 0) { return 0; }
+    var tier = 0;
+    if (_rec_capable(q, r, id, &tier) == 0) { return 0; }
+    var prov = route_provider(r);
+    var doubt = down + listed;
+    if (pricing_sure(id, prov) == 0) { doubt = doubt + DOUBT_PRICE; }
+    var cost = estimate_cost_micro(id, prov, load64(q + RQ_IN), load64(q + RQ_OUT));
+    if (load64(q + RQ_MODEL) != 0) {
+        if (doubt > load64(q + RQ_DOUBT)) { return 0; }
+        if (doubt == load64(q + RQ_DOUBT)) {
+            if (cost > load64(q + RQ_COST)) { return 0; }
+            if (cost == load64(q + RQ_COST) && at >= load64(q + RQ_ORDER)) { return 0; }
+        }
+    }
+    store64(q + RQ_MODEL, id);
+    store64(q + RQ_PROV, prov);
+    store64(q + RQ_MTIER, tier);
+    store64(q + RQ_COST, cost);
+    store64(q + RQ_DOUBT, doubt);
+    store64(q + RQ_ORDER, at);
+    return 0;
+}
+
+# The best model for `q` into it. 1, or 0 when no model of this gateway can take the request.
+fn recommend_find(q) {
+    var rt = load64(q + RQ_ROUTER);
+    models_offered(rt, &_rec_visit, q);
+    # The names an operator wrote on a route whose provider was asked: the catalog has the provider's own ids there, and
+    # `claude-haiku-4-5` is not one of them where the list says `claude-haiku-4-5-20251001`.
+    var routes = load64(rt + ROUTER_TEXT);
+    var count = load64(rt + ROUTER_TEXT_N);
+    var i = 0;
+    while (i < count) {
+        var r = load64(routes + i * 8);
+        if (route_enabled(r) == 1 && _models_live_record(r) != 0) {
+            var pats = load64(r + ROUTE_PATTERNS);
+            var n = load64(r + ROUTE_PATTERNS_N);
+            var j = 0;
+            while (j < n) {
+                var pat = load64(pats + j * 8);
+                if (_cat_literal(pat) == 1 && _cat_hidden(pat) == 0) { _rec_visit(q, pat, 0, 0); }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return load64(q + RQ_MODEL) != 0;
+}
+
+# The answer. `price_known` (2.13.3) is false when the cost was reckoned from a guess.
+fn recommend_json_a(a, q) {
+    var sb = sb_room_a(a, 512);
+    str_builder_add_cstr(sb, "{\"model\":\"");
+    sb_add_json_escaped(sb, load64(q + RQ_MODEL));
+    str_builder_add_cstr(sb, "\",\"provider\":\"");
+    str_builder_add_cstr(sb, provider_name(load64(q + RQ_PROV)));
+    str_builder_add_cstr(sb, "\",\"tier\":\"");
+    str_builder_add_cstr(sb, tier_name(load64(q + RQ_MTIER)));
+    str_builder_add_cstr(sb, "\",\"required_tier\":\"");
+    str_builder_add_cstr(sb, tier_name(load64(q + RQ_TIER)));
+    str_builder_add_cstr(sb, "\",\"estimated_cost_micro_usd\":");
+    str_builder_add_int(sb, load64(q + RQ_COST));
+    str_builder_add_cstr(sb, ",\"estimated_cost_usd\":\"");
+    pricing_append_usd(sb, load64(q + RQ_COST));
+    str_builder_add_cstr(sb, "\",\"price_known\":");
+    if ((load64(q + RQ_DOUBT) & DOUBT_PRICE) == 0) { str_builder_add_cstr(sb, "true}"); }
+    else { str_builder_add_cstr(sb, "false}"); }
+    return str_builder_build_a(a, sb);
+}

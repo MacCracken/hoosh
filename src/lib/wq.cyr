@@ -5,85 +5,74 @@
 # dispatches on the type word. Nothing here touches a socket or a handler, so tests/hoosh.tcyr includes this file
 # and runs the real ring: through 2.9.19 it tested a copy of the ring arithmetic, without the lock or wq_done.
 #
-# Requires: alloc, store64/load64, mutex_new/mutex_lock/mutex_unlock (lib/sync.cyr), sleep_ms (lib/chrono.cyr),
+# Requires: alloc, store64/load64, chan_* (lib/thread.cyr), atomic_* (lib/atomic.cyr), mutex_* (lib/sync.cyr),
 # str_builder (wq_status_json), trace.cyr and reqmem.cyr (job_begin, 2.10.3).
 
 var JOB_CONN = 0;
 var JOB_BATCH_ITEM = 1;
 var JOB_OTLP_EXPORT = 2;
 
-# ── Work queue: a bounded ring of job pointers + mutex. wq_pop is non-blocking
-# (returns 0 when empty) so workers + the sync-batch barrier can work-steal. ──
+# ── Work queue: one of the stdlib's channels, a bounded ring that a worker can wait on ──
+# 2.13.3. Through 2.13.2 the ring was hoosh's own and had nothing to wait on, so an idle worker looked every
+# millisecond: a request to an idle gateway waited up to one for a worker, and every worker woke a thousand times a
+# second for nothing, which was the price of a larger pool. Now an idle worker sleeps in the kernel until a job is
+# queued. The serial backend's channel does not wait (AGNOS), and nothing waits on it there (wq_serial_turn).
 var WQ_MAX = 8192;
-var _wq_ring = 0;
-var _wq_head = 0;       # pop cursor
-var _wq_count = 0;
-var _wq_busy = 0;      # jobs popped and currently being served (2.5.8)
-var _wq_lock = 0;
+var _wq = 0;
+var _wq_open = 0;      # jobs queued or being served, atomic; counted before a job is queued, and until wq_done
+
+# How many threads serve requests: [server] workers (2.13.3), read when the gateway starts. A chat holds a worker for as
+# long as its provider takes, so this is how many replies are under way at once, and the next request waits for one of
+# them to end. Through 2.13.2 it was 7, all that sigil's crypto scratch allowed for before 2.9.1; sigil has no limit
+# now. A worker costs a thread, and keeps the memory of the largest body it has had (MAX_REQUEST_BODY).
+var WORKER_COUNT = 16;
+const WORKERS_LEAST = 1;
+const WORKERS_MOST  = 64;
+
+# `n` held to between the two.
+fn workers_held(n) {
+    if (n < WORKERS_LEAST) { return WORKERS_LEAST; }
+    if (n > WORKERS_MOST) { return WORKERS_MOST; }
+    return n;
+}
 
 # Outstanding work: still queued PLUS already popped and being served. The
 # shutdown drain (2.5.8) waits on this — queue depth alone misses every request
 # a worker is currently answering.
-fn wq_outstanding() {
-    mutex_lock(_wq_lock);
-    var n = _wq_count + _wq_busy;
-    mutex_unlock(_wq_lock);
-    return n;
-}
+fn wq_outstanding() { return atomic_load(&_wq_open); }
 
-# Size the ring from WQ_MAX and start it empty. pool_start calls this once, before any worker exists.
+# Make the queue, WQ_MAX jobs long and empty. pool_start calls this once, before any worker exists.
 fn wq_init() {
-    _wq_ring = alloc(WQ_MAX * 8);
-    _wq_head = 0;
-    _wq_count = 0;
-    _wq_busy = 0;
-    _wq_lock = mutex_new();
-    return 0;
+    _wq = chan_new(WQ_MAX);
+    atomic_store(&_wq_open, 0);
+    return _wq != 0;
 }
 
 # Enqueue a job if the ring has room. Returns 1 when queued, 0 when full.
 fn wq_try_push(job) {
-    mutex_lock(_wq_lock);
-    if (_wq_count < WQ_MAX) {
-        store64(_wq_ring + ((_wq_head + _wq_count) % WQ_MAX) * 8, job);
-        _wq_count = _wq_count + 1;
-        mutex_unlock(_wq_lock);
-        return 1;
-    }
-    mutex_unlock(_wq_lock);
+    atomic_fetch_add(&_wq_open, 1);
+    if (chan_try_send(_wq, job) == 0) { return 1; }
+    atomic_fetch_add(&_wq_open, 0 - 1);
     return 0;
 }
 
-# Enqueue a job. Backpressure (sleep) when the ring is full — the accept loop
-# slows rather than dropping connections.
+# Enqueue a job. Backpressure when the ring is full: it waits for room, so the accept loop slows rather than dropping
+# connections.
 fn wq_push(job) {
-    while (wq_try_push(job) == 0) { sleep_ms(1); }
+    atomic_fetch_add(&_wq_open, 1);
+    chan_send(_wq, job);
     return 0;
 }
 
-# Non-blocking pop. Returns 0 when empty.
-fn wq_pop() {
-    mutex_lock(_wq_lock);
-    if (_wq_count == 0) {
-        mutex_unlock(_wq_lock);
-        return 0;
-    }
-    var job = load64(_wq_ring + (_wq_head % WQ_MAX) * 8);
-    _wq_head = (_wq_head + 1) % WQ_MAX;
-    _wq_count = _wq_count - 1;
-    # Hand off from "queued" to "in flight" under the SAME lock acquisition, so
-    # the pair is atomic and the hot path pays no extra lock. wq_done() clears
-    # it when the job finishes.
-    _wq_busy = _wq_busy + 1;
-    mutex_unlock(_wq_lock);
-    return job;
-}
+# The next job, or 0 when there is none: for the barrier of a sync batch, which steals work while it waits.
+fn wq_pop() { return chan_try_recv(_wq); }
 
-# Mark a popped job finished. Pairs with the increment inside wq_pop.
+# The next job, waiting for one: a worker's.
+fn wq_wait() { return chan_recv(_wq); }
+
+# Mark a popped job finished. Its count, taken when it was pushed, ends here.
 fn wq_done() {
-    mutex_lock(_wq_lock);
-    _wq_busy = _wq_busy - 1;
-    mutex_unlock(_wq_lock);
+    atomic_fetch_add(&_wq_open, 0 - 1);
     return 0;
 }
 
@@ -102,18 +91,18 @@ fn wq_serial_turn(process) {
     return 1;
 }
 
-# GET /v1/queue/status's body (2.9.26): the queue's real depth, both counts read under one lock. `queued` is
+# GET /v1/queue/status's body (2.9.26): the queue's real depth. `queued` is
 # rust-old's key and `pending` the port's 2.x key, for the same count: jobs waiting for a worker. `processing` is
 # the jobs workers are serving, so the request that asks is one of them. Through 2.9.25 the endpoint answered a
-# constant {"pending":0,"processing":0}.
+# constant {"pending":0,"processing":0}. 2.13.3: the two are read one after the other, not under one lock, so jobs that
+# start or end in between can be counted on either side.
 fn wq_status_json() {
     var q = 0;
     var b = 0;
-    if (_wq_lock != 0) {
-        mutex_lock(_wq_lock);
-        q = _wq_count;
-        b = _wq_busy;
-        mutex_unlock(_wq_lock);
+    if (_wq != 0) {
+        q = load64(_wq + 32);      # the channel's count (lib/thread.cyr, the same on every backend)
+        b = wq_outstanding() - q;
+        if (b < 0) { b = 0; }
     }
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "{\"queued\":");

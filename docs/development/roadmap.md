@@ -8,7 +8,10 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.13.2 (cyrius 6.7.24). A client that left is seen while a provider is silent
+**Current**: v2.13.3 (cyrius 6.7.24). `/v1/cost/recommend` ranks every model the gateway offers
+([ADR 012](../decisions/012-live-model-catalog.md#addendum-2133-recommending-from-the-catalog)), and the pool is as large as the
+operator says ([ADR 011](../decisions/011-multithreaded-accept-loop.md#update-2133-as-many-workers-as-the-operator-says)).
+A client that left is seen while a provider is silent
 ([ADR 018](../decisions/018-a-client-is-watched-while-a-provider-is-silent.md)); images, tool history and thinking reach each
 provider in its own shape ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md),
 [ADR 020](../decisions/020-gemini-gets-its-tool-calls-back-signed.md)); Cyrius programs have a client bundle
@@ -20,32 +23,14 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: the rest of 2.13.x, accounting and capacity.
+**Next**: 2.14.x, requests for current models.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
-- **2.13.x – 2.15.x minors** each take one theme: they add features or change answers, compatibly. They go in order,
+- **2.14.x and 2.15.x minors** each take one theme: they add features or change answers, compatibly. They go in order,
   and nothing below them holds them up.
 - **Patches** fix things without changing what a client sees, and ship on whichever minor is current when ready.
 - **2.x.x** holds what waits on an upstream release or on demand, to be banded when it is ready.
 - **3.0.0** collects what would break a client or an operator's config. Nothing there ships in a 2.x.
-
----
-
-## 2.13.x — accounting and capacity
-
-- **`POST /v1/cost/recommend` over the live catalog.**
-  - **Today:** `handle_cost_recommend` ranks only exact-model route patterns and skips every pattern that ends in
-    `*`. So a gateway whose routes are all `claude-*`-style answers 404 ("no capable exact-model route"), and a
-    model a provider lists but no pattern names is never recommended.
-  - **Change:** rank each route's catalog entries instead. `metadata_lookup` and `estimate_cost_micro` already read
-    their live context window, vision bit and price.
-  - agnosai's B33 (choosing a model per tier from the catalog) can use it. It reads `tier`, `kind` and `tools` from
-    the catalog since 2.10.2.
-- **Configurable worker pool** (`[server] workers`).
-  - `WORKER_COUNT = 7` came from sigil's 8 crypto banks. Since sigil 3.13.14 (2.9.1) lanes come from a pool of 64
-    per operation ([ADR 011](../decisions/011-multithreaded-accept-loop.md#update-291-the-crypto-bank-constraint-is-gone)).
-  - **Change:** make the pool size a config key, bounded well under 64. Benchmark contention on `_chat_lock` before
-    raising the default.
 
 ---
 

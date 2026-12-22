@@ -13,6 +13,10 @@ health_check_interval_secs = 30
 # The largest request body taken, in bytes; a larger one is a 413. 8 MiB when omitted, enough for a full-screen
 # screenshot as base64. Between 65536 and 67108864 (64 MiB).
 # max_body_bytes = 8388608
+# How many requests are served at once, 1 to 64; 16 when omitted. A chat holds a worker for as long as its provider
+# takes, and the next request waits for one of them to end. Each worker keeps the memory of the largest request it has
+# had. Read when the gateway starts, not on a reload.
+# workers = 16
 
 # Per-provider knobs live on each [[providers]] block:
 #   max_tokens_limit = 4096   # clamp any request asking for more (0/omit = no cap)

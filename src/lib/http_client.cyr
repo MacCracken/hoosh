@@ -156,7 +156,7 @@ fn http_req_local(method, base_url, path, body, body_len) {
     # 2.5.3: bounded connect + read/write. rust-old had connect_timeout(10s) and
     # a 300 s request timeout (client.rs:127, provider/mod.rs:26); the port had
     # NEITHER, so a wedged local backend parked a worker inside connect() or
-    # read() indefinitely — and with only 7 workers, seven such calls hang the
+    # read() indefinitely — and as many such calls as there are workers hang the
     # whole gateway.
     if (net_connect_nb(fd, host_addr(host), url_port(base_url), HTTP_CONNECT_TIMEOUT_MS) != 0) {
         sock_close(fd);
@@ -178,7 +178,7 @@ fn http_req_local(method, base_url, path, body, body_len) {
     # jsonlite's extractors do `store8(body + len, 0)` on the returned span,
     # which lands one past the allocation when a provider fills the buffer
     # exactly — into the shared bump arena at the offset the next alloc on any
-    # of 7 workers is about to receive.
+    # worker is about to receive.
     var rbuf = scr + LH_BUF;
     var total = 0;
     var n = 1;

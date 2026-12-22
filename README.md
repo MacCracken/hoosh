@@ -16,11 +16,11 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~24,200 lines / 57 files (+ 3 vendored distlib bundles) |
+| **Source** | ~24,400 lines / 58 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 3510 assertions, 234 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 53 operations |
+| **Tests** | 3598 assertions, 238 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 54 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -188,7 +188,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "2.13.2"
+tag = "2.13.3"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -222,7 +222,7 @@ with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway
 | GET | `/v1/costs` | Cost tracking summary |
 | POST | `/v1/costs/reset` | Reset cost counters |
 | POST | `/v1/cost/estimate` | Estimate per-token cost for a model + token profile |
-| POST | `/v1/cost/recommend` | Cheapest *capable* model for a request profile (tier/vision/tools/context-aware) |
+| POST | `/v1/cost/recommend` | Cheapest *capable* model of all the gateway offers, for a request profile (tier, vision, tools, context, output); `price_known` says whether its price is a guess |
 | GET | `/v1/cache/stats` | Cache entries, hit rate, TTL, evictions |
 | GET | `/v1/events/recent` | Recent provider events (health/inference/errors/rate-limit) |
 | GET | `/v1/tools/list` | List registered MCP tools (JSON-RPC 2.0, via bote) |
@@ -251,6 +251,7 @@ with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway
 port = 8088
 # strategy = "priority"   # priority | round-robin | lowest-latency | direct
 # max_body_bytes = 8388608   # the largest request body; 8 MiB when omitted (2.13.2; it was 1 MiB)
+# workers = 16               # requests served at once, 1 to 64 (2.13.3; it was 7); read at startup
 
 [cache]
 max_entries = 10000
@@ -322,11 +323,11 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (3510 assertions across 234 groups, and 74 for the client bundle)
+# Run tests (3598 assertions across 238 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
-# Run benchmarks (53 operations)
+# Run benchmarks (54 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 

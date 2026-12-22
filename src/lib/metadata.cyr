@@ -240,6 +240,15 @@ fn metadata_blind(model) {
     return load64(row + 24) == 0;
 }
 
+# The kind (CAT_KIND_*) on the row `model` finds, exact or by its longest prefix; -1 with no row (2.13.3).
+fn metadata_kind(model) {
+    var ix = _meta_ix;
+    if (ix == 0) { ix = _meta_init(); }
+    var row = keyidx_find(ix, model);
+    if (row == 0) { return 0 - 1; }
+    return load64(row + 56);
+}
+
 # Fold a catalog entry's known fields over `out` (2.8.0): a known context window and vision bit win; an unknown
 # one leaves what the table said. A model only the provider knows gets STANDARD, tools and system on — every
 # chat model a provider lists today takes both.

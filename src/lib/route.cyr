@@ -119,7 +119,7 @@ fn route_is_remote(route) {
 # value and nothing in between; the worst case is one request routed on a
 # reading that is milliseconds stale. Same reasoning as the lock-free `_router`
 # swap in [ADR 011] — taking a mutex on every router_select would serialize
-# selection across all 7 workers to save nothing.
+# selection across all the workers to save nothing.
 fn route_healthy(r) {
     var h = load64(r + ROUTE_HEALTH);
     if (h == 0) { return 1; }

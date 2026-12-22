@@ -210,6 +210,7 @@ class OpenAIStub(http.server.BaseHTTPRequestHandler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    request_queue_size = 128      # 5 by default: of 16 connections at once some are dropped, and tried again after 1 s
 
 
 def serve(handler, tls=None):
@@ -2435,6 +2436,187 @@ class ClientStub(ShapeStub):
                 {"functionCall": {"name": "add", "args": {"a": 17, "b": 25}, "id": "a2"}}]
 
 
+class ListStub(http.server.BaseHTTPRequestHandler):
+    """An OpenAI-compatible provider for /v1/cost/recommend and the pool: lists `ids`, answers a chat after `wait` s."""
+    protocol_version = "HTTP/1.0"
+    ids = []
+    wait = 0.0
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, doc):
+        b = json.dumps(doc).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        self.answer({"object": "list", "data": [{"id": i, "object": "model"} for i in self.ids]})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        time.sleep(self.wait)
+        self.answer({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+
+class EchoStub(ListStub):
+    """Answers a chat with its own last message, and counts how many it has at once."""
+    now = most = 0
+    lock = threading.Lock()
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with EchoStub.lock:
+            EchoStub.now += 1
+            EchoStub.most = max(EchoStub.most, EchoStub.now)
+        time.sleep(0.2)
+        with EchoStub.lock:
+            EchoStub.now -= 1
+        self.answer({"choices": [{"message": {"role": "assistant", "content": doc["messages"][-1]["content"]},
+                                  "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+
+def run_recommend(binary):
+    print("recommend")
+    ListStub.ids = ["gpt-5-codex", "gpt-5-next", "gpt-5", "gpt-5-nano", "gpt-4.1-nano", "whisper-1", "text-embedding-3-small", "gpt-99"]
+    stub = serve(ListStub)
+    route = f'[[providers]]\ntype = "openai"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\n'
+    small = {"input_tokens": 1000, "max_output_tokens": 500}
+    tools = {"input_tokens": 20000, "max_output_tokens": 500, "uses_tools": True}
+    gw = Gateway(binary, route + 'models = ["*"]\n\n[[models]]\nid = "gpt-4.1-nano"\nlisted = false\n')
+    try:
+        for _ in range(100):
+            if "gpt-99" in catalog(gw):
+                break
+            time.sleep(0.05)
+        code, raw = gw.req("/v1/cost/recommend", small)
+        d = strict(raw) or {}
+        check(code == 200 and d.get("model") == "gpt-5-nano" and d.get("price_known") is True,
+              f"a route that says only `*` recommends the cheapest its provider lists ({code} {d.get('model')})")
+        check(d.get("model") in catalog(gw), "it is one the catalog offers")
+        check(d.get("estimated_cost_micro_usd") == 250 and d.get("estimated_cost_usd") == "0.000250"
+              and d.get("provider") == "openai" and d.get("tier") == "economy", "its provider, tier and cost")
+        code, raw = gw.req("/v1/cost/recommend", tools)
+        check((strict(raw) or {}).get("model") == "gpt-5", "gpt-5: not a codex model, which does not chat, nor a new one at gpt-5's price")
+        code, raw = gw.req("/v1/cost/recommend", {"input_tokens": 1000, "max_output_tokens": -5})
+        check(code == 400 and strict(raw), "a count below 0 is a 400")
+        code, raw = gw.req("/v1/cost/estimate", {"model": "gpt-5", "input_tokens": -1, "output_tokens": 5})
+        check(code == 400 and strict(raw), "and so is one for /v1/cost/estimate")
+        code, raw = gw.req("/v1/cost/recommend", {"input_tokens": 90000000, "max_output_tokens": 5})
+        check(code == 404 and b"no capable model" in raw, "nothing fits: a 404")
+    finally:
+        gw.stop()
+    ListStub.ids = ["claude-haiku-4-5-20251001"]
+    gw = Gateway(binary, route + 'models = ["claude-haiku-4-5"]\n')
+    try:
+        time.sleep(0.5)
+        code, raw = gw.req("/v1/cost/recommend", small)
+        check((strict(raw) or {}).get("model") == "claude-haiku-4-5", "the name on the route, for the dated one listed")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+def run_workers(binary):
+    print("workers")
+    stub = serve(ListStub)
+    ListStub.ids, ListStub.wait = ["m"], 0.4
+    route = f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["m"]\n'
+
+    def took(gw, n):
+        """How long n different chats sent at once take, and whether all were answered."""
+        oks = []
+
+        def one(i):
+            oks.append(gw.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": f"q{n}-{i}"}]})[0])
+        ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        t0 = time.time()
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return time.time() - t0, oks == [200] * n
+
+    def threads(gw):
+        return len(os.listdir(f"/proc/{gw.proc.pid}/task"))
+
+    def log(gw):
+        with open(os.path.join(gw.tmp.name, "gateway.log")) as f:
+            return f.read()
+
+    def gateway(line):
+        """A gateway with `line` in its [server] section, which Gateway writes itself."""
+        class With(Gateway):
+            def write_config(self, cfg_body):
+                super().write_config(cfg_body)
+                with open(self.cfg) as f:
+                    text = f.read()
+                with open(self.cfg, "w") as f:
+                    f.write(text.replace("[server]\n", "[server]\n" + self.line, 1))
+        With.line = line
+        return With(binary, route)
+
+    count = {}
+    for line in ("", "workers = 1\n", "workers = 3\n", "workers = 500\n"):
+        gw = gateway(line)
+        try:
+            count[line] = threads(gw)
+            if line == "":
+                t, ok = took(gw, 16)
+                check(ok and t < 1.1, f"16 chats at once are served at once, unless it is set ({t:.2f} s)")
+            elif "3" in line:
+                t, ok = took(gw, 6)
+                check(ok and t >= 0.79, f"workers = 3: six chats are two rounds ({t:.2f} s)")
+                type(gw).line = "workers = 9\n"
+                gw.write_config(route)
+                code, _ = gw.req("/v1/admin/reload", {})
+                check(code == 200 and "restart it to change them" in log(gw) and threads(gw) == count[line],
+                      "a reload with another number says that it takes a restart")
+            elif "500" in line:
+                check("workers is held to between 1 and 64" in log(gw), "workers = 500 is held to 64, and says so")
+            else:
+                t, ok = took(gw, 2)
+                check(ok and t >= 0.79, f"workers = 1: one at a time ({t:.2f} s)")
+                code, raw = gw.req("/v1/batch", {"requests": [{"model": "m", "messages": [{"role": "user", "content": f"b{i}"}]}
+                                                              for i in range(2)]})
+                check(code == 200 and raw.count(b'"status":200') == 2, "workers = 1: a batch is served by the worker that waits")
+        finally:
+            gw.stop()
+
+    # More at once over TLS than sigil once had scratch for (7), and each client gets its own answer.
+    with tempfile.TemporaryDirectory() as tmp:
+        pem = self_signed(tmp)
+        tstub = serve(EchoStub, tls=pem)
+        gw = Gateway(binary, f'[[providers]]\ntype = "openai"\nbase_url = "https://127.0.0.1:{tstub.server_address[1]}"\n'
+                             f'api_key = "k"\ntls_pinned_certs = "{pem}.crt"\nmodels = ["gpt-*"]\ncatalog = "static"\n')
+        try:
+            wrong = []
+
+            def ask(i):
+                for r in range(3):
+                    text = f"client {i} round {r} " + "x" * (i * 37)
+                    code, raw = gw.req("/v1/chat/completions", {"model": "gpt-5", "messages": [{"role": "user", "content": text}]})
+                    d = strict(raw) or {}
+                    if code != 200 or d["choices"][0]["message"]["content"] != text:
+                        wrong.append((code, raw[:200]))
+            ts = [threading.Thread(target=ask, args=(i,)) for i in range(32)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            check(not wrong and EchoStub.most > 7,
+                  f"96 chats over https, {EchoStub.most} at once: each its own answer ({len(wrong)} wrong {wrong[:1]})")
+        finally:
+            gw.stop()
+            tstub.shutdown()
+    base = count["workers = 1\n"] - 1
+    check([count[k] - base for k in ("", "workers = 3\n", "workers = 500\n")] == [16, 3, 64], f"the threads there are ({count})")
+    stub.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     if len(sys.argv) > 2:                      # wire-smoke.py build/hoosh gone ends: only these
@@ -2462,6 +2644,8 @@ if __name__ == "__main__":
     run_replay(bin_path)
     run_vision(bin_path)
     run_client(bin_path)
+    run_recommend(bin_path)
+    run_workers(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

@@ -260,6 +260,18 @@ fn _pricing_row(model) {
 # Returns 1 when known, 0 when only the provider-level guess would apply — /v1/models/catalog publishes a price
 # only when it is known (2.8.0), and the guess stays what the cost tracker falls back to.
 fn pricing_known(model, prov, out) {
+    if (_pricing_said(model, prov, out) == 1) { return 1; }
+    var row = _pricing_row(model);
+    if (row != 0) {
+        store64(out, load64(row + 8));
+        store64(out + 8, load64(row + 16));
+        return 1;
+    }
+    return 0;
+}
+
+# The part of it somebody said of this very model: free, the operator's rates, or the provider's own.
+fn _pricing_said(model, prov, out) {
     if (provider_is_local(prov) == 1) {
         store64(out, 0);
         store64(out + 8, 0);
@@ -281,13 +293,37 @@ fn pricing_known(model, prov, out) {
             return 1;
         }
     }
-    var row = _pricing_row(model);
-    if (row != 0) {
-        store64(out, load64(row + 8));
-        store64(out + 8, load64(row + 16));
-        return 1;
-    }
     return 0;
+}
+
+# 1 when `id` is the model `key` names: the same words, or those and a release's date or number ("-20251001",
+# "-2025-08-07", "-001"), or "-latest". Fewer than three digits are a version, and another model ("claude-opus-4-9").
+fn _pricing_same_model(id, key) {
+    var n = strlen(key);
+    if (_cat_prefix(id, key) == 0) { return 0; }
+    var rest = id + n;
+    if (load8(rest) == 0 || streq(rest, "-latest") == 1) { return 1; }
+    if (load8(rest) != 45) { return 0; }
+    var digits = 0;
+    var i = 1;
+    while (load8(rest + i) != 0) {
+        var c = load8(rest + i);
+        if (c >= 48 && c <= 57) { digits = digits + 1; }
+        elif (c != 45) { return 0; }
+        i = i + 1;
+    }
+    return digits >= 3;
+}
+
+# 1 when the price is this model's own (2.13.3). pricing_known also takes the table row with the longest name that
+# `model` begins with, and by that `gpt-5-pro` costs what `gpt-5` does. That is as good a guess as any for a model
+# already chosen, and none to choose one by (recommend.cyr).
+fn pricing_sure(model, prov) {
+    var px[16];
+    if (_pricing_said(model, prov, &px) == 1) { return 1; }
+    var row = _pricing_row(model);
+    if (row == 0) { return 0; }
+    return _pricing_same_model(model, load64(row));
 }
 
 # Look up (input_scaled, output_scaled) for a model into out[0],out[8]:

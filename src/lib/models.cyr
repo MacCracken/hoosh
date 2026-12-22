@@ -248,28 +248,24 @@ fn _cat_emit(rt, sb, seen, e) {
     return 1;
 }
 
-# A provider's (or the table's) entry, unless the operator's [[models]] block for it says listed = false.
-fn _cat_emit_unless_hidden(rt, sb, seen, e) {
-    var ce = catalog_config_find(cat_e_id(e));
-    if (ce != 0) {
-        if (cat_e_listed(ce) == 0) { return 0; }
-    }
-    return _cat_emit(rt, sb, seen, e);
+# 1 when the operator's [[models]] block for `id` says listed = false.
+fn _cat_hidden(id) {
+    var ce = catalog_config_find(id);
+    if (ce == 0) { return 0; }
+    return cat_e_listed(ce) == 0;
 }
 
-# The catalog of router `rt`, built from what is published now, on the global heap.
-fn models_catalog_json(rt) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{\"object\":\"list\",\"data\":[");
-    var seen = vec_new();
+# Every model router `rt` offers, as `visit(ctx, id, cfg, live)`: `cfg` the operator's block when it is the block that
+# offers it, `live` the provider's entry when it listed one, both 0 for a name out of the compiled table or a route's
+# literal pattern. In the catalog's order, and with its repeats: a model on two routes comes twice. 2.13.3: split from
+# models_catalog_json, so that /v1/cost/recommend ranks what the catalog lists (recommend.cyr).
+fn models_offered(rt, visit, ctx) {
     var cfg = catalog_config();
     if (cfg != 0) {
         var ci = 0;
         while (ci < vec_len(cfg)) {
             var ce = vec_get(cfg, ci);
-            if (cat_e_listed(ce) == 1) {
-                _cat_emit(rt, sb, seen, catalog_merge(ce, catalog_find_any(cat_e_id(ce))));
-            }
+            if (cat_e_listed(ce) == 1) { fncall4(visit, ctx, cat_e_id(ce), ce, catalog_find_any(cat_e_id(ce))); }
             ci = ci + 1;
         }
     }
@@ -279,42 +275,64 @@ fn models_catalog_json(rt) {
     var i = 0;
     while (i < count) {
         var r = load64(routes + i * 8);
-        if (route_enabled(r) == 1) {
-            var rec = _models_live_record(r);
-            if (rec != 0) {
-                var es = cat_r_entries(rec);
-                var j = 0;
-                while (j < vec_len(es)) {
-                    var e = vec_get(es, j);
-                    if (route_matches_model(r, cat_e_id(e)) == 1) { _cat_emit_unless_hidden(rt, sb, seen, e); }
-                    j = j + 1;
-                }
-            } else {
-                var n = metadata_count();
-                var k = 0;
-                while (k < n) {
-                    if (metadata_listed(k) == 1) {
-                        var key = metadata_key(k);
-                        if (route_matches_model(r, key) == 1) {
-                            _cat_emit_unless_hidden(rt, sb, seen, catalog_entry_new(key, CATSRC_BUILTIN));
-                        }
-                    }
-                    k = k + 1;
-                }
-                var pats = load64(r + ROUTE_PATTERNS);
-                var pn = load64(r + ROUTE_PATTERNS_N);
-                var p = 0;
-                while (p < pn) {
-                    var pat = load64(pats + p * 8);
-                    if (_cat_literal(pat) == 1) {
-                        _cat_emit_unless_hidden(rt, sb, seen, catalog_entry_new(pat, CATSRC_BUILTIN));
-                    }
-                    p = p + 1;
-                }
-            }
-        }
+        if (route_enabled(r) == 1) { _route_offered(r, visit, ctx); }
         i = i + 1;
     }
+    return 0;
+}
+
+# One route's part of it: what its provider listed, or while it has listed nothing, the table's ids its patterns match
+# and its literal patterns.
+fn _route_offered(r, visit, ctx) {
+    var rec = _models_live_record(r);
+    if (rec != 0) {
+        var es = cat_r_entries(rec);
+        var j = 0;
+        while (j < vec_len(es)) {
+            var e = vec_get(es, j);
+            var id = cat_e_id(e);
+            if (route_matches_model(r, id) == 1 && _cat_hidden(id) == 0) { fncall4(visit, ctx, id, 0, e); }
+            j = j + 1;
+        }
+        return 0;
+    }
+    var n = metadata_count();
+    var k = 0;
+    while (k < n) {
+        if (metadata_listed(k) == 1) {
+            var key = metadata_key(k);
+            if (route_matches_model(r, key) == 1 && _cat_hidden(key) == 0) { fncall4(visit, ctx, key, 0, 0); }
+        }
+        k = k + 1;
+    }
+    var pats = load64(r + ROUTE_PATTERNS);
+    var pn = load64(r + ROUTE_PATTERNS_N);
+    var p = 0;
+    while (p < pn) {
+        var pat = load64(pats + p * 8);
+        if (_cat_literal(pat) == 1 && _cat_hidden(pat) == 0) { fncall4(visit, ctx, pat, 0, 0); }
+        p = p + 1;
+    }
+    return 0;
+}
+
+# models_offered's visitor for the catalog. ctx: {router, string builder, ids seen}.
+fn _cat_visit(ctx, id, cfg, live) {
+    var e = live;
+    if (cfg != 0) { e = catalog_merge(cfg, live); }
+    elif (live == 0) { e = catalog_entry_new(id, CATSRC_BUILTIN); }
+    return _cat_emit(load64(ctx), load64(ctx + 8), load64(ctx + 16), e);
+}
+
+# The catalog of router `rt`, built from what is published now, on the global heap.
+fn models_catalog_json(rt) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"object\":\"list\",\"data\":[");
+    var ctx[24];
+    store64(&ctx, rt);
+    store64(&ctx + 8, sb);
+    store64(&ctx + 16, vec_new());
+    models_offered(rt, &_cat_visit, &ctx);
     str_builder_add_cstr(sb, "]}");
     return str_builder_build(sb);
 }

@@ -130,6 +130,18 @@ fn load_config(path) {
                 hlog_warn("config: [server] max_body_bytes is held to between 65536 and 67108864");
             }
         }
+        # 2.13.3: how many threads serve requests (wq.cyr). They are made once, at startup, so a reload that has
+        # another number says that it changes nothing.
+        var wk_str = bayan_toml_get_by_cstr(srv, "workers");
+        if (wk_str != 0) {
+            var wk = str_to_int(wk_str);
+            if (_listen_fd < 0) {
+                WORKER_COUNT = workers_held(wk);
+                if (WORKER_COUNT != wk) { hlog_warn("config: [server] workers is held to between 1 and 64"); }
+            } elif (workers_held(wk) != WORKER_COUNT) {
+                hlog_warn("config: [server] workers is read when the gateway starts: restart it to change them");
+            }
+        }
     }
 
     # Parse [storage] section — opt-in patra persistence (path only)

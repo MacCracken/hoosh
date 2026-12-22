@@ -38,7 +38,7 @@ cyrius bench tests/hoosh.bcyr
 
 ## What's benched
 
-53 CPU microbenchmarks over the per-request hot paths, each calling the gateway's own
+54 CPU microbenchmarks over the per-request hot paths, each calling the gateway's own
 function (no live backend — inference latency is backend-bound and not meaningful to
 micro-measure here). The clock-reading rows run on the production coarse clock, which
 the bench sets as the gateway's ticker would:
@@ -61,7 +61,8 @@ the bench sets as the gateway's ticker would:
   `metadata_lookup_live_catalog` (2.9.25)
 - **The model listings at 200 entries** (2.10.2) — `catalog_body_build_200`, what every
   `GET /v1/models/catalog` did through 2.10.1 and one per change does now; `catalog_body_held_200`,
-  every other GET; `models_list_200_arena`, `GET /v1/models`' body in the thread's arena
+  every other GET; `models_list_200_arena`, `GET /v1/models`' body in the thread's arena; `recommend_200`
+  (2.13.3), `POST /v1/cost/recommend` over the same 200, from its body to its answer
 - **A provider's refusal** (2.10.2) — `provider_err_set_utf8_511b`, the clip over three-byte UTF-8,
   the slow branch of the error path
 - **The request path in the request arena** (2.10.3) — `trace_begin_child`, a request's trace context under an

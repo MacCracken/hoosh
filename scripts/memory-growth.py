@@ -35,6 +35,8 @@ provider's shape, so each body builder and extractor is measured (an http:// rou
 2.13.0: --prompt-cache asks for the provider's prompt cache in every chat (use it with --provider anthropic), behind a
 system message, and the fake says some of the prompt came from it.
 
+2.13.3: --recommend sends POST /v1/cost/recommend instead of chats; with --tags N it ranks N models.
+
 2.12.2: --speech sends POST /v1/audio/speech to a `type = "svara"` route instead of chats, each input --input-bytes
 long (default 60) and different from the last, so shabda converts and svara renders every one (ADR 016).
 
@@ -55,6 +57,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 
@@ -234,6 +237,11 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                                              headers={"Content-Type": "application/json"}, method="POST")
                 return urllib.request.urlopen(req, timeout=10).read()
 
+            def recommend(i):
+                body = {"input_tokens": 1000 + i, "max_output_tokens": 500}
+                req = urllib.request.Request(url + "/v1/cost/recommend", data=json.dumps(body).encode(), method="POST")
+                return urllib.request.urlopen(req, timeout=10).read()
+
             def fetch(i):
                 return urllib.request.urlopen(url + get, timeout=10).read()
 
@@ -250,6 +258,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                     return None
 
             once = speak if speech > 0 else (fetch if get else chat)
+            if args.recommend:
+                once = recommend
             for i in range(prefill):         # 2.10.3: chats first, so a --get reads a full ring or cache
                 chat(1000000 + i)
             if get:
@@ -259,6 +269,13 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                     if FakeOllama.tags == 1 or want in fetch(0):
                         break
                     time.sleep(0.05)
+            if args.recommend:               # nothing to recommend on a local route until its server has listed something
+                for _ in range(200):
+                    try:
+                        recommend(0)
+                        break
+                    except urllib.error.HTTPError:
+                        time.sleep(0.05)
             for i in range(200):
                 once(i)
             time.sleep(0.5)
@@ -275,7 +292,7 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
             used1 = alloc_used()
             time.sleep(0.5)
             after = rss_kib(gw.pid)
-            what = get or ("streamed" if stream else ("cache hits" if hits else "buffered"))
+            what = "recommend" if args.recommend else get or ("streamed" if stream else ("cache hits" if hits else "buffered"))
             if speech > 0:
                 what = f"speech ({speech}-byte input)"
             if FakeOllama.provider != "ollama":
@@ -313,6 +330,7 @@ if __name__ == "__main__":
                     help="the route's type, and the shape the fake answers a chat in (2.11.2)")
     ap.add_argument("--audit", type=int, default=0, help="[audit] on with this max_entries (2.11.2)")
     ap.add_argument("--otlp", action="store_true", help="export a span per request to the fake (2.11.2)")
+    ap.add_argument("--recommend", action="store_true", help="POST /v1/cost/recommend (2.13.3)")
     ap.add_argument("--prompt-cache", action="store_true", help="ask for the provider's prompt cache (2.13.0)")
     ap.add_argument("--speech", action="store_true", help="POST /v1/audio/speech to a svara route (2.12.2)")
     ap.add_argument("--input-bytes", type=int, default=60, help="the length of each --speech input")
@@ -325,6 +343,8 @@ if __name__ == "__main__":
     elif args.get:
         run(args.binary, args.requests, False, args.get, args.shape, args.prefill, args.cache_max, audit=args.audit,
             otlp=args.otlp)
+    elif args.recommend:
+        run(args.binary, args.requests, False)
     elif args.stream_only:
         run(args.binary, args.requests, True, cache_max=args.cache_max)
     else:

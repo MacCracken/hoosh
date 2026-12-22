@@ -5,6 +5,60 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.13.3] — 2026-12-22
+
+**The rest of 2.13.x, accounting and capacity: `/v1/cost/recommend` ranks every model the gateway offers, and the number of
+requests served at once is a setting, 16 unless it is set, where it was 7.**
+
+**3598 assertions** in 238 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(641/1142, 56%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (601 checks, 585 in
+2.13.2). The x86_64, aarch64 and AGNOS builds compile.
+
+⚠ **Not checked on a real provider,** and the aarch64 and AGNOS builds were not run.
+
+⚠ **What changes for a client or an operator.**
+- **16 workers, not 7.** More requests reach a provider at once. `workers = 7` in `[server]` is what it was.
+- **`/v1/cost/recommend` can name another model than before,** since it has more to choose from. It answers 404 only when no
+  model the gateway offers can take the request.
+- **`input_tokens` or `max_output_tokens` below 0 is a 400** there, and so are the counts of `/v1/cost/estimate`. The cost was
+  below 0 too: `"-24.-9-9-9000"`.
+
+### Changed — `POST /v1/cost/recommend` (`recommend.cyr`, `models.cyr`, `pricing.cyr`)
+
+[ADR 012's 2.13.3 addendum](docs/decisions/012-live-model-catalog.md#addendum-2133-recommending-from-the-catalog).
+
+- **Every model `GET /v1/models/catalog` offers is ranked,** by the same walk. Only a route's exact names were. A gateway whose
+  routes all say `claude-*` answered 404, and a model that no route names was never recommended.
+- **It is priced on the route the router would choose,** past one that is disabled or failing its probes.
+- **A cheaper guess does not win.** A model without a price of its own is priced as the one whose name it begins with. It is
+  recommended only when nothing with a known price fits, and `price_known`, new in the answer, is then `false`.
+- **Nor does a model that may not be there:** one its provider does not list, or whose routes are all down, comes after every
+  other.
+- **What cannot do the job is left out:** embedders and speech models, OpenAI's `-pro` and `-codex` models (a 404 on
+  `/v1/chat/completions`), a model or a route whose output ceiling is below `max_output_tokens`, and what
+  `listed = false` hides.
+- A request keeps nothing on the heap that never frees, with 200 models listed.
+
+### Added — `[server] workers` (`wq.cyr`, `pool.cyr`, `config.cyr`)
+
+[ADR 011's 2.13.3 update](docs/decisions/011-multithreaded-accept-loop.md#update-2133-as-many-workers-as-the-operator-says).
+
+- **`workers`, from 1 to 64.** A chat holds a worker for as long as its provider takes, so the eighth waited for one of seven to
+  end. It is read when the gateway starts; a reload with another number logs that it takes a restart.
+- **With a provider that takes 100 ms and 128 clients,** 7 workers answer 68 requests a second, 16 answer 157, 32 answer 310
+  and 64 answer 612. The locks they share cost nothing measurable: the CPU time of a request is the same at each size.
+- **An idle worker sleeps until there is work.** Each looked every millisecond, so an idle gateway used 2 to 3% of a core,
+  and a request could wait a millisecond for a worker. The queue is the stdlib's channel now.
+- **Memory:** a worker keeps the memory of the largest request it has had, about 22 MB after one of 7.5 MB. A small machine that
+  takes many large images can set fewer.
+
+### Benchmarks
+
+54 rows, one new. Against 2.13.2's, built again and run in turn in the same quiet minute, no row is slower: 45 of 53 are within
+3%, and the rest are faster or as far apart between two runs of one binary. `work_queue_push_pop` takes 115 ns (139). New:
+`recommend_200`, a recommendation over 200 models, 0.43 ms. `benchmarks.md` marks `cache_insert_full` +19% (809 ns) against an
+older run; run in turn it is 672 and 706 ns, and 2.13.2's 697 and 704.
+
 ## [2.13.2] — 2026-12-22
 
 **Six issues closed: a client that leaves lets go of its worker, a local stream that is cut says so, a tool's output is not

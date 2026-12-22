@@ -175,6 +175,7 @@ include "src/lib/metrics.cyr"
 # 2.9.22: the model listings, split from handlers.cyr as models.cyr (needs route, metadata, catalog, jsonlite and
 # http_client, all above).
 include "src/lib/models.cyr"
+include "src/lib/recommend.cyr"      # 2.13.3
 
 # Semantic cache: semantic.cyr's own (2.9.4, included at the top).
 
@@ -6644,6 +6645,267 @@ fn _t2132_body_limit() {
     return 0;
 }
 
+# ── 2.13.3: /v1/cost/recommend over the live catalog ──
+
+# A route to `base` over the comma-separated patterns `pats`.
+fn _t2133_route(prov, base, pats) {
+    var r = route_new(prov, 1, base);
+    var pv = alloc(64);
+    var n = 0;
+    var p = to_cstr(str_from(pats));
+    var i = 0;
+    var from = 0;
+    var end = strlen(p);
+    while (i <= end) {
+        if (i == end || load8(p + i) == 44) {
+            store8(p + i, 0);
+            if (i > from) { store64(pv + n * 8, p + from); n = n + 1; }
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    route_set_patterns(r, pv, n);
+    return r;
+}
+
+# The router of one route or two.
+fn _t2133_router(a, b) {
+    var rs = alloc(16);
+    store64(rs, a);
+    store64(rs + 8, b);
+    if (b == 0) { return router_new(rs, 1, STRAT_PRIORITY); }
+    return router_new(rs, 2, STRAT_PRIORITY);
+}
+
+# Publish what `prov` at `base` lists, comma-separated; the entries, for a test to change.
+fn _t2133_list(snap, prov, base, ids) {
+    var es = vec_new();
+    var r = _t2133_route(prov, base, ids);
+    var i = 0;
+    while (i < load64(r + ROUTE_PATTERNS_N)) {
+        vec_push(es, catalog_entry_new(load64(load64(r + ROUTE_PATTERNS) + i * 8), CATSRC_LIVE));
+        i = i + 1;
+    }
+    var rec = catalog_record_new(prov, base);
+    catalog_record_note(rec, 200, es, 1);
+    vec_push(snap, rec);
+    catalog_publish(snap);
+    return es;
+}
+
+# What is recommended for `body`: the model's name, or "" for none. The rest is left in `q`.
+fn _t2133_ask(rt, q, body) {
+    assert_eq(recommend_ask(req_arena(), rt, body, strlen(body), q), 0, "recommend: the body is taken");
+    if (recommend_find(q) == 0) { return ""; }
+    return load64(q + RQ_MODEL);
+}
+
+fn _t2133_recommend() {
+    test_group("recommend over the live catalog (2.13.3)");
+    catalog_publish(0);
+    catalog_config_set(0);
+    var q[RQ_SIZE];
+    var small = "{\"input_tokens\":1000,\"max_output_tokens\":500}";
+    var tools = "{\"input_tokens\":20000,\"max_output_tokens\":500,\"uses_tools\":true}";
+    var oa = _t2133_route(PROV_OPENAI, "https://oa.example", "gpt-*,whisper-*,text-embedding-*");
+    var rt = _t2133_router(oa, 0);
+
+    # Nothing listed yet: the table's models that the patterns match, which 2.13.2 answered with a 404.
+    assert_neq(strlen(_t2133_ask(rt, &q, small)), 0, "recommend: a wildcard route has something before its list is in");
+    assert_eq(load64(&q + RQ_DOUBT), DOUBT_LISTED, "recommend: and nobody has said that the provider has it");
+
+    var es = _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example",
+      "gpt-5-next,gpt-5,gpt-5-nano,gpt-5-nano-next,gpt-7-huge,whisper-1");
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5-nano", "recommend: the cheapest that the provider lists");
+    assert_eq(load64(&q + RQ_DOUBT), 0, "recommend: with no doubt about it");
+    assert_eq(load64(&q + RQ_COST), estimate_cost_micro("gpt-5-nano", PROV_OPENAI, 1000, 500), "recommend: at its cost");
+    # gpt-5-next finds gpt-5's row, is listed before it, and would tie with it.
+    assert_streq(_t2133_ask(rt, &q, tools), "gpt-5", "recommend: a price of its own comes before a guess");
+    assert_streq(_t2133_ask(rt, &q, "{\"input_tokens\":1000,\"max_output_tokens\":500,\"has_vision\":true}"), "gpt-5",
+      "recommend: vision asks for a standard model");
+
+    # The operator's word: hidden, then priced.
+    var cfgv = vec_new();
+    var hide = catalog_entry_new("gpt-5-nano", CATSRC_CONFIG);
+    store64(hide + CAT_E_LISTED, 0);
+    vec_push(cfgv, hide);
+    catalog_config_set(cfgv);
+    # gpt-5-nano-next would cost what gpt-5-nano does, by a guess, and that is a twenty-fifth of gpt-5's.
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5", "recommend: nor is a hidden one, or a cheaper one by a guess");
+    var cfg2 = vec_new();
+    var pro = catalog_entry_new("gpt-5-next", CATSRC_CONFIG);
+    store64(pro + CAT_E_IN_PRICE, 1);
+    store64(pro + CAT_E_OUT_PRICE, 1);
+    vec_push(cfg2, pro);
+    catalog_config_set(cfg2);
+    assert_streq(_t2133_ask(rt, &q, tools), "gpt-5-next", "recommend: the operator's price is no guess");
+    catalog_config_set(0);
+
+    # Models that do not chat, though the table has a context window for them by a name or a prefix.
+    catalog_publish(0);
+    _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-4o-transcribe,text-embedding-3-small,whisper-1");
+    assert_streq(_t2133_ask(rt, &q, small), "", "recommend: a transcriber or an embedder is no answer");
+    # OpenAI lists these and answers 404 when they are asked to chat.
+    _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-5-pro,gpt-5-codex,o3-pro");
+    assert_streq(_t2133_ask(rt, &q, small), "", "recommend: nor is a model that OpenAI has on another API only");
+    var cfg3 = vec_new();
+    var cdx = catalog_entry_new("gpt-5-codex", CATSRC_CONFIG);
+    store64(cdx + CAT_E_KIND, CAT_KIND_CHAT);
+    vec_push(cfg3, cdx);
+    catalog_config_set(cfg3);
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5-codex", "recommend: unless the operator says that it chats");
+    catalog_config_set(0);
+    assert_eq(catalog_openai_no_chat("deepseek-v4-pro"), 0, "recommend: another maker's -pro is a chat model");
+    es = _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-5-next,gpt-5,gpt-5-nano,gpt-7-huge");
+
+    # What the request does not fit in.
+    store64(vec_get(es, 1) + CAT_E_MAXOUT, 400);
+    assert_streq(_t2133_ask(rt, &q, tools), "gpt-5-next", "recommend: a reply past the model's ceiling goes elsewhere");
+    assert_eq(load64(&q + RQ_DOUBT), DOUBT_PRICE, "recommend: here to a model whose price is a guess");
+    var rj = to_cstr(recommend_json_a(req_arena(), &q));
+    assert_eq(_t_has(rj, strlen(rj), "\"price_known\":false}"), 1, "recommend: and the answer says so");
+    store64(vec_get(es, 1) + CAT_E_MAXOUT, 0 - 1);
+    route_set_max_tokens_limit(oa, 499);
+    assert_streq(_t2133_ask(rt, &q, small), "", "recommend: nor past the route's own");
+    route_set_max_tokens_limit(oa, 0);
+    assert_streq(_t2133_ask(rt, &q, "{\"input_tokens\":9000000000000000000,\"max_output_tokens\":9000000000000000000}"),
+      "", "recommend: counts whose sum wraps fit nothing");
+    assert_streq(_t2133_ask(rt, &q, "{\"input_tokens\":1000,\"max_output_tokens\":900000000}"), "",
+      "recommend: nor does a reply longer than any context");
+
+    # The body.
+    var a = req_arena();
+    var neg = "{\"input_tokens\":1000,\"max_output_tokens\":-5}";
+    assert_neq(recommend_ask(a, rt, neg, strlen(neg), &q), 0, "recommend: a count below 0 is refused");
+    assert_streq(recommend_ask(a, rt, "", 0, &q), "empty request body", "recommend: no body");
+
+    # Every model walked, and not a byte of the heap.
+    var u0 = alloc_used();
+    recommend_ask(a, rt, small, strlen(small), &q);
+    recommend_find(&q);
+    recommend_json_a(a, &q);
+    assert_eq(alloc_used() - u0, 0, "recommend: allocates nothing on the heap");
+    rj = to_cstr(recommend_json_a(a, &q));
+    assert_streq(rj, "{\"model\":\"gpt-5-nano\",\"provider\":\"openai\",\"tier\":\"economy\",\"required_tier\":\"economy\",\"estimated_cost_micro_usd\":250,\"estimated_cost_usd\":\"0.000250\",\"price_known\":true}",
+      "recommend: the answer");
+    catalog_publish(0);
+    return 0;
+}
+
+fn _t2133_recommend_routes() {
+    test_group("recommend goes by the router (2.13.3)");
+    var q[RQ_SIZE];
+    var small = "{\"input_tokens\":1000,\"max_output_tokens\":500}";
+    var tools = "{\"input_tokens\":1000,\"max_output_tokens\":500,\"uses_tools\":true}";
+    var snap = vec_new();
+    var first = _t2133_route(PROV_OPENAI, "https://oa.example", "gpt-5");
+    var second = _t2133_route(PROV_OPENROUTER, "https://or.example", "*");
+    var rt = _t2133_router(first, second);
+    _t2133_list(snap, PROV_OPENAI, "https://oa.example", "gpt-5");
+    var es = _t2133_list(snap, PROV_OPENROUTER, "https://or.example", "gpt-5,gpt-5-mini");
+    store64(vec_get(es, 0) + CAT_E_IN_PRICE, 1);
+    store64(vec_get(es, 0) + CAT_E_OUT_PRICE, 1);
+    store64(vec_get(es, 1) + CAT_E_IN_PRICE, 9000);
+    store64(vec_get(es, 1) + CAT_E_OUT_PRICE, 9000);
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5", "routes: the cheaper");
+    assert_eq(load64(&q + RQ_PROV), PROV_OPENAI, "routes: from the route that would serve it");
+    assert_eq(load64(&q + RQ_COST), 6250, "routes: at that route's price, not the second's");
+    # Its route is down: the router would send gpt-5 to the second, where it costs next to nothing.
+    store64(route_health(first) + HEALTH_OK, 0);
+    _t2133_ask(rt, &q, small);
+    assert_eq(load64(&q + RQ_PROV), PROV_OPENROUTER, "routes: past a route that is down");
+    assert_eq(load64(&q + RQ_DOUBT), 0, "routes: with no doubt, as another takes the name");
+    route_set_enabled(second, 0);
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5", "routes: all down, as the router, the first anyway");
+    assert_eq(load64(&q + RQ_DOUBT), DOUBT_DOWN, "routes: and it is doubted");
+    route_set_enabled(first, 0);
+    assert_streq(_t2133_ask(rt, &q, small), "", "routes: none enabled");
+
+    # An operator's own name for a model whose provider lists the dated one.
+    var an = _t2133_route(PROV_ANTHROPIC, "https://an.example", "claude-haiku-4-5,claude-sonnet-4-5");
+    _t2133_list(vec_new(), PROV_ANTHROPIC, "https://an.example", "claude-haiku-4-5-20251001");
+    assert_streq(_t2133_ask(_t2133_router(an, 0), &q, small), "claude-haiku-4-5", "names: an alias of what is listed");
+    assert_eq(load64(&q + RQ_DOUBT), 0, "names: is listed");
+    var sonnet = "{\"input_tokens\":20000,\"max_output_tokens\":500}";
+    assert_streq(_t2133_ask(_t2133_router(an, 0), &q, sonnet), "claude-sonnet-4-5", "names: one that is not in the list");
+    assert_eq(load64(&q + RQ_DOUBT), DOUBT_LISTED, "names: is doubted");
+    var nv = vec_new();
+    var nh = catalog_entry_new("claude-haiku-4-5", CATSRC_CONFIG);
+    store64(nh + CAT_E_LISTED, 0);
+    vec_push(nv, nh);
+    catalog_config_set(nv);
+    assert_neq(streq(_t2133_ask(_t2133_router(an, 0), &q, small), "claude-haiku-4-5"), 1, "names: nor one that is hidden");
+    catalog_config_set(0);
+
+    # A local route takes every name in the table, and has none of them until its server says so.
+    var ol = _t2133_route(PROV_OLLAMA, "http://ol.example", "");
+    var lrt = _t2133_router(ol, 0);
+    catalog_publish(0);
+    assert_streq(_t2133_ask(lrt, &q, small), "", "local: the table's models are not on it");
+    _t2133_list(vec_new(), PROV_OLLAMA, "http://ol.example", "llama3.2:8b");
+    assert_streq(_t2133_ask(lrt, &q, small), "llama3.2:8b", "local: what it lists is");
+    assert_eq(load64(&q + RQ_COST), 0, "local: for nothing");
+
+    # A model that cannot turn reasoning off takes no tools on the API hoosh calls, unless the operator says it does.
+    var as = _t2133_route(PROV_OPENAI, "https://oa.example", "gpt-6-astra");
+    var art = _t2133_router(as, 0);
+    _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-6-astra");
+    assert_streq(_t2133_ask(art, &q, small), "gpt-6-astra", "tools: without them");
+    assert_streq(_t2133_ask(art, &q, tools), "", "tools: with them");
+    var cfgv = vec_new();
+    var said = catalog_entry_new("gpt-6-astra", CATSRC_CONFIG);
+    store64(said + CAT_E_TOOLS, 1);
+    vec_push(cfgv, said);
+    catalog_config_set(cfgv);
+    assert_streq(_t2133_ask(art, &q, tools), "gpt-6-astra", "tools: the operator's word");
+    catalog_config_set(0);
+    catalog_publish(0);
+    return 0;
+}
+
+fn _t2133_price_sure() {
+    test_group("a price of its own (2.13.3)");
+    assert_eq(pricing_sure("gpt-5", PROV_OPENAI), 1, "sure: the row itself");
+    assert_eq(pricing_sure("gpt-5-2025-08-07", PROV_OPENAI), 1, "sure: a dated release of it");
+    assert_eq(pricing_sure("claude-haiku-4-5-20251001", PROV_ANTHROPIC), 1, "sure: the date in one piece");
+    assert_eq(_pricing_same_model("gemini-2.5-pro-001", "gemini-2.5-pro"), 1, "sure: a numbered release");
+    assert_eq(_pricing_same_model("claude-3-5-haiku-latest", "claude-3-5-haiku"), 1, "sure: the latest of it");
+    assert_eq(_pricing_same_model("claude-opus-4-9", "claude-opus-4"), 0, "sure: a version is another model");
+    assert_eq(_pricing_same_model("gpt-5-pro", "gpt-5"), 0, "sure: so is a variant");
+    assert_eq(_pricing_same_model("gpt-51", "gpt-5"), 0, "sure: and a longer number");
+    assert_eq(_pricing_same_model("gpt-5-2025-preview", "gpt-5"), 0, "sure: and a dated preview");
+    assert_eq(pricing_sure("gpt-5-pro", PROV_OPENAI), 0, "sure: gpt-5-pro is not priced as gpt-5");
+    assert_eq(pricing_sure("nobody-knows-1", PROV_OPENAI), 0, "sure: no row at all");
+    assert_eq(pricing_sure("nobody-knows-1", PROV_OLLAMA), 1, "sure: a local model is free");
+    return 0;
+}
+
+# ── 2.13.3: [server] workers, and a queue that is waited on ──
+var _t2133_took = 0;
+fn _t2133_waiter(arg) {
+    atomic_store(&_t2133_took, wq_wait());
+    return 0;
+}
+
+fn _t2133_workers() {
+    test_group("workers (2.13.3)");
+    assert_eq(workers_held(0), 1, "workers: at least one");
+    assert_eq(workers_held(0 - 5), 1, "workers: a number below 0 is one");
+    assert_eq(workers_held(24), 24, "workers: as asked");
+    assert_eq(workers_held(65), 64, "workers: at most 64");
+    assert_eq(wq_init(), 1, "wait: a queue");
+    var th = thread_create(&_t2133_waiter, 0);
+    sleep_ms(30);
+    assert_eq(atomic_load(&_t2133_took), 0, "wait: nothing to take yet");
+    wq_push(77);
+    thread_join(th);
+    assert_eq(atomic_load(&_t2133_took), 77, "wait: a push wakes the waiter");
+    assert_eq(wq_outstanding(), 1, "wait: its job is outstanding until it is done");
+    wq_done();
+    assert_eq(wq_outstanding(), 0, "wait: done");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     signal_ignore(13);         # as cmd_serve does: a client that has gone is a failed write, not the end of the process
@@ -11331,6 +11593,10 @@ fn main() {
     _t2132_vision_bodies();
     _t2132_vision_refused();
     _t2132_body_limit();
+    _t2133_recommend();
+    _t2133_recommend_routes();
+    _t2133_price_sure();
+    _t2133_workers();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

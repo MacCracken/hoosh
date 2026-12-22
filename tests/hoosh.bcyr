@@ -100,6 +100,7 @@ include "src/lib/keyindex.cyr"
 include "src/lib/pricing.cyr"
 include "src/lib/metadata.cyr"
 include "src/lib/models.cyr"
+include "src/lib/recommend.cyr"
 include "src/lib/metrics.cyr"
 
 # 2.9.11: an 8-byte-aligned heap copy of a literal, for the strings a timed loop reads. String literals are packed
@@ -397,7 +398,8 @@ fn main() {
     bench_report(b);
 
     # ── Benchmark: work_queue_push_pop (per-request dispatch cost) ──
-    # wq.cyr's ring under its mutex: the accept loop's push, a worker's pop, and the worker's wq_done.
+    # wq.cyr's queue: the accept loop's push, a worker's pop, and the worker's wq_done. 2.13.3: the ring is the stdlib's
+    # channel, and what is outstanding an atomic beside it.
     wq_init();
     b = bench_new("work_queue_push_pop");
     bench_batch_start(b);
@@ -629,6 +631,22 @@ fn main() {
         i = i + 1;
     }
     bench_batch_stop(b, 1000);
+    bench_report(b);
+
+    # 2.13.3: POST /v1/cost/recommend without its socket: the body read, the 200 models ranked, the answer built.
+    var rq_q[RQ_SIZE];
+    var rq_body = _b_s("{\"input_tokens\":20000,\"max_output_tokens\":500,\"uses_tools\":true}");
+    b = bench_new("recommend_200");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 200) {
+        reset_via(mc_arena);
+        recommend_ask(mc_arena, mc_rt, rq_body, strlen(rq_body), &rq_q);
+        recommend_find(&rq_q);
+        recommend_json_a(mc_arena, &rq_q);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 200);
     bench_report(b);
     catalog_publish(0);
 
