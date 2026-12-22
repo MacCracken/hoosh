@@ -31,11 +31,26 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             often the forward is tried.
   openai    (2.12.5) OpenAI's refusals, in its own words, from a server hoosh knows nothing of: each is answered by one
             more request that says what was asked for, buffered and streamed, and the client gets the reply. A server
-            that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself.
+            that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself. Over
+            plain HTTP and over TLS, where a stream stays one (2.13.1), and a temperature refused once is not sent again.
   cache     (2.13.0) a provider's prompt cache, from a stub that keeps one by Anthropic's rules: a client that asks is
             read from it from the second request on, is told the whole prompt and what of it was cached, and is billed
-            for that. One that does not ask is sent as it was. OpenAI's own caching is counted, buffered and streamed. (An
-            Anthropic stream goes over TLS alone, so the unit tests hold its events.)
+            for that. One that does not ask is sent as it was. OpenAI's own caching is counted, buffered and streamed.
+  thinking  (2.13.1) what a model thought, streamed: as `reasoning_content`, `reasoning` or both from an OpenAI-shaped
+            server, as `thinking` from Ollama and Anthropic, each reaching the client as delta.reasoning_content, in
+            order and once; the same names inside a tool call or the text are left alone. Mistral's content, a list of
+            parts, streamed and buffered; an event longer than 64 KiB; Ollama behind TLS. Over plain HTTP and over TLS
+            (the relay for remote providers, against a certificate made here). A client that leaves stops the pull, and is
+            charged for what it was sent. A buffered reply has no thinking in it.
+            docs/development/issues/archived/2026-12-21-reasoning-content-from-openai-shaped-providers-is-dropped.md
+  ends      (2.13.1) the ways a remote provider's stream can end: finished, or cut, in a thought, in the answer or in a tool
+            call, with HTTP's own end or without; an error of the provider's; a blocked prompt. What is asked again, what
+            the client reads, how often, and what the cost records, the pool and /metrics are charged.
+  sampling  (2.13.1) temperature and top_p against a stub that refuses them by Anthropic's rules: every model answers
+            the first request, with what it takes, buffered and streamed, under either API version, and the log says
+            what was left out once a model, thinking asked for or not. Requests that differ in a field that was left out are
+            not each other's cached answers.
+            docs/development/issues/archived/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md
 
 Exits non-zero on the first run with a failed check. No network beyond 127.0.0.1.
 
@@ -45,7 +60,9 @@ import http.server
 import json
 import os
 import re
+import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -175,14 +192,31 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def serve(handler):
+def serve(handler, tls=None):
     s = Server(("127.0.0.1", 0), handler)
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(tls)
+        s.socket = ctx.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 
 
+def self_signed(folder):
+    """A certificate for 127.0.0.1 with its key, in one PEM file: a stub serves it, and a route pins it."""
+    pem = os.path.join(folder, "stub.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-keyout", pem + ".key", "-out", pem + ".crt"], check=True, capture_output=True)
+    with open(pem, "w") as out:
+        for part in (".key", ".crt"):
+            with open(pem + part) as f:
+                out.write(f.read())
+    return pem
+
+
 class Gateway:
-    def __init__(self, binary, cfg_body):
+    def __init__(self, binary, cfg_body, env=None):
         probe = Server(("127.0.0.1", 0), ErrorStub)
         self.port = probe.server_address[1]
         probe.server_close()
@@ -192,7 +226,7 @@ class Gateway:
         self.write_config(cfg_body)
         self.log = open(os.path.join(self.tmp.name, "gateway.log"), "w")
         self.proc = subprocess.Popen([binary, "serve", "-p", str(self.port), "-c", self.cfg],
-                                     stdout=self.log, stderr=self.log)
+                                     stdout=self.log, stderr=self.log, env={**os.environ, **(env or {})})
         for _ in range(100):
             try:
                 urllib.request.urlopen(self.url + "/v1/health", timeout=1).read()
@@ -1056,6 +1090,19 @@ class RefusingStub(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_error(404)
 
+    def temperature(self, b):
+        m, t = b["model"], b.get("temperature")
+        if t is None:
+            return None
+        if "nofield" in m:
+            return "Unsupported parameter: 'temperature' is not supported with this model."
+        no = f"Unsupported value: 'temperature' does not support {t} with this model. "
+        if "range" in m:
+            return no + "Supported values are: 0 to 1." if t > 1 else None
+        if t == 1 or (b.get("reasoning_effort") == "none" and "atnone" not in m):
+            return None
+        return no + "Only the default (1) value is supported."
+
     def refusal(self, b):
         m, effort = b["model"], b.get("reasoning_effort")
         takes = ["low", "medium", "high", "xhigh"] + ([] if "nonone" in m else ["none"])
@@ -1072,9 +1119,16 @@ class RefusingStub(http.server.BaseHTTPRequestHandler):
         if effort is not None and effort not in takes:
             return (f"Unsupported value: 'reasoning_effort' does not support '{effort}' with this model. "
                     f"Supported values are: {', '.join(repr(t) for t in takes)}.")
+        cold = self.temperature(b)
+        if cold and "tempfirst" in m:
+            return cold
         if b.get("tools") and effort != "none":
             return (f"Function tools with reasoning_effort are not supported for {m} in /v1/chat/completions. "
                     "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
+        if cold:
+            return cold
+        if "top_p" in b and effort != "none":                 # not measured: the sentence its users report
+            return "Unsupported parameter: 'top_p' is not supported with this model."
         return None
 
     def do_POST(self):
@@ -1087,6 +1141,7 @@ class RefusingStub(http.server.BaseHTTPRequestHandler):
         elif b.get("stream"):
             code, ctype = 200, "text/event-stream"
             out = "".join(f"data: {json.dumps(e)}\n\n" for e in (
+                {"choices": [{"index": 0, "delta": {"reasoning_content": "hm"}}]},
                 {"choices": [{"index": 0, "delta": {"content": "fine"}}]},
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})) + "data: [DONE]\n\n"
         else:
@@ -1100,20 +1155,28 @@ class RefusingStub(http.server.BaseHTTPRequestHandler):
 
 
 def run_openai(binary):
-    print("openai")
-    stub = serve(RefusingStub)
-    gw = Gateway(binary, f'[[providers]]\ntype = "openai"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\n'
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for how in ("http", "https"):
+            run_openai_over(binary, how, pem)
+
+
+def run_openai_over(binary, over, pem):
+    print("openai over " + over)
+    stub = serve(RefusingStub, pem if over == "https" else None)
+    gw = Gateway(binary, f'[[providers]]\ntype = "openai"\nbase_url = "{over}://127.0.0.1:{stub.server_address[1]}"\n'
+                         + (f'tls_pinned_certs = "{pem}.crt"\n' if over == "https" else "") +
                          'priority = 1\nmodels = ["new*", "old*", "gpt-6-luna*"]\ncatalog = "static"\n\n'
                          # A name under OpenAI's own that does not resolve: what is asked of it is refused unsent.
                          '[[providers]]\ntype = "openai"\nbase_url = "https://no-such.api.openai.com"\npriority = 2\nmodels = ["gpt-*"]\ncatalog = "static"\n\n'
                          '[[retry]]\nmax_retries = 0\n')
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
 
-    def ask(model, stream, **more):
+    def ask(model, stream, text="hi", **more):
         RefusingStub.bodies.clear()
         with open(gw.log.name, "rb") as f:
             before = len(f.read())
-        b = {"model": model, "messages": [{"role": "user", "content": "hi"}], **more}
+        b = {"model": model, "messages": [{"role": "user", "content": text}], **more}
         st, raw = gw.req("/v1/chat/completions", {**b, "stream": True} if stream else b)
         gw.log.flush()
         with open(gw.log.name, "rb") as f:
@@ -1121,11 +1184,20 @@ def run_openai(binary):
         fields = [{k: v for k, v in s.items() if k not in ("model", "messages", "stream", "stream_options", "tools")}
                   for s in RefusingStub.bodies]
         return st, raw, fields, log
+
+    def asks(want, stream):
+        """What is sent for a want: over TLS a refused stream's reason is only read off the same request, buffered."""
+        if not (stream and over == "https"):
+            return want, [stream] * len(want)
+        return [w for w in want[:-1] for _ in (0, 1)] + want[-1:], [True, False] * (len(want) - 1) + [True]
     try:
         for stream in (False, True):
-            how = "streamed" if stream else "buffered"
+            how = over + (" streamed" if stream else " buffered")
+            fine = [("r", "hm"), ("c", "fine")]
             cap = {"max_completion_tokens": 64}
-            for what, model, more, want in (
+            # A fifth item is what is sent when the same is asked again of the same model: a temperature or a top_p that was
+            # refused is remembered.
+            for n, (what, model, more, want, *again) in enumerate((
                     ("max_tokens", "new-1", {"max_tokens": 64}, [{"max_tokens": 64}, cap]),
                     ("the client's max_completion_tokens", "new-1", cap, [{"max_tokens": 64}, cap]),
                     ("tools", "new-1", {"max_tokens": 64, "tools": tools},
@@ -1139,15 +1211,53 @@ def run_openai(binary):
                     ("all of it at once", "new-1", {"max_tokens": 64000, "tools": tools},
                      [{"max_tokens": 64000}, {"max_tokens": 32768}, {"max_completion_tokens": 32768},
                       {"max_completion_tokens": 32768, "reasoning_effort": "none"}]),
+                    ("a temperature", "new-1", {"temperature": 0.2}, [{"temperature": 0.2}, {}], [{}]),
+                    ("a temperature of 1", "new-1", {"temperature": 1}, [{"temperature": 1}], [{"temperature": 1}]),
+                    ("a top_p", "new-1", {"top_p": 0.5}, [{"top_p": 0.5}, {}], [{}]),
+                    ("a temperature with tools, which turn reasoning off", "new-1", {"temperature": 0.2, "tools": tools},
+                     [{"temperature": 0.2}, {"temperature": 0.2, "reasoning_effort": "none"}],
+                     [{"temperature": 0.2}, {"temperature": 0.2, "reasoning_effort": "none"}]),
+                    ("the same, the temperature refused first", "new-tempfirst", {"temperature": 0.2, "tools": tools},
+                     [{"temperature": 0.2}, {}, {"temperature": 0.2, "reasoning_effort": "none"}], [{}, {"temperature": 0.2, "reasoning_effort": "none"}]),
+                    ("the same, and the client asked for no reasoning", "new-tempfirst", {"temperature": 0.2, "tools": tools, "reasoning_effort": "none"},
+                     [{"temperature": 0.2}, {}, {"temperature": 0.2, "reasoning_effort": "none"}], [{}, {"temperature": 0.2, "reasoning_effort": "none"}]),
+                    ("the same, and refused with reasoning off too", "new-atnone", {"temperature": 0.2, "tools": tools},
+                     [{"temperature": 0.2}, {"temperature": 0.2, "reasoning_effort": "none"}, {"reasoning_effort": "none"}],
+                     [{"temperature": 0.2}, {"reasoning_effort": "none"}]),
+                    ("a temperature of 1, of a model with no such field", "new-nofield", {"temperature": 1}, [{"temperature": 1}, {}], [{}]),
+                    ("the most there is to fix", "gpt-6-luna",
+                     {"max_tokens": 64000, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                     [{"max_tokens": 64000, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_tokens": 32768, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "xhigh", "temperature": 0.2, "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "xhigh", "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "xhigh"}],
+                     [{"max_tokens": 64000, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_tokens": 32768, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "max", "temperature": 0.2, "top_p": 0.5},
+                      {"max_completion_tokens": 32768, "reasoning_effort": "xhigh"}]),
+                    ("an older server's temperature", "old-1", {"temperature": 0.2}, [{"temperature": 0.2}], [{"temperature": 0.2}]),
                     ("an older server", "old-1", {"max_tokens": 64, "tools": tools, "reasoning_effort": "high"},
-                     [{"max_tokens": 64}])):
+                     [{"max_tokens": 64}]))):
+                model = f"{model}-{n}{'s' if stream else 'b'}"          # a model of its own: what one refused is remembered
                 st, raw, sent, log = ask(model, stream, **more)
+                kinds = [bool(b.get("stream")) for b in RefusingStub.bodies]
                 off = log.count(b"reasoning is off for this request")
-                check(st == 200 and b"fine" in raw and sent == want and b"not retrying" not in log
+                got = said(raw) if stream else [("r", "hm"), ("c", strict(raw)["choices"][0]["message"]["content"])] if st == 200 else raw
+                check(st == 200 and got == fine and (sent, kinds) == asks(want, stream) and b"not retrying" not in log
                       and off == (1 if want[-1].get("reasoning_effort") == "none" else 0),
-                      f"{how}: {what}: {len(want)} request(s), and the reply ({sent}, {off} warned)")
+                      f"{how}: {what}: {len(asks(want, stream)[0])} request(s), and the reply ({sent}, {got}, {off} warned)")
+                for want in again:
+                    st, raw, sent, log = ask(model, stream, "again", **more)
+                    check(st == 200 and b"fine" in raw and sent == asks(want, stream)[0] and b"said once" not in log,
+                          f"{how}: {what}, asked again: {len(asks(want, stream)[0])} request(s), and the log has said so ({sent})")
+            for t, want in ((1.5, [{"temperature": 1.5}, {}]), (0.2, [{"temperature": 0.2}]), (1.5, [{}])):
+                st, raw, sent, _ = ask(f"new-range-{stream}", stream, f"{t} {want}", temperature=t)
+                check(st == 200 and b"fine" in raw and sent == asks(want, stream)[0], f"{how}: {t}, of a model that takes 0 to 1: sent {sent}")
             st, raw, sent, _ = ask("new-nonone", stream, tools=tools)
-            check(st == 502 and b"new-nonone takes no function tools on /v1/chat/completions" in raw and len(sent) == 2,
+            check(st == (200 if stream and over == "https" else 502) and b"new-nonone takes no function tools on /v1/chat/completions" in raw
+                  and len(sent) == len(asks([1, 2], stream)[0]) + (stream and over == "https") and b"fine" not in raw,
                   f"{how}: a model that takes no tools at all: the client is told so ({len(sent)} requests)")
             for model in ("gpt-6-astra", "gpt-6.1-sol"):
                 st, raw, sent, _ = ask(model, stream, tools=tools)
@@ -1302,6 +1412,418 @@ def run_cache(binary):
         stub.shutdown()
 
 
+def delta(**d):
+    return {"choices": [{"index": 0, "delta": d, "finish_reason": None}]}
+
+
+CALL = [{"index": 0, "id": "c1", "type": "function",
+         "function": {"name": "write", "arguments": json.dumps({"content": "a file", "reasoning": "x", "thinking": "y"})}}]
+# As Mistral's documentation has the content of a model that thinks: a list, in a stream and in a reply.
+PARTS = [{"type": "thinking", "thinking": [{"type": "text", "text": "hm "}]},
+         {"type": "thinking", "thinking": [{"type": "text", "text": "so"}], "closed": True}, {"type": "text", "text": "The "}]
+# Anthropic's events.
+START = {"type": "message_start", "message": {"usage": {"input_tokens": 1000, "output_tokens": 1}}}
+
+
+def block(kind, **more):
+    return {"type": "content_block_start", "index": 0, "content_block": {"type": kind, **more}}
+
+
+def part(**d):
+    return {"type": "content_block_delta", "index": 0, "delta": d}
+
+
+LONG = 600           # events of the "leaves" replies, a few ms apart: more than any client here waits for
+
+# What ThinkStub streams for each prompt, and what the client should read: r for a reasoning_content delta, c for a
+# content delta, t for a tool call, as hoosh sends them.
+THOUGHTS = {
+    "deepseek": ([delta(role="assistant", content=None, reasoning_content=""), delta(content=None, reasoning_content="first "),
+                  delta(content=None, reasoning_content='I "consider"\n'), delta(content="the ", reasoning_content=None), delta(content="answer")],
+                 [("r", "first "), ("r", 'I "consider"\n'), ("c", "the "), ("c", "answer")]),
+    "openrouter": ([delta(role="assistant", content="", reasoning="hm", reasoning_details=[{"type": "reasoning.text", "text": "hm", "content": "no"}]),
+                    delta(content="yes", reasoning=None)], [("r", "hm"), ("c", "yes")]),
+    "twice": ([delta(reasoning="same", reasoning_content="same"), delta(reasoning_content="last", reasoning="last", content="and out")],
+              [("r", "same"), ("r", "last"), ("c", "and out")]),
+    "tools": ([delta(reasoning="so"), delta(tool_calls=CALL)], [("r", "so"), ("t", CALL)]),
+    "elsewhere": ([{"choices": [{"index": 0, "logprobs": {"content": [{"token": "ok"}]}, "delta": {"content": "ok"}, "finish_reason": None}]},
+                   delta(reasoning={"content": "no"}, content='it says "reasoning_content":"x"'),
+                   {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 4}}}],
+                  [("c", "ok"), ("c", 'it says "reasoning_content":"x"')]),
+    "only": ([delta(reasoning_content="no answer")], [("r", "no answer")]),
+    "parts": ([delta(role="assistant", content=""), delta(content=PARTS[:1]), delta(content=PARTS[1:]), delta(content="answer")],
+              [("r", "hm "), ("r", "so"), ("c", "The "), ("c", "answer")]),
+    "long thought": ([delta(reasoning="\n" * 40000), delta(content="short")], [("r", "\n" * 40000), ("c", "short")]),
+    "long text": ([delta(content="é\"" * 60000), delta(content="short")], [("c", "é\"" * 60000), ("c", "short")]),
+    "cut": ([delta(reasoning_content="a thought, and the line goes dead")], [("r", "a thought, and the line goes dead")]),
+    "cut answer": ([delta(reasoning_content="hm"), delta(content="half of ")], [("r", "hm"), ("c", "half of ")]),
+    "leaves thinking": ([delta(reasoning_content="on ")] * LONG, None),
+    "leaves reading": ([delta(content="on ")] * LONG, None),
+    "leaves writing": ([delta(tool_calls=CALL)] * LONG, None),
+    "leaves Anthropic": ([START] + [part(type="text_delta", text="on ")] * LONG, None),
+    "leaves Anthropic thinking": ([START, block("thinking", thinking="", signature="")] + [part(type="thinking_delta", thinking="on ")] * LONG, None),
+}
+OLLAMA_THOUGHTS = [{"role": "assistant", "content": "", "thinking": "first "}, {"role": "assistant", "thinking": "I consider", "content": "the "},
+                   {"role": "assistant", "tool_calls": [{"function": {"name": "write", "arguments": {"content": "a file", "thinking": "no"}}}]},
+                   {"role": "assistant", "content": "answer"}]
+
+
+class ThinkStub(http.server.BaseHTTPRequestHandler):
+    """Servers of a model that thinks before it answers: OpenAI-shaped, Ollama's own API, and Anthropic's."""
+    protocol_version = "HTTP/1.0"
+    asked = {}
+    sent = {}
+    done = threading.Event()
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        what = doc["messages"][-1]["content"]
+        ThinkStub.asked[what] = ThinkStub.asked.get(what, 0) + 1
+        if not doc.get("stream"):
+            message = {"role": "assistant", "reasoning_content": "buffered thought", "content": "buffered answer"}
+            if what == "buffered parts":
+                message = {"role": "assistant", "tool_calls": None, "content": PARTS}
+            return self.answer(json.dumps({"choices": [{"index": 0, "finish_reason": "stop", "message": message}]}).encode(), "application/json")
+        if self.path == "/api/chat":
+            lines = [{"message": m, "done": False} for m in OLLAMA_THOUGHTS]
+            lines.append({"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 9})
+            return self.answer("".join(json.dumps(ln) + "\n" for ln in lines).encode(), "application/x-ndjson")
+        if self.path == "/v1/messages" and not what.startswith("leaves"):
+            evs = [block("thinking", thinking="", signature=""), part(type="thinking_delta", thinking="hm"), part(type="signature_delta", signature="s"),
+                   {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "yes"}},
+                   {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}, {"type": "message_stop"}]
+            return self.answer("".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in evs).encode(), "text/event-stream")
+        evs = THOUGHTS[what][0]
+        if what.startswith("cut"):                          # promised more than it sends
+            return self.answer("".join(f"data: {json.dumps(e)}\n\n" for e in evs).encode(), "text/event-stream", 999)
+        if what.startswith("leaves"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            n = 0
+            try:
+                for e in evs:
+                    self.wfile.write(f"data: {json.dumps(e)}\n\n".encode())
+                    n += 1
+                    time.sleep(0.004)
+            except OSError:
+                pass
+            ThinkStub.sent[what] = n
+            ThinkStub.done.set()
+            return None
+        body = "".join(f"data: {json.dumps(e)}\n\n" for e in [*evs, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}])
+        return self.answer(body.encode() + b"data: [DONE]\n\n", "text/event-stream")
+
+    def answer(self, raw, kind, promised=None):
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(promised or len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def said(raw):
+    """What a stream says, a delta at a time: ("r", thinking), ("c", text), ("t", tool calls)."""
+    out = []
+    for d in map(strict, sse_events(raw)):
+        one = d["choices"][0].get("delta", {}) if d and d.get("choices") else {}
+        out += [(k, one[f]) for k, f in (("r", "reasoning_content"), ("c", "content"), ("t", "tool_calls")) if one.get(f)]
+    return out
+
+
+def run_thinking(binary):
+    print("thinking")
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for how in ("http", "https"):
+            stub = serve(ThinkStub, pem if how == "https" else None)
+            base = f'base_url = "{how}://127.0.0.1:{stub.server_address[1]}"\n' + (f'tls_pinned_certs = "{pem}.crt"\n' if how == "https" else "")
+            kinds = [("openai", "gpt-stub"), ("openrouter", "or-stub"), ("vllm", "vl-stub"), ("ollama", "ol-stub")] + (
+                [("anthropic", "claude-opus-5-5")] if how == "https" else [])
+            gw = Gateway(binary, "".join(f'[[providers]]\ntype = "{kind}"\n{base}priority = 1\nmodels = ["{model}"]\ncatalog = "static"\n\n'
+                                         for kind, model in kinds) + '[[retry]]\nmax_retries = 0\n')
+
+            def ask(what, model="gpt-stub", stream=True, **more):
+                return gw.req("/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": what}], **more})
+
+            def charged(provider):
+                rec = {r["provider"]: r for r in strict(gw.req("/v1/costs")[1])["records"]}.get(provider, {})
+                pool = strict(gw.req("/v1/tokens/pools")[1])["pools"][0]
+                return [rec.get("total_input_tokens", 0), rec.get("total_output_tokens", 0), pool["used"]]
+            try:
+                for what, (_, want) in THOUGHTS.items():
+                    if want is None:
+                        continue
+                    ThinkStub.asked.clear()
+                    _, raw = ask(what)
+                    got = said(raw)
+                    times = 1
+                    if how == "https" and what == "cut":           # none of the answer went out: asked again, buffered
+                        want, times = [*want, ("c", "buffered answer")], 2
+                    good = got == want and ThinkStub.asked == {what: times}
+                    check(good and sse_events(raw)[-1:] == [b"[DONE]"] and None not in map(strict, sse_events(raw)[:-1]),
+                          f"{how} {what}: the client reads "
+                          + ("it all, in order and once" if good else f"{str(want)[:200]}, and got {str(got)[:200]} from {ThinkStub.asked}"))
+                    if how == "https" and what == "cut answer":
+                        gw.log.flush()
+                        with open(gw.log.name) as f:
+                            logged = "cut before the answer ended" in f.read()
+                        check(b'"error":{' in raw and b"cut before the answer ended" in raw and logged, f"{how} {what}: and is told, as the log is")
+                        counts = []
+                        for each in (what, "openrouter"):      # nobody counted either; the second, as long to ask, ran to its end
+                            before = charged("openai")
+                            ask(each)
+                            counts.append([a - b for a, b in zip(charged("openai"), before)])
+                        check(counts[0][0] > 0 and [a - b for a, b in zip(*counts)] == [0, 1, 1], f"{how} {what}: and is charged an estimate of the prompt, and what was sent ({counts})")
+                for kind, model in kinds[1:3]:
+                    check(said(ask("openrouter", model)[1]) == THOUGHTS["openrouter"][1], f"{how}: from a route of type {kind} too")
+                if how == "https":
+                    got = said(ask("go", "claude-opus-5-5")[1])
+                    check(got == [("r", "hm"), ("c", "yes")], f"https: Anthropic's own, as before ({got})")
+                    for what in ("openrouter", "tools"):
+                        got = said(ask(what, "ol-stub")[1])
+                        check(got == THOUGHTS[what][1], f"https: Ollama's, from its OpenAI-shaped endpoint ({what}: {got})")
+                else:
+                    got = said(ask("go", "ol-stub")[1])
+                    check([g for g in got if g[0] != "t"] == [("r", "first "), ("r", "I consider"), ("c", "the "), ("c", "answer")]
+                          and [json.loads(g[1][0]["function"]["arguments"]) for g in got if g[0] == "t"] == [{"content": "a file", "thinking": "no"}],
+                          f"http: Ollama's thinking, and a tool call's arguments left alone ({got})")
+                msg = strict(ask("buffered", stream=False)[1])["choices"][0]["message"]
+                check(msg["content"] == "buffered answer" and "buffered thought" not in json.dumps(msg), f"{how}: a buffered reply is the answer alone")
+                msg = strict(ask("buffered parts", stream=False)[1])["choices"][0]["message"]
+                check(msg["content"] == "The ", f"{how}: and of a reply in parts, the text ({msg})")
+                for what in ("leaves thinking", "leaves reading", "leaves writing") + (("leaves Anthropic", "leaves Anthropic thinking") if how == "https" else ()):
+                    ThinkStub.done.clear()
+                    c = socket.create_connection(("127.0.0.1", gw.port), timeout=15)
+                    kind = "anthropic" if "Anthropic" in what else "openai"
+                    before = charged(kind)
+                    b = json.dumps({"model": "claude-opus-5-5" if "Anthropic" in what else "gpt-stub", "stream": True, "max_tokens": 5000,
+                                    "messages": [{"role": "user", "content": what}]}).encode()
+                    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+                    got = b""
+                    while b"data: " not in got:
+                        got += c.recv(4096)
+                    c.close()
+                    check(ThinkStub.done.wait(15) and ThinkStub.sent[what] < LONG // 2,
+                          f"{how}: a client that {what} stops the pull ({ThinkStub.sent.get(what)} of {LONG} events)")
+                    for _ in range(100):
+                        p, o, pool = [a - b for a, b in zip(charged(kind), before)]
+                        if p:
+                            break
+                        time.sleep(0.05)
+                    # Fewer events than that went out, of 3 bytes or a call, and a token is 3.5 bytes or more.
+                    held = 5000 if what == "leaves Anthropic thinking" else o      # it had thought more than it shows
+                    check((p == 1000 if kind == "anthropic" else 0 < p < 100) and o < ThinkStub.sent[what] * len(json.dumps(CALL)) / 3 and pool == p + held,
+                          f"{how}: ... and is charged the prompt and what it was sent, the pool {held} for it ({p}, {o}, {pool})")
+                check(gw.proc.poll() is None, f"{how}: the gateway stayed up")
+            finally:
+                gw.stop()
+                stub.shutdown()
+
+
+HMM = [START, block("thinking", thinking="", signature=""), part(type="thinking_delta", thinking="hm " * 7)]       # 6 tokens, at 3.5 bytes
+CHUNKS = [delta(content="The "), delta(content="answ")]
+OVERLOADED = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+COLD = {"error": {"message": "Unsupported parameter: 'temperature' is not supported with this model."}}
+
+
+def reply(model):
+    if model.startswith("claude"):
+        return {"content": [{"type": "text", "text": "buffered"}], "stop_reason": "end_turn", "usage": {"input_tokens": 1000, "output_tokens": 20}}
+    return {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "buffered"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 8}}
+
+
+# How a provider's answer to a stream can end, and what comes of it: the model, what is answered in turn (the last of them
+# from then on; events are a stream, which a CUT closes short of what HTTP promised), what hoosh asks (s a stream, b a
+# buffered reply), what the client reads (said()), its finish_reasons, and what is charged: the prompt (None: an estimate),
+# the output, the pool's part for the output, and the requests in /metrics.
+CUT = object()
+ENDS = {
+    "refused after a thought": ("claude-x", [(200, [*HMM, {"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 9}}], CUT)],
+                                "s", "r", ["content_filter"], [1000, 9, 9, 1]),
+    "out of tokens in a thought": ("claude-x", [(200, [*HMM, {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 700}}])],
+                                   "s", "r", ["length"], [1000, 700, 700, 1]),
+    "cut in a thought, and then refused": ("claude-x", [(200, HMM, CUT), (529, OVERLOADED)], "sbbbb", "r", ["error", "stop"], [1000, 6, 2000, 1]),
+    "cut in a thought, and then answered": ("claude-x", [(200, HMM, CUT), (200, reply("claude-x"))], "sb", "rc", ["stop"], [2000, 26, 2020, 2]),
+    "cut at a tool call's start": ("claude-x", [(200, [START, block("tool_use", id="t", name="f", input={})], CUT)], "s", "t", ["error", "tool_calls"], [1000, 0, 0, 1]),
+    "the provider's own error": ("claude-x", [(200, [START] + [part(type="text_delta", text="seven b")] * 9 + [OVERLOADED])], "s", "c" * 9, ["error", "stop"], [1000, 18, 18, 1]),
+    "text that just ends": ("gpt-x", [(200, CHUNKS)], "s", "cc", ["error", "stop"], [None, 2, 2, 1]),
+    "a tool call that just ends": ("gpt-x", [(200, [delta(tool_calls=CALL)])], "s", "t", ["error", "tool_calls"], [None, 17, 17, 1]),
+    "a thought that just ends": ("gpt-x", [(200, [delta(reasoning="so")]), (200, reply("gpt-x"))], "sb", "rc", ["stop"], [None, 8, 8, 2]),
+    "cut in a thought, and the temperature refused": ("gpt-x", [(200, [delta(reasoning="so")], CUT), (400, COLD), (200, reply("gpt-x"))], "sbb", "rc", ["stop"], [None, 8, 8, 2]),
+    "a blocked prompt": ("gemini-x", [(200, [{"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": {"promptTokenCount": 5}}])], "s", "", ["content_filter"], [5, 0, 0, 1]),
+    "a thought gemini counts and does not show": ("gemini-x", [(200, [{"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}], "usageMetadata": {"promptTokenCount": 5, "thoughtsTokenCount": 400}}])],
+                                                  "s", "", ["length"], [5, 400, 400, 1]),
+    # Three times busy, and then another thing to put right, for as long as it is asked.
+    "busy": ("gpt-y", None, "sbbbbsb", "", ["error", "stop"], [0, 0, 0, 0]),
+}
+
+
+class EndStub(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    script = []
+    asked = ""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        EndStub.asked += "s" if doc.get("stream") or "stream" in self.path else "b"
+        script, n = EndStub.script, EndStub.asked.count("b")
+        if script is None and EndStub.asked[-1] == "b" and n % 4 == 0:
+            most = 2000 - n
+            script = [(400, {"error": {"message": f"max_tokens is too large: 2000. This model supports at most {most} completion tokens, whereas you provided {doc['max_tokens']}."}})]
+        status, what, *cut = (script or [(503, OVERLOADED)])[:len(EndStub.asked)][-1]
+        raw = json.dumps(what).encode()
+        if isinstance(what, list):
+            raw = "".join((f"event: {e['type']}\n" if "type" in e else "") + f"data: {json.dumps(e)}\n\n" for e in what).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream" if isinstance(what, list) else "application/json")
+        self.send_header("Content-Length", str(len(raw) + (99 if cut else 0)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def run_ends(binary):
+    print("ends")
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        stub = serve(EndStub, pem)
+        gw = Gateway(binary, "".join(f'[[providers]]\ntype = "{kind}"\nbase_url = "https://127.0.0.1:{stub.server_address[1]}"\ntls_pinned_certs = "{pem}.crt"\n'
+                                     f'api_key = "stub"\npriority = 1\nmodels = ["{models}"]\ncatalog = "static"\n\n'
+                                     for kind, models in (("anthropic", "claude-*"), ("openai", "gpt-*"), ("google", "gemini-*")))
+                     + '[[retry]]\nmax_retries = 3\nbase_delay_ms = 1\nmax_delay_ms = 4\n')
+
+        def charged():
+            costs, pool = strict(gw.req("/v1/costs")[1])["records"], strict(gw.req("/v1/tokens/pools")[1])["pools"][0]
+            asked = re.search(rb"^hoosh_requests_total (\d+)", gw.raw("/metrics", None)[1], re.M)
+            p = sum(r["total_input_tokens"] for r in costs)
+            return [p, sum(r["total_output_tokens"] for r in costs), pool["used"] - p, int(asked[1])]
+        try:
+            for what, (model, script, asks, reads, ends, want) in ENDS.items():
+                EndStub.script, EndStub.asked = script, ""
+                before = charged()
+                _, raw = gw.req("/v1/chat/completions", {"model": model, "stream": True, "max_tokens": 2000, "temperature": 0.2, "stream_options": {"include_usage": True},
+                                                         "messages": [{"role": "user", "content": what}]})
+                docs = [d for d in map(strict, sse_events(raw)) if d]
+                got = [d["choices"][0]["finish_reason"] for d in docs if d.get("choices") and d["choices"][0].get("finish_reason")]
+                read = "".join(k for k, _ in said(raw))
+                check((EndStub.asked, read, got) == (asks, reads, ends), f"{what}: hoosh asks {asks}, the client reads {reads} and {ends} ({EndStub.asked}, {read}, {got})")
+                now = [a - b for a, b in zip(charged(), before)]
+                check(now[1:] == want[1:] and (0 < now[0] < 100 if want[0] is None else now[0] == want[0]), f"{what}: charged {want} ({now})")
+                used = [(d["usage"]["prompt_tokens"], d["usage"]["completion_tokens"]) for d in docs if d.get("usage")]
+                right = [(want[0], want[1])] if asks == "s" and len(ends) == 1 and want[1] else []
+                right = [(1000, 20) if model == "claude-x" else (7, 8)] if asks != "s" and ends == ["stop"] else right
+                check(used == right, f"{what}: the client is told {right or 'no count'} ({used})")
+            gw.log.flush()
+            with open(gw.log.name) as f:
+                cut = f.read().count("cut before the answer ended")
+            check(cut == 3, f"the log has each answer that was cut ({cut})")
+            check(gw.proc.poll() is None, "the gateway stayed up")
+        finally:
+            gw.stop()
+            stub.shutdown()
+
+
+class SampleStub(http.server.BaseHTTPRequestHandler):
+    """Anthropic's Messages API as its documentation and its answers have it on temperature and top_p (2026-12-22)."""
+    protocol_version = "HTTP/1.0"
+    bodies = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def refusal(self, b):
+        has = {k: b[k] for k in ("temperature", "top_p") if k in b}
+        if b.get("thinking") and has.get("temperature", 1) != 1:
+            return "`temperature` may only be set to 1 when thinking is enabled or in adaptive mode."
+        if self.headers["anthropic-version"] >= "2026-10-21":
+            return f"{next(iter(has))}: Extra inputs are not permitted" if has else None
+        if len(has) == 2:
+            return "`temperature` and `top_p` cannot both be specified for this model. Please use only one."
+        if b["model"] not in ("claude-haiku-4-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-opus-4-5-20251101"):
+            for k, default in (("temperature", 1), ("top_p", 0.99)):
+                if has.get(k, default) != default:
+                    return f"`{k}` is deprecated for this model."
+        return "temperature: range: 0..1" if has.get("temperature", 0) > 1 else None
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        SampleStub.bodies.append(b)
+        why = self.refusal(b)
+        kind = "application/json"
+        if why:
+            code, out = 400, json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": why}})
+        elif b.get("stream"):
+            code, kind = 200, "text/event-stream"
+            out = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in (
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "fine"}},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}, {"type": "message_stop"}))
+        else:
+            code, out = 200, json.dumps({"content": [{"type": "text", "text": f"fine {len(SampleStub.bodies)}"}], "stop_reason": "end_turn",
+                                         "usage": {"input_tokens": 1, "output_tokens": 1}})
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out.encode())
+
+
+def run_sampling(binary):
+    print("sampling")
+    rows = [("claude-opus-5-5", {"temperature": 0.7}, {}), ("claude-haiku-5-5", {"temperature": 0, "top_p": 0.9}, {}),
+            ("claude-opus-4-7", {"top_p": 0.5}, {}), ("claude-mythos-preview", {"temperature": 0.1}, {}), ("claude-saga-9", {"temperature": 0.1}, {}),
+            ("claude-haiku-4-5", {"temperature": 0.7}, {"temperature": 0.7}), ("claude-opus-4-5-20251101", {"top_p": 0.9}, {"top_p": 0.9}),
+            ("claude-sonnet-4-5", {"temperature": 0.2, "reasoning_effort": "low"}, {}),
+            ("claude-sonnet-4-6", {"temperature": 1.5}, {"temperature": 1}), ("claude-opus-4-6", {"temperature": 0.2, "top_p": 0.9}, {"temperature": 0.2})]
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        stub = serve(SampleStub, pem)
+        cfg = (f'[[providers]]\ntype = "anthropic"\nbase_url = "https://127.0.0.1:{stub.server_address[1]}"\ntls_pinned_certs = "{pem}.crt"\n'
+               'api_key = "stub"\npriority = 1\nmodels = ["*"]\ncatalog = "static"\n\n[[retry]]\nmax_retries = 0\n')
+        for api in ("2023-06-01", "2026-10-21"):
+            gw = Gateway(binary, cfg, {"ANTHROPIC_API_VERSION": " " + api})         # HTTP drops the space, and so does hoosh
+
+            def ask(model, more, stream=False, text="hi"):
+                SampleStub.bodies.clear()
+                st, raw = gw.req("/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": text}], **more})
+                return st, raw, [{k: b[k] for k in ("temperature", "top_p") if k in b} for b in SampleStub.bodies]
+            try:
+                for model, more, takes in rows:
+                    takes = {} if api > "2026" else takes
+                    for stream in (False, True):
+                        st, raw, sent = ask(model, more, stream)
+                        check(st == 200 and b"fine" in raw and sent == [takes],
+                              f"{api} {model} {'streamed' if stream else 'buffered'}: asked {more}, sent {sent}, answered {st}")
+                gw.log.flush()
+                with open(gw.log.name) as f:
+                    notes = re.findall(r"chat: (\S+) takes (.*) \(said once for this model\)", f.read())
+                silent = {"claude-haiku-4-5", "claude-opus-4-5-20251101"} if api < "2026" else set()
+                check(sorted(n[0] for n in notes) == sorted({r[0] for r in rows} - silent), f"{api}: the log says so once for each model ({len(notes)} lines)")
+                first = ask("claude-opus-5-5", {"temperature": 0.3}, text="cache")
+                again = ask("claude-opus-5-5", {"temperature": 0.3}, text="cache")
+                other = ask("claude-opus-5-5", {"temperature": 0.4}, text="cache")
+                check(first[2] == [{}] and again[2] == [] and strict(again[1])["choices"] == strict(first[1])["choices"] and other[2] == [{}],
+                      f"{api}: the cache answers the same request, and not one with another temperature")
+                check(gw.proc.poll() is None, f"{api}: the gateway stayed up")
+            finally:
+                gw.stop()
+        stub.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     run_errors(bin_path)
@@ -1316,6 +1838,9 @@ if __name__ == "__main__":
     run_splice(bin_path)
     run_openai(bin_path)
     run_cache(bin_path)
+    run_thinking(bin_path)
+    run_ends(bin_path)
+    run_sampling(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

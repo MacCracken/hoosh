@@ -57,9 +57,24 @@ fn retry_delay_ms(cfg, attempt) {
 # Retry provider_forward with backoff.
 # Returns result pointer (same as provider_forward) or 0.
 fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen) {
-    var max = retry_max(cfg);
-    var attempt = 0;
+    var tries[8];
+    store64(&tries, 0);
     var again = 0;
+    # 2.12.5: refused over one parameter, which the options now have right: no wait, and no attempt used.
+    while (again <= FWD_AGAIN_MAX) {
+        var r = retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen, &tries);
+        if (r != FWD_AGAIN) { return r; }
+        again = again + 1;
+    }
+    return 0;
+}
+
+# retry_forward that answers FWD_AGAIN when it has put the request right, for the caller to send it (2.13.1, a remote
+# stream). tries[0] is the attempts used so far, 0 at first: one client's request has max_retries of them, however often
+# it is put right.
+fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen, tries) {
+    var max = retry_max(cfg);
+    var attempt = load64(tries);
     while (attempt <= max) {
         var result = provider_forward(
           route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen);
@@ -68,17 +83,12 @@ fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_l
         # cannot change the answer, and the old unconditional loop spent the
         # whole backoff schedule (up to ~30 s) proving that.
         if (result == FWD_PERMANENT) { return 0; }
-        # 2.12.5: refused over one parameter, which the options now have right: no wait, and no attempt used.
-        if (result == FWD_AGAIN) {
-            again = again + 1;
-            if (again > FWD_AGAIN_MAX) { return 0; }
-            continue;
-        }
         if (result != 0) { return result; }
         if (attempt >= max) { return 0; }
         var delay = retry_delay_ms(cfg, attempt);
         sleep_ms(delay);
         attempt = attempt + 1;
+        store64(tries, attempt);
     }
     return 0;
 }

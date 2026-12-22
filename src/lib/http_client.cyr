@@ -56,6 +56,16 @@ fn stream_scratch() {
     return b;
 }
 
+# 2.13.1: a line longer than its buffer goes on in one of twice the room, in `a` (the request arena). It was clipped at
+# 65535 bytes, so an event with a long thought, text or tool call in it lost its end, and its closing quote. `cap` is
+# the room there is, a NUL's byte aside. Returns the new buffer, or 0 when `a` refuses.
+fn stream_line_grow(a, line, cap) {
+    var b = alloc_via(a, (cap + 1) * 2);
+    if (b == 0) { return 0; }
+    mem_copy_words(b, line, cap);
+    return b;
+}
+
 # A local stream's silence after one backend read (2.7.0 keep-alive). `idle_s` is the silence so far, `n` what
 # sys_read returned on a socket whose read times out every SSE_KEEPALIVE_S (http_server.cyr). A timeout (-EAGAIN)
 # adds SSE_KEEPALIVE_S, and the caller sends an SSE comment so a proxy's idle timeout does not cut the stream; data

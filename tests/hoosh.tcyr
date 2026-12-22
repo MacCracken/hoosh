@@ -1098,7 +1098,7 @@ fn _t280_outcome_stream_usage() {
     assert_eq(outcome_ptok(oc), 25, "usage: message_start input_tokens (not the cache_* counts beside it)");
     var f2 = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"output_tokens 99\"}}";
     outcome_feed_anthropic(oc, f2, strlen(f2));
-    assert_eq(outcome_ctok(oc), 1, "usage: text that mentions output_tokens is not read as a count (the scanner needs a real key + colon)");
+    assert_eq(outcome_ctok(oc), 0 - 1, "usage: text that mentions output_tokens is not read as a count (the scanner needs a real key + colon)");
     var f3 = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4096}}";
     outcome_feed_anthropic(oc, f3, strlen(f3));
     assert_eq(outcome_ctok(oc), 4096, "usage: message_delta's cumulative output_tokens");
@@ -1118,6 +1118,14 @@ fn _t280_outcome_stream_usage() {
     outcome_feed_gemini(oc3, f6, strlen(f6));
     assert_eq(outcome_ctok(oc3), 210, "usage: gemini thinking tokens are billed output");
     assert_eq(outcome_finish(oc3), FIN_STOP, "usage: gemini finishReason");
+    var oc6 = outcome_new();
+    var f9 = "{\"candidates\":[{\"content\":{\"role\":\"model\"},\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"totalTokenCount\":4012,\"thoughtsTokenCount\":4000}}";
+    outcome_feed_gemini(oc6, f9, strlen(f9));
+    assert_eq(outcome_ctok(oc6), 4000, "usage: gemini's thinking is counted when it came to no answer");
+    var f10 = "{\"usageMetadata\":{\"promptTokenCount\":12,\"totalTokenCount\":12}}";
+    outcome_reset(oc6);
+    outcome_feed_gemini(oc6, f10, strlen(f10));
+    assert_eq(outcome_ctok(oc6), 0 - 1, "usage: a gemini chunk with neither count has none");
     var oc4 = outcome_new();
     var f7 = "{\"model\":\"qwen3\",\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":11,\"eval_count\":64}";
     outcome_feed_ollama(oc4, f7, strlen(f7));
@@ -1330,7 +1338,7 @@ fn _t2102_error_capture() {
       "the \"quoted\" parameter is invalid", "capture: `message` is stored as the text it stands for");
     var cm = provider_err_client_msg();
     assert_streq(cm, "upstream provider returned HTTP 400: the \"quoted\" parameter is invalid", "capture: the client's sentence");
-    var se = upstream_error_sse_body("m", 400, provider_last_error_msg());
+    var se = upstream_error_sse_body(req_arena(), "m", 400, provider_last_error_msg());
     assert_eq(_t_has(se, strlen(se), "the \\\"quoted\\\" parameter"), 1, "capture: a stream frame escapes it once");
     assert_eq(_t_has(se, strlen(se), "\\\\"), 0, "capture: and does not double a backslash");
     assert_streq(_t2102_capture("{\"error\":{\"message\":\"a \\u003cmodel\\u003e \\u0026 caf\\u00e9 \\ud83d\\ude00\"}}"),
@@ -5335,6 +5343,697 @@ fn _t2130_pairs() {
     return 0;
 }
 
+# ── 2.13.1: one object's own members ──
+fn _t2131_own(j, name) {
+    var n = strlen(j);
+    var v = _json_own_value(j, n, _json_ws(j, n, 0), name, strlen(name));
+    if (v < 0) { return "none"; }
+    var e = _json_value_end(j, n, v);
+    var c = _t_copy(j + v);
+    store8(c + e - v, 0);
+    return c;
+}
+
+fn _t2131_members() {
+    test_group("json: an object's own members (2.13.1)");
+    var j = " {\"a\" : {\"b\":\"in\",\"c\":[1,{\"b\":2}]} ,\n \"s\":\"x\\\"}\\\\\",\"n\":-1.5e3,\"t\":true,\"z\":null,\"b\":\"own\"}";
+    assert_streq(_t2131_own(j, "a"), "{\"b\":\"in\",\"c\":[1,{\"b\":2}]}", "own: an object, whole");
+    assert_streq(_t2131_own(j, "b"), "\"own\"", "own: not a nested one's");
+    assert_streq(_t2131_own(j, "c"), "none", "own: a nested name alone is none");
+    assert_streq(_t2131_own(j, "s"), "\"x\\\"}\\\\\"", "own: a string with a quote, a brace and a backslash in it");
+    assert_streq(_t2131_own(j, "n"), "-1.5e3", "own: a number");
+    assert_streq(_t2131_own(j, "t"), "true", "own: a word");
+    assert_streq(_t2131_own(j, "z"), "null", "own: null");
+    assert_streq(_t2131_own("{}", "a"), "none", "own: an empty object");
+    assert_streq(_t2131_own("[{\"a\":1}]", "a"), "none", "own: an array is not one");
+    assert_streq(_t2131_own("{\"a\" 1}", "a"), "none", "own: no colon");
+    assert_streq(_t2131_own("{\"a\":", "a"), "none", "own: no value");
+    assert_streq(_t2131_own("{\"x\":,\"a\":1}", "a"), "1", "own: past a value left out");
+    assert_streq(_t2131_own("{\"x\":1}{\"a\":1}", "a"), "none", "own: not the next object's");
+    var key[16];
+    var at = _json_member("{\"k\":7", 6, 1, &key);
+    assert_eq(at == 5 && load64(&key + 8) == 1 && load8(load64(&key)) == 107, 1, "member: the key, and where the value is");
+    assert_eq(_json_quote_at("\"never closed", 13, 0), 13, "a string that never closes ends with the bytes");
+    return 0;
+}
+
+# ── 2.13.1: what one event of a stream says ──
+# `ev` read as an OpenAI-shaped chunk (ollama = 0) or an Ollama line (1): its thinking and its text, "" for none.
+fn _t2131_says(ollama, ev, think, text, what) {
+    var d = _t_copy(ev);
+    var n = strlen(d);
+    var k[16];
+    var t[16];
+    memset(&k, 0xA5, 16);
+    memset(&t, 0xA5, 16);
+    if (ollama == 1) { stream_text_ollama(default_alloc(), d, n, &k, &t); } else { stream_text_openai(default_alloc(), d, n, &k, &t); }
+    var ks = alloc(load64(&k + 8) + 1);
+    memcpy(ks, load64(&k), load64(&k + 8));
+    store8(ks + load64(&k + 8), 0);
+    var ts = alloc(load64(&t + 8) + 1);
+    memcpy(ts, load64(&t), load64(&t + 8));
+    store8(ts + load64(&t + 8), 0);
+    assert_streq(ks, think, _t_cat(what, ": the thinking"));
+    assert_streq(ts, text, _t_cat(what, ": the text"));
+    return 0;
+}
+
+fn _t2131_delta(delta, think, text, what) {
+    return _t2131_says(0, _t_cat(_t_cat("{\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":", delta),
+        ",\"finish_reason\":null}]}"), think, text, what);
+}
+
+fn _t2131_stream_openai() {
+    test_group("stream text: an OpenAI-shaped delta (2.13.1)");
+    _t2131_delta("{\"content\":\"the answer\"}", "", "the answer", "text alone");
+    _t2131_delta("{\"reasoning_content\":\"first\"}", "first", "", "reasoning_content");
+    _t2131_delta("{\"role\":\"assistant\",\"reasoning\":\"first\"}", "first", "", "reasoning");
+    _t2131_delta("{\"reasoning_content\":\"first\",\"content\":\"then\"}", "first", "then", "both in one delta");
+    _t2131_delta("{\"content\":\"then\",\"reasoning\":\"first\"}", "first", "then", "both, the other way round");
+    # Two names, one thought.
+    _t2131_delta("{\"reasoning\":\"same\",\"reasoning_content\":\"same\"}", "same", "", "both names, once");
+    _t2131_delta("{\"reasoning_content\":\"same\",\"reasoning\":\"same\"}", "same", "", "both names in the other order, once");
+    _t2131_delta("{\"reasoning_content\":\"long\",\"reasoning\":\"short\"}", "long", "", "both names, two texts: hoosh's own name");
+    _t2131_delta("{\"reasoning\":\"short\",\"reasoning_content\":\"long\"}", "long", "", "... in either order");
+    _t2131_delta("{\"reasoning_content\":null,\"reasoning\":\"r\"}", "r", "", "the first name null");
+    _t2131_delta("{\"reasoning\":\"r\",\"reasoning_content\":\"\"}", "r", "", "the first name empty");
+    _t2131_delta("{\"reasoning_content\":\"c\",\"reasoning\":null}", "c", "", "the second name null");
+    _t2131_delta("{\"reasoning_content\":null,\"reasoning\":null,\"content\":\"t\"}", "", "t", "neither says anything");
+    _t2131_delta("{\"content\":null,\"reasoning_content\":\"\"}", "", "", "null and empty");
+    # Values that are not text, and what is inside them.
+    _t2131_delta("{\"reasoning\":{\"content\":\"no\",\"reasoning\":\"no\"},\"content\":\"t\"}", "", "t", "reasoning an object");
+    _t2131_delta("{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"reasoning\":\"no\",\"content\":\"no\",\"text\":\"no\"}]}", "", "",
+      "reasoning_details alone");
+    _t2131_delta("{\"reasoning_details\":[{\"text\":\"r\"}],\"reasoning\":\"r\",\"content\":\"\"}", "r", "", "reasoning beside its details");
+    _t2131_delta("{\"content\":[{\"type\":\"text\",\"content\":\"no\"}],\"reasoning\":\"r\"}", "r", "", "a part with no text of its own");
+    _t2131_says(0, "{\"choices\":[{\"delta\":{\"content\":\"never closed", "", "", "text that never closes");
+    _t2131_says(0, "{\"choices\":[{\"delta\":{\"content\":\"t\",\"reasoning\":\"cut in an escape\\", "", "t", "thinking that never closes");
+    _t2131_says(0, "{\"content\":\"cut\\", "", "", "no delta, and text that never closes");
+    # The same names inside a tool call's arguments and inside the text.
+    _t2131_delta("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"content\\\":\\\"x\\\",\\\"reasoning\\\":\\\"y\\\"}\"}}]}", "", "",
+      "arguments, as a string");
+    _t2131_delta("{\"tool_calls\":[{\"function\":{\"arguments\":{\"content\":\"x\",\"reasoning_content\":\"y\"}}}],\"content\":\"t\"}", "", "t",
+      "arguments, as an object");
+    _t2131_delta("{\"content\":\"say \\\"reasoning_content\\\":\\\"x\\\" \\\\\"}", "", "say \\\"reasoning_content\\\":\\\"x\\\" \\\\", "text that quotes the name");
+    # Another object's fields.
+    _t2131_says(0, "{\"choices\":[{\"logprobs\":{\"content\":[{\"token\":\"t\"}]},\"delta\":{\"content\":\"t\"}}]}", "", "t", "logprobs.content before the delta");
+    _t2131_says(0, "{\"reasoning\":\"no\",\"choices\":[{\"reasoning_content\":\"no\",\"delta\":{\"content\":\"t\"}}]}", "", "t", "the names outside the delta");
+    _t2131_says(0, "{\"choices\":[],\"usage\":{\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":4}}}", "", "", "the usage chunk");
+    _t2131_says(0, "{ \"choices\" : [ {\n \"delta\" : { \"reasoning\" : \"r\" , \"content\" : \"t\" } } ] }", "r", "t", "spaces everywhere");
+    _t2131_says(0, "{\"content\":\"t\",\"stop\":false}", "", "t", "no delta: the first content, as through 2.13.0");
+    _t2131_says(0, "{\"choices\":[{\"message\":{\"content\":\"t\"}}]}", "", "t", "a message where the delta should be, too");
+    _t2131_says(0, "", "", "", "nothing");
+    _t2131_says(0, "not json", "", "", "not JSON");
+    return 0;
+}
+
+fn _t2131_stream_ollama() {
+    test_group("stream text: an Ollama line (2.13.1)");
+    _t2131_says(1, "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"t\"},\"done\":false}", "", "t", "text");
+    _t2131_says(1, "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"hm\"},\"done\":false}", "hm", "", "thinking");
+    _t2131_says(1, "{\"message\":{\"thinking\":\"hm\",\"content\":\"t\"}}", "hm", "t", "both");
+    _t2131_says(1, "{\"message\":{\"thinking\":null,\"content\":\"t\"}}", "", "t", "null");
+    _t2131_says(1, "{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"write\",\"arguments\":{\"content\":\"a file\",\"thinking\":\"no\"}}}],\"content\":\"\"}}",
+      "", "", "a tool call's arguments are not the reply");
+    _t2131_says(1, "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"eval_count\":3}", "", "", "the last line");
+    _t2131_says(1, "{\"content\":\"t\"}", "", "t", "no message: as through 2.13.0");
+    return 0;
+}
+
+# A content that is a list of parts, as Mistral's documentation has it (2026-12-22): a list while the model thinks, then
+# one with the last of the thinking and the first of the answer, then plain strings.
+fn _t2131_stream_parts() {
+    test_group("stream text: a content in parts, Mistral's (2.13.1)");
+    var th = "{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"";
+    _t2131_delta(_t_cat(_t_cat("{\"content\":[", th), "hm \"}]}]}"), "hm ", "", "a thinking part");
+    _t2131_delta(_t_cat(_t_cat("{\"content\":[", th), "so\"}],\"closed\":true},{\"type\":\"text\",\"text\":\"The \"}]}"), "so", "The ", "both in one");
+    _t2131_delta("{\"content\":[{\"type\":\"text\",\"text\":\"The \"}]}", "", "The ", "a text part");
+    _t2131_delta("{\"content\":\"answer\"}", "", "answer", "a plain string");
+    _t2131_delta(_t_cat(_t_cat("{\"content\":[", th), "a\\n\"},{\"type\":\"text\",\"text\":\"b\\\"\"} , {\"type\":\"text\",\"text\":\"c\"}]}, {\"type\":\"text\",\"text\":\"d\"},{\"type\":\"text\",\"text\":\"e\\u00e9\"}, {\"type\":\"text\",\"text\":\"f\"}]}"),
+      "a\\nb\\\"c", "de\\u00e9f", "more than one of each, joined in order");
+    _t2131_delta("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"a string\"},{\"type\":\"text\",\"text\":\"t\"}]}", "a string", "t", "thinking a string");
+    _t2131_delta("{\"content\":[{\"type\":\"reference\",\"reference_ids\":[1]},{\"type\":\"text\",\"text\":\"t\"},{\"type\":\"text\",\"text\":\"\"}]}", "", "t", "a part of another kind, and an empty one");
+    _t2131_delta("{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"thinking\":[{\"text\":\"no\"}],\"text\":\"k\"}]}]}", "k", "", "thinking in thinking is not read");
+    _t2131_delta("{\"content\":[]}", "", "", "no parts");
+    _t2131_delta("{\"content\":[1,\"x\"]}", "", "", "not parts");
+    _t2131_says(0, "{\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"kept\"},{\"type\":\"text\",\"text\":\"cut", "", "kept", "cut in a part");
+
+    var b = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"tool_calls\":null,\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"hm\"}]},{\"type\":\"text\",\"text\":\"The \"},{\"type\":\"text\",\"text\":\"answer\"}]}}]}";
+    assert_streq(reply_text_parts(default_alloc(), b, strlen(b)), "The answer", "buffered: the answer, and none of the thinking");
+    b = "{\"choices\":[{\"message\":{\"content\":\"a string\"}}]}";
+    assert_streq(reply_text_parts(default_alloc(), b, strlen(b)), "", "buffered: a string is not a list");
+    b = "{\"choices\":[{\"message\":{\"content\":null}}]}";
+    assert_streq(reply_text_parts(default_alloc(), b, strlen(b)), "", "buffered: null neither");
+    b = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"post\",\"arguments\":{\"content\":[{\"type\":\"text\",\"text\":\"a draft\"}]}}}]}}]}";
+    assert_streq(reply_text_parts(default_alloc(), b, strlen(b)), "", "buffered: an argument of a call is not the answer");
+    b = "{\"message\":{\"tool_calls\":[{\"function\":{\"name\":\"post\",\"arguments\":{\"content\":[{\"type\":\"text\",\"text\":\"a draft\"}]}}}],\"content\":\"\"}}";
+    assert_streq(reply_text_parts(default_alloc(), b, strlen(b)), "", "buffered: nor in an Ollama reply");
+    b = "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The answer\"}]}}]}";
+    var full = test_allocator();
+    test_allocator_fail_after(full, 0);
+    var none = reply_text_parts(full, b, strlen(b));
+    assert_eq(none != 0, 1, "buffered: a string where there is no memory for one");
+    if (none != 0) { assert_streq(none, "", "buffered: ... an empty one"); }
+    return 0;
+}
+
+# A provider's bytes can stop anywhere: every prefix of an event, in a copy its own size, is read inside itself, and what
+# it gives is the whole of a string: it goes out between quotes, which the half of an escape would break.
+fn _t2131_stream_cut() {
+    test_group("stream text: an event cut anywhere (2.13.1)");
+    var ev = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"a\\\\\",\"tool_calls\":[{\"a\":\"\\\"}\"}],\"content\":\"b\\\"c\"}}]}";
+    var ol = "{\"message\":{\"thinking\":\"a\\\\\",\"tool_calls\":[{\"a\":{\"b\":1}}],\"content\":\"b\\\"c\"}}";
+    var mi = "{\"choices\":[{\"delta\":{\"content\":[{\"thinking\":[{\"text\":\"a\\\\\"}]},{\"type\":\"text\",\"text\":\"b\\\"c\"}]}}]}";
+    var bad = 0;
+    var q = 0;
+    while (q < 3) {
+        var s = ev;
+        if (q == 1) { s = ol; }
+        if (q == 2) { s = mi; }
+        var n = 0;
+        while (n <= strlen(s)) {
+            var d = alloc(n + 1);
+            memcpy(d, s, n);
+            store8(d + n, 34);                # a quote past the end, to be found by a read that goes too far
+            var k[16];
+            var t[16];
+            if (q == 1) { stream_text_ollama(default_alloc(), d, n, &k, &t); }
+            else { stream_text_openai(default_alloc(), d, n, &k, &t); }
+            if (load64(&k + 8) != 0 && (load64(&k + 8) != 3 || load64(&k) < d || load64(&k) + 3 >= d + n
+                || memeq(load64(&k), "a\\\\", 3) == 0)) { bad = bad + 1; }
+            if (load64(&t + 8) != 0 && (load64(&t + 8) != 4 || load64(&t) < d || load64(&t) + 4 >= d + n
+                || memeq(load64(&t), "b\\\"c", 4) == 0)) { bad = bad + 1; }
+            n = n + 1;
+        }
+        q = q + 1;
+    }
+    assert_eq(bad, 0, "cut: every span is a whole string, inside the bytes there are");
+    var full = _t_copy(ev);
+    var ks[16];
+    var ts[16];
+    var u0 = alloc_used();
+    var i = 0;
+    var a = default_alloc();
+    u0 = alloc_used();
+    while (i < 1000) { stream_text_openai(a, full, strlen(ev), &ks, &ts); stream_text_ollama(a, full, strlen(ev), &ks, &ts); i = i + 1; }
+    assert_eq(alloc_used() - u0, 0, "2000 reads take nothing from the heap");
+
+    # A backend's line longer than its buffer (handle_chat_stream's local loop).
+    var line = alloc(9);
+    memcpy(line, "12345678", 9);
+    var longer = stream_line_grow(a, line, 8);
+    memset(longer + 8, 57, 10);
+    assert_eq(memeq(longer, "123456789999999999", 18), 1, "a line that outgrows its buffer keeps what it had, with twice the room");
+    return 0;
+}
+
+# ── 2.13.1: a stream that ends before its provider counted it ──
+fn _t2131_charge(st, unseen, prompt, output, pool, what) {
+    var c[24];
+    outcome_charge(st, 2048, unseen, 35, &c);
+    assert_eq(load64(&c), prompt, _t_cat(what, ": the prompt"));
+    assert_eq(load64(&c + 8), output, _t_cat(what, ": the output"));
+    assert_eq(load64(&c + 16), pool, _t_cat(what, ": what the pool pays for it"));
+    return 0;
+}
+
+fn _t2131_block(oc, type, name) {
+    var ev = _t_cat(_t_cat("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"", type), "\",\"name\":\"");
+    ev = _t_cat(_t_cat(ev, name), "\",\"thinking\":\"\"}}");
+    outcome_feed_anthropic(oc, ev, strlen(ev));
+    return load64(oc + OC_THINKS);
+}
+
+fn _t2131_uncounted() {
+    test_group("usage: a stream with no count of its output (2.13.1)");
+    var start = "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}";
+    var end = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50000}}";
+    var oc = outcome_new();
+    outcome_feed_anthropic(oc, start, strlen(start));
+    assert_eq(outcome_ptok(oc) == 1000 && outcome_ctok(oc) == 0 - 1, 1, "Anthropic: message_start counts the prompt, and nothing of the reply");
+    assert_eq(_t2131_block(oc, "text", "thinking"), 0, "Anthropic: a block that is not thinking");
+    assert_eq(_t2131_block(oc, "tool_use", "sequential_thinking"), 0, "Anthropic: nor a tool named for it");
+    assert_eq(_t2131_block(oc, "thinking", "x"), 1, "Anthropic: a thinking block is noted");
+    assert_eq(_t2131_block(outcome_new(), "redacted_thinking", "x"), 1, "Anthropic: a redacted one too");
+    outcome_feed_anthropic(oc, end, strlen(end));
+    outcome_note_relayed(oc, 28000);
+    _t2131_charge(oc, 1, 1000, 50000, 50000, "counted");
+    store64(oc + OC_PEST, 70);
+    outcome_reset(oc);
+    assert_eq(outcome_has_usage(oc) == 0 && outcome_finish(oc) == FIN_NONE && load64(oc + OC_THINKS) == 0, 1, "reset: nothing of the last stream");
+    _t2131_charge(oc, 0, 70, 0, 0, "nothing came");
+    _t2131_charge(oc, 1, 70, 0, 2048, "nothing that shows came");
+    outcome_note_relayed(oc, 3500);
+    _t2131_charge(oc, 0, 70, 1000, 1000, "cut");
+    outcome_feed_anthropic(oc, start, strlen(start));
+    _t2131_charge(oc, 0, 1000, 1000, 1000, "cut, the prompt counted");
+    _t2131_charge(oc, 1, 1000, 1000, 2048, "cut, and it had thought");
+    outcome_note_relayed(oc, 31500);
+    _t2131_charge(oc, 1, 1000, 10000, 10000, "cut, past what was held");
+    assert_eq(outcome_out_held(60000), 60000, "held: the request's own max_tokens");
+    assert_eq(outcome_out_held(0) + outcome_out_held(0 - 1), 4096, "held: 2048 when it names none");
+
+    oc = outcome_new();
+    outcome_note_calls(oc, "[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"arguments\",\"arguments\":\"12345\"}},{\"index\":1,\"function\":{\"arguments\":\"{\\\"arguments\\\":\\\"6\\\"}\"}}]");
+    assert_eq(load64(oc + OC_RELAYED), 5 + strlen("{\\\"arguments\\\":\\\"6\\\"}"), "calls: each one's arguments, and what is inside them once");
+    assert_eq(outcome_tools(oc), 1, "calls: the reply has some");
+    outcome_note_calls(oc, "[{\"index\":2,\"function\":{\"name\":\"now\"}}]");
+    assert_eq(load64(oc + OC_RELAYED), 5 + strlen("{\\\"arguments\\\":\\\"6\\\"}"), "calls: one with none");
+
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    oc = outcome_new();
+    assert_eq(model_thinks_unseen(PROV_OPENAI, "gpt-6-luna", g, oc), 1, "unseen: OpenAI's reasoning, of which a stream has nothing");
+    assert_eq(model_thinks_unseen(PROV_OPENAI, "gpt-4o", g, oc) + model_thinks_unseen(PROV_ANTHROPIC, "claude-opus-5-5", g, oc)
+      + model_thinks_unseen(PROV_OLLAMA, "qwen3", g, oc), 0, "unseen: a model that does not reason, or has not said so, or whose stream has it");
+    gen_set_effort_name(g, "none");
+    assert_eq(model_thinks_unseen(PROV_OPENAI, "gpt-6-luna", g, oc), 0, "unseen: nor with reasoning off");
+    store64(oc + OC_THINKS, 1);
+    assert_eq(model_thinks_unseen(PROV_ANTHROPIC, "claude-opus-5-5", g, oc), 1, "unseen: Claude's, once its stream has said so");
+
+    var blocked = "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":9}}";
+    assert_eq(outcome_gemini_finish(blocked, strlen(blocked)), FIN_CONTENT_FILTER, "Gemini: a blocked prompt is an end, and a refusal");
+    oc = outcome_new();
+    outcome_feed_gemini(oc, blocked, strlen(blocked));
+    assert_eq(outcome_finish(oc) == FIN_CONTENT_FILTER && outcome_ptok(oc) == 9, 1, "Gemini: in a stream too");
+    var says = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"promptFeedback\"}]}}],\"promptFeedback\":{}}";
+    assert_eq(outcome_gemini_finish(says, strlen(says)), FIN_NONE, "Gemini: feedback with no block in it is not one");
+    return 0;
+}
+
+# A client that reads slowly: nothing for longer than one write waits, then all of it.
+var _t_slow_got = 0;
+var _t_slow_end = 0;
+fn _t_slow_reader(fd) {
+    var buf = alloc(65536);
+    sleep_ms(1200);
+    while (1 == 1) {
+        var n = sys_read(fd, buf, 65536);
+        if (n <= 0) { return 0; }
+        _t_slow_got = _t_slow_got + n;
+        _t_slow_end = load8(buf + n - 1);
+    }
+    return 0;
+}
+
+fn _t2131_slow_client() {
+    test_group("sse: a client that reads slowly (2.13.1)");
+    var port = alloc(8);
+    var lfd = _t_listen(port);
+    var ct, cli = tcp_socket();
+    net_connect_nb(cli, 0x0100007F, load64(port), 2000);
+    var at, srv = sock_accept(lfd);
+    sock_set_recv_timeout(cli, 5, 0);
+    sock_set_send_timeout(srv, 1, 0);
+    var len = 32 * 1048576;                     # more than the kernel keeps for a client that reads nothing
+    var ev = alloc(len);
+    memset(ev, 120, len);
+    var th = thread_create(&_t_slow_reader, cli);
+    var r = http_sse_event(srv, ev, len);
+    sys_close(srv);
+    thread_join(th);
+    sys_close(cli);
+    sys_close(lfd);
+    assert_eq(r, 0, "slow: the event is written");
+    assert_eq(_t_slow_got, len + 8, "slow: ... whole, when one write was not enough");
+    assert_eq(_t_slow_end, 10, "slow: ... to its end");
+    return 0;
+}
+
+# A client that reads nothing for longer than a write waits, and then goes on: what it has ends inside an event, so
+# nothing may come after that, least of all a [DONE].
+fn _t2131_stalled_client() {
+    test_group("sse: a client that stopped reading (2.13.1)");
+    var port = alloc(8);
+    var lfd = _t_listen(port);
+    var ct, cli = tcp_socket();
+    net_connect_nb(cli, 0x0100007F, load64(port), 2000);
+    var at, srv = sock_accept(lfd);
+    sock_set_recv_timeout(cli, 1, 0);
+    sock_set_send_timeout(srv, 1, 0);
+    var len = 32 * 1048576;
+    var ev = alloc(len);
+    memset(ev, 120, len);
+    assert_eq(http_sse_event(srv, ev, len), 0 - 1, "stalled: the event does not go out");
+    while (sys_read(cli, ev, len) > 0) { }
+    assert_eq(http_sse_event(srv, "[DONE]", 6), 0 - 1, "stalled: nor does what comes after it, though the client reads again");
+    assert_eq(http_sse_comment(srv, "keep-alive"), 0 - 1, "stalled: nor a keep-alive");
+    assert_eq(sys_read(cli, ev, len), 0, "stalled: the client reads the end of the stream");
+    sys_close(srv);
+    sys_close(cli);
+    sys_close(lfd);
+    return 0;
+}
+
+# ── 2.13.1: which Claude takes temperature and top_p ──
+fn _t2131_think(mask) {
+    var e = catalog_entry_new("x", CATSRC_LIVE);
+    store64(e + CAT_E_THINK, mask);
+    return e;
+}
+
+fn _t2131_claude_rules() {
+    test_group("claude: which models take a temperature (2.13.1)");
+    assert_eq(catalog_claude_version("claude-opus-4-7"), 407, "version: family first");
+    assert_eq(catalog_claude_version("claude-haiku-4-5-20251001"), 405, "version: dated");
+    assert_eq(catalog_claude_version("claude-sonnet-4-20250514"), 400, "version: a date is not a minor");
+    assert_eq(catalog_claude_version("claude-3-5-sonnet-20241022"), 305, "version: number first");
+    assert_eq(catalog_claude_version("claude-3-opus-latest"), 300, "version: -latest");
+    assert_eq(catalog_claude_version("claude-3.5-haiku") + catalog_claude_version("claude-2.1") + catalog_claude_version("claude-instant-1.2"), 608,
+      "version: with a dot");
+    assert_eq(catalog_claude_version("claude-opus-5") + catalog_claude_version("claude-sonnet-5-6"), 1006, "version: 5 and 5.6");
+    assert_eq(catalog_claude_version("us.anthropic.claude-opus-4-5-20251101-v1:0") + catalog_claude_version("anthropic/claude-opus-4.7")
+      + catalog_claude_version("claude-opus-4-1@20250805"), 1213, "version: under a cloud's name");
+    assert_eq(catalog_claude_version("claude-mythos-preview") + catalog_claude_version("claude-opus-latest") + catalog_claude_version("claude")
+      + catalog_claude_version("claude-") + catalog_claude_version("claude-7b") + catalog_claude_version("claude-sonnet-20270101"), 0, "version: none said");
+    assert_eq(catalog_claude_version("kimi-k2-5") + catalog_claude_version(""), 0 - 2, "version: no Claude");
+
+    var v0 = "2023-06-01";
+    var none = 0;
+    var one = 0;
+    var i = 0;
+    while (i < 14) {
+        var id = "claude-opus-4-7";
+        if (i == 1) { id = "claude-opus-4-8"; }
+        if (i == 2) { id = "claude-opus-5"; }
+        if (i == 3) { id = "claude-opus-5-5"; }
+        if (i == 4) { id = "claude-sonnet-5"; }
+        if (i == 5) { id = "claude-sonnet-5-5"; }
+        if (i == 6) { id = "claude-haiku-5-5"; }
+        if (i == 7) { id = "claude-fable-5"; }
+        if (i == 8) { id = "claude-mythos-5"; }
+        if (i == 9) { id = "claude-mythos-preview"; }
+        if (i == 10) { id = "claude-haiku-5-5-20260915"; }
+        if (i == 11) { id = "claude-opus-latest"; }
+        if (i == 12) { id = "claude-saga-7"; }                  # not out yet
+        if (i == 13) { id = "claude-saga"; }
+        assert_eq(catalog_sampling(0, id, v0), CAT_SAMPLE_NONE, _t_cat(id, " refuses"));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 7) {
+        var old = "claude-opus-4-6";
+        if (i == 1) { old = "claude-sonnet-4-6"; }
+        if (i == 2) { old = "claude-haiku-4-5"; }
+        if (i == 3) { old = "claude-haiku-4-5-20251001"; }
+        if (i == 4) { old = "claude-opus-4-5"; }
+        if (i == 5) { old = "claude-sonnet-4-20250514"; }
+        if (i == 6) { old = "claude-3-5-haiku-latest"; }
+        assert_eq(catalog_sampling(0, old, v0), CAT_SAMPLE_ONE, _t_cat(old, " takes one"));
+        assert_eq(catalog_sampling(0, old, "2026-10-21"), CAT_SAMPLE_NONE, _t_cat(old, " refuses under API version 2026-10-21"));
+        i = i + 1;
+    }
+    # The catalog, for an id with no version in it: a thinking budget went away when a temperature did.
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ADAPTIVE), "claude-opus-latest", v0), CAT_SAMPLE_NONE, "catalog: adaptive alone is new");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ADAPTIVE | CAT_THINK_ENABLED), "claude-opus-latest", v0), CAT_SAMPLE_ONE, "catalog: a budget is old");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ENABLED), "claude-mythos-preview", v0), CAT_SAMPLE_NONE, "catalog: except Mythos Preview");
+    assert_eq(catalog_sampling(_t2131_think(0 - 1), "claude-opus-latest", v0), CAT_SAMPLE_NONE, "catalog: unknown there is unknown");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ENABLED), "claude-opus-4-7", v0), CAT_SAMPLE_NONE, "catalog: from 4.7 on the version in the id comes first");
+    # A new family can be numbered from 1.
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ADAPTIVE), "claude-saga-1", v0), CAT_SAMPLE_NONE, "catalog: adaptive alone is new whatever the number");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ADAPTIVE | CAT_THINK_ENABLED), "claude-opus-4-6", v0), CAT_SAMPLE_ONE, "catalog: 4.6 has both, and takes one");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ENABLED), "claude-opus-4-5", v0) + catalog_sampling(_t2131_think(0), "claude-3-5-haiku-latest", v0),
+      CAT_SAMPLE_ONE * 2, "catalog: and so do the ones before it");
+    assert_eq(catalog_sampling(0, "claude-mythos-1", v0) + catalog_sampling(0, "claude-mythos-preview-2", v0), CAT_SAMPLE_NONE, "no Mythos does");
+    # Another vendor's model behind Anthropic's API.
+    assert_eq(catalog_sampling(0, "kimi-k2", v0), CAT_SAMPLE_ANY, "another vendor's: as asked");
+    assert_eq(catalog_sampling(_t2131_think(CAT_THINK_ENABLED), "kimi-k2-thinking", v0) + catalog_sampling(_t2131_think(CAT_THINK_ADAPTIVE), "glm-4.6", v0),
+      CAT_SAMPLE_ANY * 2, "another vendor's: whatever thinking the catalog says it has");
+    assert_eq(catalog_sampling(0, "kimi-k2", "2026-10-21"), CAT_SAMPLE_NONE, "another vendor's: not under a version with no such field");
+    # The API version is a date, and only that is compared.
+    assert_eq(_cat_api_no_sampling("2026-10-20") + _cat_api_no_sampling("2025-12-31") + _cat_api_no_sampling("2026-1") + _cat_api_no_sampling("")
+      + _cat_api_no_sampling("vertex-2023-10-16") + _cat_api_no_sampling(0), 0, "API version: before");
+    assert_eq(_cat_api_no_sampling("2026-10-21") + _cat_api_no_sampling("2026-11-01") + _cat_api_no_sampling("2027-01-01"), 3, "API version: from then on");
+    return 0;
+}
+
+fn _t2131_forget() {
+    memset(&_sampling_said, 0, SAMPLING_TAB_MAX * 8);
+    memset(&_sampling_no, 0, SAMPLING_TAB_MAX * 8);
+    return 0;
+}
+
+# The body for `model` asked for temperature / top_p x1000 (GEN_UNSET: not asked), its fields between max_tokens and messages.
+fn _t2131_fields(model, temp, topp, effort, e) {
+    var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var g = genopts_new(effort, 64, temp, topp);
+    var b = _build_anthropic_body_x(default_alloc(), model, m, strlen(m), 0, 0, 0, g, e);
+    assert_eq(gen_temp(g) == temp && gen_top_p(g) == topp, 1, "the request's options are as they were");
+    var head = _t_find(b, "\"max_tokens\":64,") + 16;
+    var c = _t_copy(b + head);
+    store8(c + _t_find(c, "\"messages\":"), 0);
+    return c;
+}
+
+fn _t2131_claude_bodies() {
+    test_group("claude: the body has only what the model takes (2.13.1)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_ERROR);
+    var was = _anthropic_version;
+    _anthropic_version = "2023-06-01";
+    var u = GEN_UNSET;
+    _t2131_forget();
+    # agnosai's 0.7 on every chat, which every current Claude answered with a 400.
+    assert_streq(_t2131_fields("claude-opus-5-5", 700, u, 0, 0), "", "Opus 5.5: no temperature");
+    assert_streq(_t2131_fields("claude-haiku-5-5", 0, 900, 0, 0), "", "Haiku 5.5: neither");
+    assert_streq(_t2131_fields("claude-opus-4-7", u, 500, 0, 0), "", "Opus 4.7: no top_p");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 700, u, 0, 0), "\"temperature\":0.7,", "Haiku 4.5: the temperature");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 0, u, 0, 0), "\"temperature\":0,", "Haiku 4.5: 0 is a temperature");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 1500, u, 0, 0), "\"temperature\":1,", "Haiku 4.5: 1.5 goes as 1");
+    assert_streq(_t2131_fields("claude-haiku-4-5", u, 900, 0, 0), "\"top_p\":0.9,", "Haiku 4.5: the top_p");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 700, 900, 0, 0), "\"temperature\":0.7,", "Haiku 4.5: one of the two");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 1000, 900, 0, 0), "\"top_p\":0.9,", "Haiku 4.5: the one that asks for something");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 1500, 900, 0, 0), "\"top_p\":0.9,", "Haiku 4.5: 1.5 is 1, which is the default");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 700, 1000, 0, 0), "\"temperature\":0.7,", "Haiku 4.5: a top_p of 1 asks for nothing");
+    assert_streq(_t2131_fields("claude-haiku-4-5", u, u, 0, 0), "", "Haiku 4.5: nothing asked, nothing sent");
+    _t2131_forget();
+    var thinks = _t2131_fields("claude-opus-4-6", 700, 900, 3, 0);
+    assert_eq(_t_find(thinks, "temperature") + _t_find(thinks, "top_p"), 0 - 2, "with thinking: neither, as before");
+    assert_eq(_sampling_note("claude-opus-4-6", "takes no temperature or top_p while it thinks: a client's is left out"), 0, "with thinking: and the log says so");
+    _t2131_fields("claude-opus-5-5", 700, u, 3, 0);
+    assert_eq(_sampling_note("claude-opus-5-5", "takes no temperature or top_p: a client's is left out"), 0, "with thinking: of a model that never takes one, that");
+    _t2131_fields("claude-opus-4-5", 1000, u, 3, 0);
+    assert_eq(load64(&_sampling_said + 16), 0, "with thinking: 1 is nothing to say");
+    assert_streq(_t2131_fields("kimi-k2", 1500, 900, 0, 0), "\"temperature\":1.5,\"top_p\":0.9,", "another vendor's: both, as asked");
+    _anthropic_version = 0;
+    var av = getenv("ANTHROPIC_API_VERSION");
+    if (av == 0) { av = "2023-06-01"; }
+    assert_streq(anthropic_api_version(), av, "API version: the operator's, else the one hoosh is tested against");
+    var u0 = alloc_used();
+    anthropic_api_version();
+    assert_eq(alloc_used() - u0, 0, "API version: read once");
+    assert_streq(_anthropic_version_of(0), "2023-06-01", "API version: unset");
+    assert_streq(_anthropic_version_of(" \t2026-10-21"), "2026-10-21", "API version: with white space before it, which HTTP drops");
+    assert_streq(_anthropic_version_of(""), "", "API version: empty is sent as it is");
+    _anthropic_version = "2026-10-21";
+    assert_streq(_t2131_fields("claude-haiku-4-5", 700, u, 0, 0), "", "API version 2026-10-21: none for any model");
+    assert_streq(_t2131_fields("claude-haiku-4-5", 1000, 1000, 0, 0), "", "API version 2026-10-21: nor a default");
+    _anthropic_version = "2023-06-01";
+
+    # The log says it once per model, and says nothing of a value that changes nothing.
+    _t2131_forget();
+    _t2131_fields("claude-opus-5-5", 1000, 1000, 0, 0);
+    assert_eq(load64(&_sampling_said), 0, "log: 1 is what the model does anyway");
+    var i = 0;
+    while (i < 5) { _t2131_fields("claude-opus-5-5", 700, u, 0, 0); i = i + 1; }
+    assert_eq(load64(&_sampling_said) != 0 && load64(&_sampling_said + 8) == 0, 1, "log: once for five requests");
+    _t2131_fields("claude-opus-4-8", 700, u, 0, 0);
+    assert_eq(load64(&_sampling_said + 8) != 0 && load64(&_sampling_said + 16) == 0, 1, "log: once more for another model");
+    assert_eq(_sampling_note("claude-opus-5-5", "takes no temperature or top_p: a client's is left out"), 0, "log: said already");
+    assert_eq(_sampling_note("claude-opus-5-5", "something else"), 1, "log: another matter is said");
+    # The model's name is the client's: many of them fill the table and go quiet.
+    var said = 0;
+    i = 0;
+    var num[24];
+    while (i < 500) {
+        store8(&num + fmt_int_buf(i, &num), 0);
+        said = said + _sampling_first(_t_cat("claude-x", &num), "w");
+        i = i + 1;
+    }
+    assert_eq(said, SAMPLING_TAB_MAX - 3, "log: no more than its table holds");
+    _t2131_forget();
+    _anthropic_version = was;
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+fn _t_int(n) {
+    var b = alloc(24);
+    store8(b + fmt_int_buf(n, b), 0);
+    return b;
+}
+
+# The temperature OpenAI's `model` is sent when asked for `temp` at effort `word`; a top_p goes with it or not at all.
+fn _t2131_openai(model, word, tools, temp) {
+    var g = genopts_new(0, 64, temp, 900);
+    gen_set_effort_name(g, word);
+    openai_shape(route_new(PROV_OPENAI, 1, "https://api.openai.com"), model, g, tools);
+    if (gen_temp(g) == GEN_UNSET) { assert_eq(gen_top_p(g), GEN_UNSET, _t_cat(model, ": nor a top_p")); }
+    elif (temp != 1000) { assert_eq(gen_top_p(g), 900, _t_cat(model, ": and the top_p")); }
+    return gen_temp(g);
+}
+
+# `model` refuses `temp` with `msg`: the temperature of the next request, which asks for `then`.
+fn _t2131_next(rt, model, temp, msg, then) {
+    _t2125_refuse(msg);
+    openai_refusal_fix(rt, model, genopts_new(0, 64, temp, GEN_UNSET), 0);
+    var g = genopts_new(0, 64, then, GEN_UNSET);
+    openai_shape(rt, model, g, 0);
+    return gen_temp(g);
+}
+
+fn _t2131_openai_temp() {
+    test_group("openai: which models take a temperature (2.13.1)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_ERROR);
+    _t2131_forget();
+    var u = GEN_UNSET;
+    var i = 0;
+    # As api.openai.com answered 0.2 on 2026-12-20.
+    assert_eq(_t2131_openai("gpt-5.5", 0, 0, 200), u, "gpt-5.5 refuses");
+    assert_eq(_t2131_openai("gpt-5.6-luna", 0, 0, 200), u, "gpt-5.6-luna refuses");
+    assert_eq(_t2131_openai("gpt-6-sol", 0, 0, 200), u, "gpt-6-sol refuses");
+    assert_eq(_t2131_openai("gpt-6-luna", 0, 0, 200), u, "gpt-6-luna refuses");
+    assert_eq(_t2131_openai("gpt-6.1-terra", 0, 0, 200), u, "gpt-6.1-terra refuses");
+    assert_eq(_t2131_openai("gpt-6.1-sol", 0, 0, 200), u, "gpt-6.1-sol refuses");
+    assert_eq(_t2131_openai("gpt-5.2", "low", 0, 200), u, "gpt-5.2 refuses at low");
+    assert_eq(_t2131_openai("gpt-5.4-mini", "low", 0, 200), u, "gpt-5.4-mini refuses at low");
+    assert_eq(_t2131_openai("gpt-5.1", "low", 0, 200), u, "gpt-5.1 refuses at low (OpenAI's documentation)");
+    assert_eq(_t2131_openai("gpt-5.2", 0, 0, 200), 200, "gpt-5.2 takes it unasked");
+    assert_eq(_t2131_openai("gpt-5.4", 0, 0, 200), 200, "gpt-5.4 takes it unasked");
+    assert_eq(_t2131_openai("gpt-5.4-mini", 0, 0, 200), 200, "gpt-5.4-mini takes it unasked");
+    assert_eq(_t2131_openai("gpt-5.2", "none", 0, 200), 200, "gpt-5.2 takes it at none");
+    assert_eq(_t2131_openai("gpt-5.4-mini", "none", 0, 200), 200, "gpt-5.4-mini takes it at none");
+    assert_eq(_t2131_openai("gpt-6-luna", "none", 0, 200), 200, "gpt-6-luna takes it at none");
+    # What follows from it: the effort that is sent decides, not the one asked for.
+    assert_eq(_t2131_openai("gpt-6-luna", 0, 1, 200), 200, "tools turn reasoning off, and the temperature goes");
+    assert_eq(_t2131_openai("gpt-6-luna", "high", 1, 0), 0, "... whatever was asked, 0 too");
+    assert_eq(_t2131_openai("gpt-6.1-sol", "none", 0, 200), u, "a model with no none is sent low, and refuses");
+    assert_eq(_t2131_openai("gpt-7-luna", 0, 0, 200), u, "one not out yet is taken to be like gpt-5.6");
+    assert_eq(_t2131_openai("gpt-6-luna", 0, 0, 1000), 1000, "1 is the default, which all take");
+    var gp = genopts_new(0, 64, 1000, 1000);
+    openai_shape(route_new(PROV_OPENAI, 1, "https://api.openai.com"), "gpt-6-luna", gp, 0);
+    assert_eq(gen_temp(gp) == 1000 && gen_top_p(gp) == u, 1, "a top_p of 1 is refused too (OpenAI's guide)");
+    assert_eq(_t2131_openai("gpt-4o", 0, 0, 200) + _t2131_openai("gpt-4.1-mini", "high", 0, 200) + _t2131_openai("gpt-5-search-api", 0, 0, 200), 600,
+      "a model that does not reason keeps it");
+    assert_eq(_t2131_openai("o3", "low", 0, 200), 200, "one hoosh was not told of keeps it, and its refusal decides");
+    var g = genopts_new(0, 64, 200, u);
+    openai_shape(route_new(PROV_OPENAI, 1, "https://llm.example.net"), "gpt-6-luna", g, 0);
+    assert_eq(gen_temp(g), 200, "another server's gpt-6-luna is its own");
+
+    # A refusal that names it, from anyone else: asked again without, once.
+    var rt = route_new(PROV_OPENAI, 1, "https://llm.example.net");
+    var no = "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.";
+    g = genopts_new(0, 64, 200, 900);
+    _t2125_refuse(no);
+    assert_eq(openai_refusal_fix(rt, "M", g, 0), 1, "refused: asked again");
+    assert_eq(gen_temp(g) == u && gen_top_p(g) == 900, 1, "refused: ... without the temperature");
+    assert_eq(openai_refusal_fix(rt, "M", g, 0), 0, "refused: ... once");
+    # The sentence OpenAI's models are reported to refuse a top_p with, and o3-mini a temperature.
+    _t2125_refuse("Unsupported parameter: 'top_p' is not supported with this model.");
+    assert_eq(openai_refusal_fix(rt, "M", g, 0), 1, "refused: top_p the same");
+    assert_eq(gen_top_p(g), u, "refused: ... without it");
+    assert_eq(openai_refusal_fix(rt, "M", g, 0), 0, "refused: ... once");
+    g = genopts_new(0, 64, 200, 900);
+    _t2125_refuse("Unsupported value: 'top_p' does not support 0.9 with this model. Only the default (1) value is supported.");
+    assert_eq(openai_refusal_fix(rt, "M2", g, 0) == 1 && gen_top_p(g) == u, 1, "refused: top_p in the other sentence");
+    _t2125_refuse("Unsupported parameter: 'temperature' is not supported with this model.");
+    assert_eq(openai_refusal_fix(rt, "M2", g, 0) == 1 && gen_temp(g) == u, 1, "refused: a temperature in the other sentence");
+    g = genopts_new(0, 64, 200, 900);
+    _t2125_refuse("Invalid 'temperature': decimal above maximum value. Expected a value <= 2, but got 3 instead.");
+    assert_eq(openai_refusal_fix(rt, "M3", g, 0), 0, "refused: a value out of range is the client's to know");
+
+    # What a model refused is left out of the next request like it, and of no other.
+    g = genopts_new(0, 64, 200, 900);
+    assert_eq(openai_shape(rt, "M", g, 0) == 0 && gen_temp(g) == u && gen_top_p(g) == u, 1, "refused before: left out");
+    g = genopts_new(0, 64, 1000, u);
+    openai_shape(rt, "M", g, 0);
+    assert_eq(gen_temp(g), 1000, "refused before: 1 was not");
+    var other = 0;
+    g = genopts_new(0, 64, 200, 900);
+    openai_shape(rt, "M", g, 1);
+    other = other + (gen_temp(g) == 200 && gen_top_p(g) == 900);
+    g = genopts_new(0, 64, 200, 900);
+    gen_set_effort_name(g, "none");
+    openai_shape(rt, "M", g, 0);
+    assert_eq(gen_temp(g) == u && gen_top_p(g) == u, 1, "refused before: an effort M is not sent makes no other request");
+    g = genopts_new(0, 64, 200, 900);
+    gen_set_effort_name(g, "none");
+    gen_add_fix(g, GEN_FIX_EFFORT);                 # and now it is sent one
+    openai_shape(rt, "M", g, 0);
+    other = other + (gen_temp(g) == 200 && gen_top_p(g) == 900);
+    g = genopts_new(0, 64, 200, 900);
+    openai_shape(rt, "N", g, 0);
+    other = other + (gen_temp(g) == 200 && gen_top_p(g) == 900);
+    g = genopts_new(0, 64, 200, 900);
+    openai_shape(route_new(PROV_OPENAI, 1, "https://other.example.net"), "M", g, 0);
+    other = other + (gen_temp(g) == 200 && gen_top_p(g) == 900);
+    assert_eq(other, 4, "refused before: not with tools, at another effort, of another model or on another server");
+    g = genopts_new(0, 64, 200, 900);
+    assert_eq(openai_shape(route_new(PROV_TENTIB, 1, 0), "M", g, 0) == 0 && gen_temp(g) == 200, 1, "refused before: a route with no url has none");
+    # An effort it does not have is put right, and what it refuses at the one it has goes in the same step.
+    g = genopts_new(0, 64, 200, u);
+    gen_set_effort_name(g, "xhigh");
+    _t2125_refuse(no);
+    openai_refusal_fix(rt, "M", g, 0);
+    g = genopts_new(0, 64, 200, u);
+    gen_set_effort_name(g, "max");
+    _t2125_refuse("Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'high', and 'xhigh'.");
+    assert_eq(openai_refusal_fix(rt, "M", g, 0) == 1 && streq(gen_effort_name(g), "xhigh") == 1 && gen_temp(g) == u, 1, "refused before: at the effort it is changed to");
+    i = 0;
+    while (i < SAMPLING_TAB_MAX + 9) {
+        g = genopts_new(0, 64, 200, u);
+        _t2125_refuse(no);
+        openai_refusal_fix(rt, _t_cat("full-", _t_int(i)), g, 0);
+        i = i + 1;
+    }
+    g = genopts_new(0, 64, 200, u);
+    openai_shape(rt, _t_cat("full-", _t_int(i - 1)), g, 0);
+    assert_eq(gen_temp(g), 200, "refused before: a full table forgets, and the refusal is asked for again");
+    _t2131_forget();
+    # What the refusal says is what is remembered: the field, every value but the default, or the one value.
+    var nofield = "Unsupported parameter: 'temperature' is not supported with this model.";
+    var range = "Unsupported value: 'temperature' does not support 1.5 with this model. Supported values are: 0 to 1.";
+    assert_eq(_t2131_next(rt, "F", 200, nofield, 1000), u, "refused before: a field it has not, at 1 too");
+    assert_eq(_t2131_next(rt, "F1", 1000, nofield, 1000), u, "refused before: ... learned from a 1");
+    assert_eq(_t2131_next(rt, "D", 200, no, 700), u, "refused before: only the default, so no other value");
+    assert_eq(_t2131_next(rt, "D", 200, no, 1000), 1000, "refused before: ... and the default is sent");
+    assert_eq(_t2131_next(rt, "V", 1500, range, 200), 200, "refused before: one value, and another is sent");
+    assert_eq(_t2131_next(rt, "V", 1500, range, 1500), u, "refused before: ... but not that one");
+    # A request with tools has the client's settings again once reasoning is off, but for what is refused there as well.
+    var notools = "Function tools with reasoning_effort are not supported for M in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.";
+    g = genopts_new(0, 64, 200, 900);
+    _t2125_refuse(no);
+    openai_refusal_fix(rt, "T", g, 1);
+    _t2125_refuse(notools);
+    assert_eq(openai_refusal_fix(rt, "T", g, 1) == 1 && gen_temp(g) == 200 && gen_top_p(g) == 900, 1, "tools: the temperature is the client's again");
+    _t2125_refuse(no);
+    assert_eq(openai_refusal_fix(rt, "T", g, 1) == 1 && gen_temp(g) == u, 1, "tools: refused there as well");
+    g = genopts_new(0, 64, 200, 900);
+    _t2125_refuse(notools);
+    assert_eq(openai_refusal_fix(rt, "T", g, 1) == 1 && gen_temp(g) == u && gen_top_p(g) == 900, 1, "tools: ... which the next request knows");
+    _t2125_refuse(no);
+    assert_eq(openai_refusal_fix(route_new(PROV_ANTHROPIC, 1, "https://api.anthropic.com"), "M", genopts_new(0, 64, 200, u), 0), 0,
+      "refused: not on another shape of route");
+    _t2131_forget();
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+# Ollama behind https is streamed on its OpenAI-shaped endpoint: the relay for remote providers reads server-sent events,
+# and /api/chat answers in lines of JSON.
+fn _t2131_ollama_remote() {
+    test_group("ollama: a remote stream's body (2.13.1)");
+    var m = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}]}]";
+    var g = genopts_new(0, 64, 200, GEN_UNSET);
+    var far = route_new(PROV_OLLAMA, 1, "https://ollama.example.net");
+    var b = _build_chat_body_raw_stream("qwen3", m, strlen(m), 0, 0, g, 0, far);
+    assert_streq(b, _t_cat(_t_cat("{\"model\":\"qwen3\",\"stream\":true,\"messages\":", m),
+        ",\"max_tokens\":64,\"temperature\":0.2,\"stream_options\":{\"include_usage\":true}}"), "over https: OpenAI's shape, and the counts asked for");
+    b = _build_chat_body_raw_stream("qwen3", m, strlen(m), 0, 0, g, 1, route_new(PROV_OLLAMA, 1, "http://127.0.0.1:11434"));
+    assert_eq(_t_find(b, "stream_options") == 0 - 1 && _t_find(b, "\"arguments\":{\"a\":1}") > 0, 1, "over http: its own API's, as before");
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -8046,6 +8745,28 @@ fn main() {
     assert_eq(_t_ms_count, 1, "retry: ...at once: a permanent error is not retried");
     _t_retry_run(rf_lfd, rf_p, "HTTP/1.0 503 Service Unavailable\r\n\r\n{}", 0);
     assert_eq(_t_ms_count, 1, "retry: max_retries 0 means one attempt");
+    # 2.13.1: a request put right after a refusal is sent again here, or by the caller when it says so.
+    var rfa_no = "HTTP/1.0 400 Bad Request\r\n\r\n{\"error\":{\"message\":\"Unsupported parameter: 'temperature' is not supported with this model.\"}}";
+    var rfa_route = route_new(PROV_OPENAI, 1, _t_base_url(rf_p));
+    var rfa_msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var rfa_g = genopts_new(0, 64, 200, GEN_UNSET);
+    var rfa_th = _t_ms_start(rf_lfd, rfa_no);
+    var rfa_tries[8];
+    store64(&rfa_tries, 0);
+    var rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
+    _t_ms_stop_wait(rfa_th, rf_p);
+    assert_eq(rfa == FWD_AGAIN && _t_ms_count == 1 && gen_temp(rfa_g) == GEN_UNSET, 1, "again: told to the caller, with the options put right");
+    rfa_g = genopts_new(0, 64, 300, GEN_UNSET);
+    rfa_th = _t_ms_start(rf_lfd, rfa_no);
+    rfa = retry_forward(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g);
+    _t_ms_stop_wait(rfa_th, rf_p);
+    assert_eq(rfa == 0 && _t_ms_count == 2, 1, "again: sent again by retry_forward, once for each thing it can put right");
+    # The attempts are the request's, not each asking's.
+    store64(&rfa_tries, 1);
+    rfa_th = _t_ms_start(rf_lfd, "HTTP/1.0 503 Service Unavailable\r\n\r\n{}");
+    rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
+    _t_ms_stop_wait(rfa_th, rf_p);
+    assert_eq(rfa == 0 && _t_ms_count == 2 && load64(&rfa_tries) == 2, 1, "again: one attempt used already leaves max_retries of them");
     # The streaming path returns the backend fd once a connection is made, and -1 when every attempt fails.
     var rfs_th = _t_ms_start(rf_lfd, "HTTP/1.0 200 OK\r\n\r\n");
     var rfs_route = route_new(PROV_OLLAMA, 1, _t_base_url(rf_p));
@@ -8767,7 +9488,7 @@ fn main() {
     sb_add_chat_head(cb2, "chat.completion.chunk");
     assert_eq(str_contains(str_from(to_cstr(str_builder_build(cb2))), str_from(chat_id())), 1,
       "id: a chunk carries the current id");
-    assert_eq(str_contains(str_from(upstream_error_sse_body("m", 500, "x")), str_from(chat_id())), 1,
+    assert_eq(str_contains(str_from(upstream_error_sse_body(req_arena(), "m", 500, "x")), str_from(chat_id())), 1,
       "id: the upstream error frame carries it too");
     # A cache hit replays the stored envelope with a fresh head.
     var cenv = "{\"id\":\"chatcmpl-aaaa\",\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\",\"choices\":[]}";
@@ -9909,16 +10630,20 @@ fn main() {
     # ── the SSE error frame ──────────────────────────────────────
     # The headers are already gone (http_sse_begin sends 200 before the provider is called), so the
     # failure has to be reported IN the stream. finish_reason is "error", not "stop".
-    var se = upstream_error_sse_body("claude-opus-5", 400, "prompt is too long");
+    var se = upstream_error_sse_body(req_arena(), "claude-opus-5", 400, "prompt is too long");
     assert_eq(str_contains(str_from(se), str_from("\"error\":{\"type\":\"upstream_error\",\"code\":400")), 1,
       "sse error frame: carries an error object with the upstream status");
     assert_eq(str_contains(str_from(se), str_from("\"finish_reason\":\"error\"")), 1,
       "sse error frame: finish_reason is 'error', so a client branching on it is not told 'stop'");
     assert_eq(str_contains(str_from(se), str_from("claude-opus-5")), 1,
       "sse error frame: names the model, like every other chunk");
+    var se_arena = req_arena_begin();
+    var se_used = alloc_used();
+    upstream_error_sse_body(se_arena, "claude-opus-5", 400, "prompt is too long");
+    assert_eq(alloc_used() - se_used, 0, "sse error frame: takes nothing from the heap");
     # The message is provider-controlled: a bare quote would produce a malformed frame and take out the
     # very client this exists to inform.
-    var se_esc = upstream_error_sse_body("m", 401, "bad \"key\" and a \\ slash");
+    var se_esc = upstream_error_sse_body(req_arena(), "m", 401, "bad \"key\" and a \\ slash");
     assert_eq(str_contains(str_from(se_esc), str_from("bad \\\"key\\\" and a \\\\ slash")), 1,
       "sse error frame: quotes and backslashes in the provider's message are JSON-escaped");
 
@@ -10024,6 +10749,18 @@ fn main() {
     _t2130_cost();
     _t2130_usage();
     _t2130_pairs();
+    _t2131_members();
+    _t2131_stream_openai();
+    _t2131_stream_ollama();
+    _t2131_stream_parts();
+    _t2131_stream_cut();
+    _t2131_uncounted();
+    _t2131_slow_client();
+    _t2131_stalled_client();
+    _t2131_claude_rules();
+    _t2131_claude_bodies();
+    _t2131_openai_temp();
+    _t2131_ollama_remote();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

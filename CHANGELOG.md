@@ -5,6 +5,111 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.13.1] — 2026-12-22
+
+**A model's thinking reaches the client whoever serves it, and a temperature goes only to a model that takes one.**
+hoosh sent on the thinking of a streamed reply for Anthropic alone, though DeepSeek, OpenRouter, vLLM, llama.cpp and
+Ollama all send theirs. And a client that sets a temperature on every chat, as agnosai does, got a 400 from every
+current Claude model and from OpenAI's from gpt-5.5 on.
+
+**3281 assertions** in 221 groups. All gates are clean: fmt, lint, vet, deny, coverage (592/1022, 57%), the security scan,
+the five fuzz targets, the shutdown smoke test and the wire smoke test (411 checks, 153 in 2.13.0). The x86_64, aarch64
+and AGNOS builds compile, and the suite passes on aarch64 under qemu. 195 of the checks fail on 2.13.0's binary.
+
+⚠ **Not checked on the real API.** Claude's rules are Anthropic's published ones, read on 2026-12-22, and one refusal
+seen on 2026-12-20. OpenAI's for `temperature` are what its API answered that day; for `top_p` they are its
+documentation's. The stubs refuse by both. Mistral's and Ollama's streams are read as their documentation has them.
+
+⚠ **What changes on the wire.**
+- **To a client:** a streamed chat has `delta.reasoning_content` from every OpenAI-shaped provider and from Ollama, when
+  the model thinks. A buffered reply is as it was: it has no provider's thinking in it, Anthropic's included. A stream
+  from a remote provider that is cut in the middle of its answer ends with an error. A prompt Gemini blocks finishes as
+  `content_filter`, where it was `stop`.
+- **To Anthropic:** no `temperature` or `top_p` for Claude 4.7 and later, Mythos Preview, or a Claude hoosh does not know;
+  one of the two for the models before them.
+- **To api.openai.com:** no `top_p`, and no `temperature` but the default 1, for a model from gpt-5.1 on that is reasoning.
+  An older one that reasons (gpt-5, o3) is still sent both, and asked again if it refuses.
+- **To an Ollama behind https:** a stream is asked for at `/v1/chat/completions`, not `/api/chat`.
+
+### Fixed — thinking that never arrived (`outcome.cyr`, `jsonlite.cyr`, `handlers.cyr`, `provider.cyr`)
+
+- **`reasoning_content` or `reasoning`** in an OpenAI-shaped delta, and `thinking` in an Ollama message, go to the client
+  as `delta.reasoning_content`, before the text of the same delta. A server that sends the same thought under both names
+  has it sent on once. Local and remote routes both dropped it
+  ([issue](docs/development/issues/archived/2026-12-21-reasoning-content-from-openai-shaped-providers-is-dropped.md)).
+- **The text is the delta's own.** hoosh took the first `"content"` anywhere in an event. A tool call whose arguments had
+  a `content` (a file to write, through Ollama) could have it sent as the reply, and `logprobs.content` ahead of the
+  delta hid the text.
+- **Mistral's content in parts.** While a model thinks, Mistral's `content` is a list of thinking and text, not a string.
+  hoosh dropped the thinking and the start of the answer from a stream, and answered a buffered request with an empty
+  reply. The thinking is streamed now, and the text is all there in both.
+- **A stream from an Ollama behind https was empty.** hoosh read `/api/chat`'s lines of JSON as server-sent events and
+  found none. Ollama's OpenAI-shaped endpoint sends events, with the thinking, tool calls and token counts in them.
+- **An event longer than 64 KiB** from a local server was cut there, which could send the client a chunk that is not JSON.
+  It is read whole, up to the 8 MiB a remote stream takes. A client that reads slowly gets it whole too: when a write to
+  it stopped short after 30 seconds, hoosh took the rest as sent. One that takes nothing for 30 seconds has its stream
+  closed there, and no `[DONE]` after an event it has half of.
+
+### Fixed — a stream that stops early (`handlers.cyr`, `outcome.cyr`, `retry.cyr`)
+
+- **Cut in the middle of the answer,** a remote stream ended as a complete one, with nothing in the log. It ends with an
+  error now, and the log has it. That is also so when the connection closed as it should but the provider never said how
+  the reply finished: a proxy does that for a server behind it that died.
+- **Cut before any of the answer,** it is still asked for again, buffered, also when some of the thinking had gone out,
+  which the client reads once. One whose provider had said how it finished is whole, and is not asked for again.
+- **A client that left kept a remote stream running** to its end, and the provider's tokens with it. The first chunk it
+  does not take stops the pull, as a local stream has done since 2.5.11.
+- **What a stream without a count is charged.** A provider counts the output last, so for these there is no count of it.
+  hoosh charged one token of output for Claude, and for any other model all that the request had held, prompt and
+  `max_tokens`, as output. It charges the prompt as counted, or an estimate of it, and as output what the client was sent.
+  A model that thinks makes more than that shows. The token pool pays what was held for it, if that is more, and the
+  cost records and `/metrics` do not guess.
+- **Gemini's thinking is counted when no answer came of it,** as in a stream that ran out of tokens in a thought.
+- **A stream that was cut and asked for again** is charged like that as well as the reply that took its place. The usage
+  chunk has the reply's own counts.
+
+### Fixed — sampling a model refuses (`catalog.cyr`, `provider.cyr`, `types.cyr`, `retry.cyr`)
+
+| Model | `temperature`, `top_p` |
+|---|---|
+| Claude 4.7 and later, Mythos | neither |
+| Claude 4.6 and before | one of the two; a temperature up to 1 |
+| any Claude, `ANTHROPIC_API_VERSION` 2026-10-21 or later | neither |
+| OpenAI from gpt-5.5 on, no effort asked for | neither; a temperature of 1, the default, goes |
+| OpenAI from gpt-5.1 on, any effort but `none` | the same |
+
+- **Claude** ([issue](docs/development/issues/archived/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md)).
+  The version in the model's id decides. Where that has none, or a new family starts again from 1, the thinking modes in
+  the live catalog do: the thinking budget went away in 4.7 as well. A Claude that neither tells anything about is taken
+  to be new. Another vendor's model behind Anthropic's API is sent what the client asked, unless the API version has no
+  such fields.
+- **An older Claude** refuses two more things hoosh sent: a temperature above 1, which goes as 1 now, and both fields
+  together. The temperature goes, unless it is 1, the default, and then the `top_p` does.
+- **OpenAI.** Where hoosh turns reasoning off for a request's tools (2.12.5), both fields stay, and one that a refusal had
+  just taken out is there again.
+- **A model or a server hoosh does not know** that refuses either field, in either of the two sentences OpenAI has for it,
+  is asked again without it. hoosh remembers what was refused until it restarts, for up to 64 kinds of request: the
+  field, every value of it but the default, or the one value, as the refusal says. The next request like it goes without
+  that at once.
+- **A stream stays a stream.** After a refusal hoosh could put right (2.12.5), the client of a remote route was sent the
+  reply in one piece, without its thinking. The request goes again as a stream, unless the client has read some thinking
+  already. However often it is put right, it has its `max_retries` once.
+- **The log says what was left out, once for each model,** up to 64 lines, also when it is because the client asked Claude
+  to think: that dropped a temperature before, without a word. The response cache is keyed by what the client sent, so
+  two requests that differ only in a field that was left out do not share an answer.
+
+### Dependencies
+
+- `hisab` **3.6.0** and `tentib` **1.5.2**, with `lib/` and `cyrius.lock` made again from nothing. hisab no longer has its
+  own `f64_fmod` and `f64_copysign`, so two of the build's three `duplicate fn` warnings are gone, and so are its 30 about
+  integers in float slots.
+
+### Benchmarks
+
+Load average 0.6 on 16 threads. The 48 rows are half of 2.13.0's, which ran on a busy machine, and within noise of
+2.12.5's: `sse_chunk_send` 1.36 µs (1.32), `chat_body_arena` 1.89 (1.97), `provider_body_arena` 1.09 (1.12). What a
+request keeps in memory is what it was in 2.13.0, in nine modes of `scripts/memory-growth.py`: nothing for a stream.
+
 ## [2.13.0] — 2026-12-21
 
 **Prompt caching: a client can ask for it, and hoosh counts it.** An agent sends the same front with every request, and

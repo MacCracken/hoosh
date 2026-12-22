@@ -6,9 +6,9 @@
 # 24 kHz, the rate OpenAI's `pcm` format has, in a WAV container (`wav`) or raw (`pcm`).
 #
 # Requires: lib/shabda.cyr and its chain (hisab, goonj, naad, svara, varna, shabdakosh) included first; jsonlite.cyr
-# (_json_raw_value, _json_value_pos); lib/str.cyr (_str_json_unesc_into); lib/math.cyr (f64_parse_n); lib/sync
-# (mutex_*); lib/thread_local.cyr. It allocates per request only from the arena it is handed (handlers.cyr passes
-# req_arena()).
+# (_json_raw_value, _json_value_pos); http_server.cyr (http_write_all); lib/str.cyr (_str_json_unesc_into);
+# lib/math.cyr (f64_parse_n); lib/sync (mutex_*); lib/thread_local.cyr. It allocates per request only from the arena it
+# is handed (handlers.cyr passes req_arena()).
 #
 # THE CONTRACT WITH SHABDA AND SVARA
 # - One lock. Through svara 3.6.4 two workers rendering at once read each other's formants, out of scratch svara kept in
@@ -643,17 +643,6 @@ fn spk_wav_header(p, samples) {
     return p;
 }
 
-# Write p[0..n) to fd, through partial writes. 0, or -1 once the peer is gone.
-fn spk_write_all(fd, p, n) {
-    var off = 0;
-    while (off < n) {
-        var w = sys_write(fd, p + off, n - off);
-        if (w <= 0) { return 0 - 1; }
-        off = off + w;
-    }
-    return 0;
-}
-
 # ---- the render --------------------------------------------------------------------------------------------------
 
 # This thread's speech state, built on its first speech request. 0 when it cannot be allocated.
@@ -758,7 +747,7 @@ fn spk_render_with(st, pl, fd) {
             _spk_put16(pcm + fill * 2, spk_pcm16(load64(pend + k * 8)));
             fill = fill + 1;
             if (fill == SPK_CHUNK()) {
-                if (spk_write_all(fd, pcm, fill * 2) < 0) { return SPK_ERR_CLIENT; }
+                if (http_write_all(fd, pcm, fill * 2) < 0) { return SPK_ERR_CLIENT; }
                 written = written + fill;
                 fill = 0;
             }
@@ -768,7 +757,7 @@ fn spk_render_with(st, pl, fd) {
         i = i + 1;
     }
     if (fill > 0) {
-        if (spk_write_all(fd, pcm, fill * 2) < 0) { return SPK_ERR_CLIENT; }
+        if (http_write_all(fd, pcm, fill * 2) < 0) { return SPK_ERR_CLIENT; }
         written = written + fill;
     }
     return written;

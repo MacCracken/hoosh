@@ -134,6 +134,18 @@ fn http_sse_begin(cfd) {
     return 0;
 }
 
+# Write p[0..n) to fd, through partial writes. 0, or -1 once the peer is gone or has taken nothing for as long as a
+# write waits.
+fn http_write_all(fd, p, n) {
+    var off = 0;
+    while (off < n) {
+        var w = sys_write(fd, p + off, n - off);
+        if (w <= 0) { return 0 - 1; }
+        off = off + w;
+    }
+    return 0;
+}
+
 # Send one SSE data event. Returns 0 normally, -1 once the peer is gone.
 #
 # 2.5.11: the return value is new, and callers must honor it. 2.4.13 installed
@@ -144,11 +156,22 @@ fn http_sse_begin(cfd) {
 # remaining response from the provider and write it into a closed socket. That
 # burns a worker and real provider tokens for a client that already left, and an
 # unauthenticated caller can trigger it in a loop.
+#
+# 2.13.1: through http_write_all. A write to a client that reads slowly stops short after CLIENT_IO_TIMEOUT_S, which
+# counted as written, and left an event of several MiB without its end.
 fn http_sse_event(cfd, data, data_len) {
-    if (sys_write(cfd, "data: ", 6) < 0) { return 0 - 1; }
-    if (sys_write(cfd, data, data_len) < 0) { return 0 - 1; }
-    if (sys_write(cfd, "\n\n", 2) < 0) { return 0 - 1; }
-    return 0;
+    if (_sse_write(cfd, "data: ", 6) < 0) { return 0 - 1; }
+    if (_sse_write(cfd, data, data_len) < 0) { return 0 - 1; }
+    return _sse_write(cfd, "\n\n", 2);
+}
+
+# A piece of a stream, whole, or -1 and the stream is over: what the client has may end inside an event, so nothing is
+# written after it. A client that only stood still reads a stream that was cut, not one with a hole in it and a [DONE]
+# (2.13.1). AGNOS cannot close one side of a socket, and there the later writes go out.
+fn _sse_write(cfd, p, n) {
+    if (http_write_all(cfd, p, n) == 0) { return 0; }
+    sock_shutdown(cfd, 1);
+    return 0 - 1;
 }
 
 # Send SSE [DONE] marker
@@ -156,10 +179,9 @@ fn http_sse_event(cfd, data, data_len) {
 # proxies from closing a quiet stream (2.7.0). -1 when the client is gone.
 var SSE_KEEPALIVE_S = 15;
 fn http_sse_comment(cfd, text) {
-    if (sys_write(cfd, ": ", 2) < 0) { return 0 - 1; }
-    if (sys_write(cfd, text, strlen(text)) < 0) { return 0 - 1; }
-    if (sys_write(cfd, "\n\n", 2) < 0) { return 0 - 1; }
-    return 0;
+    if (_sse_write(cfd, ": ", 2) < 0) { return 0 - 1; }
+    if (_sse_write(cfd, text, strlen(text)) < 0) { return 0 - 1; }
+    return _sse_write(cfd, "\n\n", 2);
 }
 
 # Remote-stream keep-alive (2.9.2). sandhi calls this after every idle_ms of

@@ -71,6 +71,15 @@ fn outcome_finish_gemini(raw) {
     return FIN_STOP;
 }
 
+# How a Gemini reply, or one chunk of its stream, says it finished. 2.13.1: a prompt Gemini blocks has no candidate, and
+# promptFeedback.blockReason says so.
+fn outcome_gemini_finish(data, dlen) {
+    var i = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "promptFeedback", 14);
+    if (_json_own_value(data, dlen, i, "blockReason", 11) >= 0) { return FIN_CONTENT_FILTER; }
+    var fw[64];
+    return outcome_finish_gemini(_json_extract_str_in(data, dlen, "finishReason", 12, &fw, 64));
+}
+
 # OpenAI-compatible finish_reason, and Ollama's done_reason, which uses the same words.
 fn outcome_finish_openai(raw) {
     if (_oc_is(raw, "length") == 1) { return FIN_LENGTH; }
@@ -102,6 +111,9 @@ fn outcome_finish_final(f, tools) {
 #   +48 cache reads          of the prompt tokens, those read from the provider's cache (2.13.0), 0 until reported
 #   +56 cache writes         ... and those written to it
 #   +64 1-hour writes        ... of which for an hour, at a higher rate (Anthropic)
+#   +72 relayed              bytes of thinking, text and tool arguments the stream has carried (2.13.1)
+#   +80 thinks               1 once an Anthropic stream opened a thinking block (2.13.1)
+#   +88 prompt estimate      the prompt tokens admission counted on, for a stream whose provider counts none (2.13.1)
 enum OutcomeField {
     OC_PTOK    = 0;
     OC_CTOK    = 8;
@@ -112,7 +124,10 @@ enum OutcomeField {
     OC_CREAD   = 48;
     OC_CWRITE  = 56;
     OC_CWRITEH = 64;
-    OC_SIZE    = 72;
+    OC_RELAYED = 72;
+    OC_THINKS  = 80;
+    OC_PEST    = 88;
+    OC_SIZE    = 96;
 }
 
 fn outcome_new() { return outcome_new_a(default_alloc()); }
@@ -122,6 +137,12 @@ fn outcome_new() { return outcome_new_a(default_alloc()); }
 fn outcome_new_a(a) {
     var st = alloc_via(a, OC_SIZE);
     if (st == 0) { return 0; }
+    store64(st + OC_PEST, 0);
+    return outcome_reset(st);
+}
+
+# The record as before a first frame, for the next stream of the same request (2.13.1).
+fn outcome_reset(st) {
     store64(st + OC_PTOK, 0 - 1);
     store64(st + OC_CTOK, 0 - 1);
     store64(st + OC_FINISH, FIN_NONE);
@@ -131,6 +152,8 @@ fn outcome_new_a(a) {
     store64(st + OC_CREAD, 0);
     store64(st + OC_CWRITE, 0);
     store64(st + OC_CWRITEH, 0);
+    store64(st + OC_RELAYED, 0);
+    store64(st + OC_THINKS, 0);
     return st;
 }
 
@@ -143,6 +166,47 @@ fn outcome_cread(st) { return load64(st + OC_CREAD); }
 fn outcome_cwrite(st) { return load64(st + OC_CWRITE); }
 fn outcome_cwriteh(st) { return load64(st + OC_CWRITEH); }
 fn outcome_note_tools(st) { store64(st + OC_TOOLS, 1); return 0; }
+fn outcome_note_relayed(st, n) { store64(st + OC_RELAYED, load64(st + OC_RELAYED) + n); return 0; }
+
+# A tool_calls delta in OpenAI's shape (JSON): the arguments of each of its calls, and that the reply has calls.
+fn outcome_note_calls(st, tc) {
+    var args[16];
+    var left = strlen(tc);
+    while (_json_str_span(tc, left, "arguments", 9, &args) == 1) {
+        outcome_note_relayed(st, load64(&args + 8));
+        var past = load64(&args) + load64(&args + 8);
+        left = left - (past - tc);
+        tc = past;
+    }
+    return outcome_note_tools(st);
+}
+
+# The output a request holds from its token pool until the real count is known: its own max_tokens, or 2048.
+fn outcome_out_held(max_tokens) {
+    if (max_tokens > 0) { return max_tokens; }
+    return 2048;
+}
+
+# What a stream is charged: out[0] its prompt, out[8] its output, and out[16] what its token pool pays for that output.
+# They are the provider's counts where it gave them. The output is counted last, so a stream that was cut, or whose
+# client left, has no count of it, and some providers count no stream at all. Then the prompt is admission's estimate
+# and the output what the stream carried, at `cpt_x10` tenths of a byte a token. A model that may have thought `unseen`
+# made more than that: its pool, which bounds what is spent, pays what was `held` for the output if that is more.
+fn outcome_charge(st, held, unseen, cpt_x10, out) {
+    var ptok = load64(st + OC_PTOK);
+    if (ptok < 0) { ptok = load64(st + OC_PEST); }
+    var ctok = load64(st + OC_CTOK);
+    var pays = ctok;
+    if (ctok < 0) {
+        ctok = load64(st + OC_RELAYED) * 10 / cpt_x10;
+        pays = ctok;
+        if (unseen == 1 && held > ctok) { pays = held; }
+    }
+    store64(out, ptok);
+    store64(out + 8, ctok);
+    store64(out + 16, pays);
+    return 0;
+}
 
 # 1 when the provider reported both token counts.
 fn outcome_has_usage(st) {
@@ -240,11 +304,24 @@ fn outcome_add_cache_usage(sb, cread, cwrite) {
 }
 
 # One Anthropic stream event. message_start carries the input tokens; message_delta the stop_reason and the
-# CUMULATIVE output tokens (newer API versions repeat the input count there too).
+# CUMULATIVE output tokens (newer API versions repeat the input count there too). message_start has an output count as
+# well, of the token or so there is by then, which is no count of the reply and is not read (2.13.1). A thinking block
+# is noted where it opens: what follows may be a summary of the thinking, or nothing, and all of it is billed.
 fn outcome_feed_anthropic(st, data, dlen) {
     var is_start = _oc_has(data, dlen, "\"message_start\"");
     var is_delta = _oc_has(data, dlen, "\"message_delta\"");
-    if (is_start == 0 && is_delta == 0) { return 0; }
+    if (is_start == 0 && is_delta == 0) {
+        if (_oc_has(data, dlen, "\"content_block_start\"") == 1) {
+            var block = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "content_block", 13);
+            var ts[16];
+            store64(&ts + 8, 0);
+            block = _json_own_value(data, dlen, block, "type", 4);
+            if (block >= 0) { _oc_str_at(data, dlen, block, &ts); }
+            var tl = load64(&ts + 8);
+            if (tl >= 8 && memeq(load64(&ts) + tl - 8, "thinking", 8) == 1) { store64(st + OC_THINKS, 1); }
+        }
+        return 0;
+    }
     # What is left of the prompt, and the cached parts beside it. A later event may repeat any of them, so the part that
     # was not cached is worked out from the total before the total is made again.
     var left = _oc_int(data, dlen, "input_tokens", 12);
@@ -253,8 +330,8 @@ fn outcome_feed_anthropic(st, data, dlen) {
     }
     _oc_cache(st, data, dlen, 1);
     if (left >= 0) { store64(st + OC_PTOK, left + load64(st + OC_CREAD) + load64(st + OC_CWRITE)); }
-    _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "output_tokens", 13));
     if (is_delta == 1) {
+        _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "output_tokens", 13));
         var fw[64];                        # 2.11.2: on the stack (ADR 013), as every word below
         var f = outcome_finish_anthropic(_json_extract_str_in(data, dlen, "stop_reason", 11, &fw, 64));
         if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
@@ -279,18 +356,16 @@ fn outcome_feed_openai(st, data, dlen) {
 # One Gemini stream chunk: usageMetadata is on every chunk, cumulative; thinking tokens (thoughtsTokenCount) are
 # billed as output, so they count as completion tokens.
 fn outcome_feed_gemini(st, data, dlen) {
-    var fw[64];
-    var f = outcome_finish_gemini(_json_extract_str_in(data, dlen, "finishReason", 12, &fw, 64));
+    var f = outcome_gemini_finish(data, dlen);
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     if (_json_value_pos(data, dlen, "usageMetadata", 13) >= 0) {
         _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "promptTokenCount", 16));
         _oc_cache(st, data, dlen, 2);
         var c = _oc_int(data, dlen, "candidatesTokenCount", 20);
         var t = _oc_int(data, dlen, "thoughtsTokenCount", 18);
-        if (c >= 0) {
-            if (t > 0) { c = c + t; }
-            store64(st + OC_CTOK, c);
-        }
+        if (c < 0) { c = t; }                    # 2.13.1: thinking that came to no answer has no candidates' count
+        elif (t > 0) { c = c + t; }
+        _oc_set_if(st, OC_CTOK, c);
     }
     return 0;
 }
@@ -304,6 +379,140 @@ fn outcome_feed_ollama(st, line, len) {
     var f = outcome_finish_openai(_json_extract_str_in(line, len, "done_reason", 11, &fw, 64));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     return 0;
+}
+
+# ── what one event of a stream says (2.13.1) ──
+# The thinking and the text of one event, each as a span {first byte, length} into it, still escaped, and length 0 for
+# none. hoosh's clients get the thinking as `delta.reasoning_content` beside `delta.content` whoever serves the model;
+# through 2.13.0 only Anthropic's was sent on. Both are read from the object that owns them, and from no other: the
+# first "content" of an event can be `logprobs.content`, or an argument of a tool call.
+#
+# A span goes out between quotes hoosh writes, so it is only ever the whole of a string: one that never closes (an
+# event cut short) can end inside an escape, which would take hoosh's own closing quote with it.
+
+# The string at p[i] as a span; an empty one leaves `out` as it was, as does anything that is not a string (null, or
+# an object of the same name).
+fn _oc_str_at(p, len, i, out) {
+    if (load8(p + i) != 34) { return 0; }
+    var q = _json_quote_at(p, len, i);
+    if (q >= len || q == i + 1) { return 0; }
+    store64(out, p + i + 1);
+    store64(out + 8, q - i - 1);
+    return 1;
+}
+
+# The string at p[v] put after what `out` has. The first is a span into the event, as everywhere here; from the second
+# on they are joined in `a`, in room for the whole event, which is more than all of its strings.
+fn _oc_piece(a, p, len, v, out) {
+    var s[16];
+    if (v < 0 || _oc_str_at(p, len, v, &s) == 0) { return 0; }
+    var had = load64(out + 8);
+    if (had == 0) {
+        memcpy(out, &s, 16);
+        return 0;
+    }
+    var b = load64(out);
+    if (b >= p && b < p + len) {
+        var room = alloc_via(a, len);
+        if (room == 0) { return 0; }
+        mem_copy_words(room, b, had);
+        b = room;
+        store64(out, b);
+    }
+    memcpy(b + had, load64(&s), load64(&s + 8));
+    store64(out + 8, had + load64(&s + 8));
+    return 0;
+}
+
+# A content that is a list of parts, which opens at p[i]: Mistral's, while a model thinks. {"type":"text","text":".."}
+# is of the answer, and {"type":"thinking","thinking":[..]} of the thinking, itself a list of text parts (`think` 0:
+# such a list, where only the text is read).
+fn _oc_parts(a, p, len, i, think, text) {
+    i = _json_ws(p, len, i + 1);
+    while (i < len && load8(p + i) == 123) {
+        _oc_piece(a, p, len, _json_own_value(p, len, i, "text", 4), text);
+        var t = 0 - 1;
+        if (think != 0) { t = _json_own_value(p, len, i, "thinking", 8); }
+        if (t >= 0 && load8(p + t) == 91) { _oc_parts(a, p, len, t, 0, think); }
+        else { _oc_piece(a, p, len, t, think); }
+        i = _json_ws(p, len, _json_value_end(p, len, i));
+        if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    }
+    return 0;
+}
+
+# The object at p[i]: its own `k1`, or `k2` where that has no text, into `think`; its own "content" into `text`.
+fn _oc_message(a, p, len, i, k1, k2, think, text) {
+    var key[16];
+    var first = 0;
+    i = _json_member(p, len, i + 1, &key);
+    while (i >= 0) {
+        var kp = load64(&key);
+        var kl = load64(&key + 8);
+        if (kl == 7 && memeq(kp, "content", 7) == 1) {
+            if (load8(p + i) == 91) { _oc_parts(a, p, len, i, think, text); } else { _oc_str_at(p, len, i, text); }
+        }
+        elif (kl == strlen(k1) && memeq(kp, k1, kl) == 1) { first = first | _oc_str_at(p, len, i, think); }
+        elif (first == 0 && k2 != 0 && kl == strlen(k2) && memeq(kp, k2, kl) == 1) { _oc_str_at(p, len, i, think); }
+        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+    }
+    return 0;
+}
+
+fn _oc_spans_clear(think, text) {
+    store64(think, 0);
+    store64(think + 8, 0);
+    store64(text, 0);
+    store64(text + 8, 0);
+    return 0;
+}
+
+# An OpenAI-shaped chunk: choices[0].delta. DeepSeek, llama.cpp and most local servers call the thinking
+# `reasoning_content`; OpenRouter, vLLM and Ollama's /v1 call it `reasoning`, and some send the same text under both,
+# so it is taken once. A chunk with no delta object is read as before 2.13.1: the first "content" in it. `a` is for a
+# content in more than one part (_oc_piece); nothing else here allocates.
+fn stream_text_openai(a, data, dlen, think, text) {
+    _oc_spans_clear(think, text);
+    var i = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "choices", 7);
+    if (i >= 0 && load8(data + i) == 91) {
+        i = _json_own_value(data, dlen, _json_ws(data, dlen, i + 1), "delta", 5);
+        if (i >= 0 && load8(data + i) == 123) {
+            return _oc_message(a, data, dlen, i, "reasoning_content", "reasoning", think, text);
+        }
+    }
+    return _oc_first_content(data, dlen, text);
+}
+
+# An Ollama line: its message, whose thinking is `thinking`. A line with no message object is read as before 2.13.1.
+fn stream_text_ollama(a, line, len, think, text) {
+    _oc_spans_clear(think, text);
+    var i = _json_own_value(line, len, _json_ws(line, len, 0), "message", 7);
+    if (i >= 0 && load8(line + i) == 123) { return _oc_message(a, line, len, i, "thinking", 0, think, text); }
+    return _oc_first_content(line, len, text);
+}
+
+# The first "content" anywhere in p[0..len).
+fn _oc_first_content(p, len, text) {
+    var v = _json_value_pos(p, len, "content", 7);
+    if (v >= 0 && v < len) { _oc_str_at(p, len, v, text); }
+    return 0;
+}
+
+# The answer of a buffered OpenAI-shaped reply whose content is a list of parts, without its thinking, as a string in
+# `a`; "" for one whose content is anything else.
+fn reply_text_parts(a, body, len) {
+    var i = _json_own_value(body, len, _json_ws(body, len, 0), "choices", 7);
+    if (i < 0 || load8(body + i) != 91) { return ""; }
+    i = _json_own_value(body, len, _json_ws(body, len, i + 1), "message", 7);
+    var v = _json_own_value(body, len, i, "content", 7);
+    if (v < 0 || load8(body + v) != 91) { return ""; }
+    var think[16];
+    var text[16];
+    _oc_spans_clear(&think, &text);
+    _oc_parts(a, body, len, v, &think, &text);
+    var kept = _mem_keep_a(a, load64(&text), load64(&text + 8));
+    if (kept == 0) { return ""; }
+    return kept;
 }
 
 # ── the Anthropic tool-call guard ──

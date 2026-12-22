@@ -1,13 +1,22 @@
-# `temperature` is forwarded to Claude models that answer it with a 400 — open
+# `temperature` is forwarded to Claude models that answer it with a 400 — RESOLVED
 
-**Status:** 🟡 **OPEN** — read from the source of hoosh 2.12.3 and agnosai 2.6.1 and from Anthropic's documentation on
-2026-12-18. **Confirmed live 2026-12-20:** claude-haiku-5-5 answers `temperature: 0.7` with a 400, "`temperature` is
-deprecated for this model."; claude-haiku-4-5 takes it.
-**Placement:** unpinned — the maintainer's call.
+**Status:** ✅ **RESOLVED** in hoosh 2.13.1 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — sampling a model refuses*).
+hoosh leaves `temperature` and `top_p` out for Claude 4.7 and later, for Claude Mythos Preview, for a Claude it does not
+know, and for every model when `ANTHROPIC_API_VERSION` is `2026-10-21` or later, and the log says so once for each model,
+up to 64 lines. agnosai can go on sending its temperature. The last question here was right: a temperature above 1 goes
+to an older model as 1, and since those take only one of the two fields, `top_p` is left out beside a temperature. The
+live catalog has no field for any of this, so the version in the id decides. `scripts/wire-smoke.py`'s `sampling` run has
+the reproduction, against a stub that refuses by Anthropic's rules. **Not run on the real API after the fix.** The same
+defect on OpenAI's models went with it.
+
+Filed from the source of hoosh 2.12.3 and agnosai 2.6.1 and from Anthropic's documentation on 2026-12-18, and confirmed
+live on 2026-12-20: claude-haiku-5-5 answers `temperature: 0.7` with a 400, "`temperature` is deprecated for this model.";
+claude-haiku-4-5 takes it.
+**Placement:** 2.13.1.
 **Discovered:** 2026-12-18, by agnosai, planning its port of bhava personalities, which adjust an agent's temperature.
 **Severity:** High, if a live call confirms it: agnosai sends a temperature on every chat and has no setting that stops
 it, so its tasks fail on every current Claude model.
-**Affects:** hoosh 2.5.2 (when `temperature` and `top_p` were first forwarded) through 2.12.3, Anthropic routes only.
+**Affects:** hoosh 2.5.2 (when `temperature` and `top_p` were first forwarded) through 2.13.0, Anthropic routes only.
 
 ## Summary
 

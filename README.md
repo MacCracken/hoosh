@@ -16,11 +16,11 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~20,600 lines / 50 files (+ 3 vendored distlib bundles) |
+| **Source** | ~21,700 lines / 50 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.6 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 2922 assertions, 209 groups, 0 failures |
-| **Benchmarks** | 47 operations |
+| **Tests** | 3281 assertions, 221 groups, 0 failures |
+| **Benchmarks** | 48 operations |
 | **Fuzz targets** | 5 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -54,7 +54,8 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Tool calling** | Forwards `tools` (OpenAI/Anthropic/Gemini native formats), surfaces unified OpenAI `tool_calls` |
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
-| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit` |
+| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1) |
+| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
@@ -303,7 +304,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (2134 assertions across 181 groups)
+# Run tests (3281 assertions across 221 groups)
 cyrius test tests/hoosh.tcyr
 
 # Run benchmarks (48 operations)

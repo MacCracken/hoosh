@@ -1,13 +1,13 @@
 commit	ccdcd9c035e205c1373b3c0d2c5878004da6edbc	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel	2.5.6
 commit	efffc544d4b3f740194feb2d33563eb0029f6fbd	cmdit	https://github.com/MacCracken/cmdit	1.5.1
 commit	575b34808baf3405852ed90dbd1f395f342f49c4	goonj	https://github.com/MacCracken/goonj.git	2.3.2
-commit	96c1d8d9972f52b5dfd87af1c2441ba6819f6fdd	hisab	https://github.com/MacCracken/hisab.git	3.5.0
+commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab.git	3.6.0
 commit	bcdb6b4abca1bc022af768b51722747efb7177da	naad	https://github.com/MacCracken/naad.git	2.3.5
 commit	af2bb1a98f31d6447ff2ea4b937dcb92acc543cb	rosnet	https://github.com/MacCracken/rosnet	1.4.1
 commit	9a57f927a59a6c5dc026bb724d10ef4deb53cb28	shabda	https://github.com/MacCracken/shabda.git	3.2.0
 commit	1a67a1259bfc8470f93ef3fa7d9de3cb0483fbc4	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.2.0
 commit	0f34b90872eea94cd47c56e99233546066bd22b7	svara	https://github.com/MacCracken/svara.git	3.14.0
-commit	63cfcbf0a4a9c041eb3d29e89f3ec9a732f79bf8	tentib	https://github.com/MacCracken/tentib	1.5.1
+commit	262cfd8cdfb21c5130cb058eb2264cb10906eaac	tentib	https://github.com/MacCracken/tentib	1.5.2
 commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche	1.2.2
 commit	1c03ff63d115173807133f79c6b440d50c6c0377	varna	https://github.com/MacCracken/varna.git	2.6.0
 807532a0cfad2147fdb6ecebea11a5e2224611d89454349545f50b3daed59d9d  lib/ai-hwaccel.cyr
@@ -47,7 +47,7 @@ c3b520d8ef06b021ab3fc3feb8fbb8aa4d4d37b139bf93d95ccc2425dc5e776e  lib/fs.cyr
 a5f3b4bb3b70c7c988964682c18bfc9ddde045a7b4e430e3a6cf2223d07949d0  lib/hashmap.cyr
 8a4b5382b48e83eea6243209168e3da96214454d0f35a94feaa5e30eb416dbc3  lib/hashmap_fast.cyr
 fec918f10da3d3614fd0797a6ad35cd00165247f1344826c7c5ea358fb66d65a  lib/hashseed.cyr
-6e64c5db09b1fd4fa5ca246b52f56d8526f5619e2ff02d46f65b500367509f83  lib/hisab.cyr
+70ebf3fd31abeffa694ef6ea2ba2bf7e6e708eeae968c26ec5ab3f35ee180983  lib/hisab.cyr
 2e5fb35b7e735d97ee129bb5904fe722378b59a4a5a138022d9f27f16fa9af03  lib/http.cyr
 f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
 21eb285295ceb33162b516cdaf87b5861bbb8ce821e1b22dd9f8ff31198f3a5b  lib/keccak.cyr
@@ -85,7 +85,7 @@ cf5c0005e306afe9245439c54ba59cfc5ff5f87da5481d31ca3635e3a0754918  lib/syscalls_w
 4c5bc5be845b6168feb03d749fe35ea85ad729100795e8f3240a9de2767cbc42  lib/syscalls_x86_64_agnos.cyr
 37b5e935191231545442103aae1e21c24e770229b0957fdf1fc1f884c63f43ce  lib/syscalls_x86_64_linux.cyr
 e07669b3f49bc0b2050b3b4982acb7cf8630d8d21b1e762b08adeeb7cb2ad267  lib/tagged.cyr
-55c581cc2cfb5dd32938da9689cc19eae4718738aa67d21074b91b1764cd07dd  lib/tentib.cyr
+000e4c72c08a19dc7b1c1ff9dffb0681e5ba86be19e95176c588a2fc02c8a21b  lib/tentib.cyr
 706798541c77420f341042bb9d0d777a248eeab2549b5d3ddab85bd14f3d2872  lib/thread.cyr
 a60bb8a7dd0264d2dfbad64e43b1c42b309b53f6e25999fda29174dfca4e4fa1  lib/thread_agnos.cyr
 8245918d43661b8a46d52fbc14b6d1123873cb66163b3ad1a101a6ca1ff18008  lib/thread_local.cyr

@@ -508,9 +508,9 @@ fn sb_add_json_escaped(sb, s) {
 # So the failure is reported IN the stream, as an `error` object. This is the shape OpenAI itself uses
 # for a mid-stream failure, so an OpenAI-compatible client already knows how to read it, and a client
 # that ignores unknown fields is no worse off than it was. `finish_reason` is `"error"` rather than
-# `"stop"` for clients that branch on that alone.
-fn upstream_error_sse_body(model, status, message) {
-    var sb = str_builder_new();
+# `"stop"` for clients that branch on that alone. 2.13.1: in `a`, the request arena, as a stream's other chunks.
+fn upstream_error_sse_body(a, model, status, message) {
+    var sb = sb_room_a(a, 256 + strlen(model) + strlen(message) * 2);     # sb_add_json_escaped at most doubles a byte
     sb_add_chat_head(sb, "chat.completion.chunk");
     str_builder_add_cstr(sb, "\"model\":\"");
     str_builder_add_cstr(sb, model);
@@ -519,7 +519,7 @@ fn upstream_error_sse_body(model, status, message) {
     str_builder_add_cstr(sb, ",\"message\":\"");
     sb_add_json_escaped(sb, message);
     str_builder_add_cstr(sb, "\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
-    return to_cstr(str_builder_build(sb));
+    return sb_cstr(sb);
 }
 
 # _sse_is_error_event: 1 when this frame is the provider reporting a failure rather than content.

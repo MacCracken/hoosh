@@ -1044,6 +1044,89 @@ fn catalog_reasoning_ok(kind, model) {
     return 0;
 }
 
+# ── which Claude models take temperature and top_p (2.13.1) ──
+#
+# Anthropic's rules (platform.claude.com, "API parameter deprecations" and the thinking pages, read 2026-12-22):
+# - from API version 2026-10-21, a request with either is a 400 on every model;
+# - before it, a value other than the default is a 400 on Claude 4.7 and later and on Claude Mythos Preview;
+# - Opus 4.6, Sonnet 4.6 and the models before them take one of the two, a temperature only up to 1.
+# GET /v1/models has no field for it. The model's version is in its id, and the thinking modes the catalog has say the
+# same: `enabled` (a budget) went away in 4.7 too, with Mythos Preview the exception, and no model before 4.6 has
+# `adaptive`. So `adaptive` alone is a new model whatever its name, which may be an alias or a new family numbered from
+# 1. A Claude neither says anything about is taken to be new, and new ones refuse.
+enum CatSampling {
+    CAT_SAMPLE_NONE = 0;     # takes neither
+    CAT_SAMPLE_ONE  = 1;     # takes one of the two, a temperature up to 1
+    CAT_SAMPLE_ANY  = 2;     # not a Claude: what the client asked goes
+}
+
+# One or two digits at s[i] that no other digit and no letter follows, as a number, with *next just past them; else -1.
+fn _cat_ver_part(s, i, next) {
+    var n = 0;
+    var digits = 0;
+    while (digits < 3 && load8(s + i) >= 48 && load8(s + i) <= 57) {
+        n = n * 10 + load8(s + i) - 48;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0 || digits == 3) { return 0 - 1; }
+    var c = load8(s + i) | 32;
+    if (c >= 97 && c <= 122) { return 0 - 1; }
+    store64(next, i);
+    return n;
+}
+
+# "claude-opus-4-7" -> 407, "claude-3-5-sonnet-20241022" -> 305, "claude-sonnet-4-20250514" -> 400 (a date is no minor),
+# "anthropic/claude-opus-4.7" and "us.anthropic.claude-opus-4-7-v1:0" -> 407; 0 for a Claude whose id has no version
+# ("claude-mythos-preview", "claude-opus-latest"), -1 for an id with no "claude" in it.
+fn catalog_claude_version(model) {
+    var at = _cmp_substr(model, strlen(model), "claude", 6);
+    if (at < 0) { return 0 - 1; }
+    var i = at + 6;
+    var next[8];
+    while (load8(model + i) != 0) {
+        if (load8(model + i) == 45) {
+            var major = _cat_ver_part(model, i + 1, &next);
+            if (major >= 0) {
+                var minor = 0 - 1;
+                i = load64(&next);
+                if (load8(model + i) == 45 || load8(model + i) == 46) { minor = _cat_ver_part(model, i + 1, &next); }
+                if (minor < 0) { minor = 0; }
+                return major * 100 + minor;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when this anthropic-version (a date) is one that takes no sampling fields at all.
+fn _cat_api_no_sampling(api) {
+    if (api == 0) { return 0; }
+    var from = "2026-10-21";
+    var i = 0;
+    while (i < 10) {
+        var c = load8(api + i);
+        if (i == 0 && (c < 48 || c > 57)) { return 0; }
+        if (c != load8(from + i)) { return c > load8(from + i); }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# What a model on an Anthropic route takes: CAT_SAMPLE_*. `e` is its catalog entry or 0, `api` the anthropic-version.
+fn catalog_sampling(e, model, api) {
+    if (_cat_api_no_sampling(api) == 1) { return CAT_SAMPLE_NONE; }
+    var v = catalog_claude_version(model);
+    if (v < 0) { return CAT_SAMPLE_ANY; }
+    if (v >= 407 || _cat_has(model, "mythos") == 1) { return CAT_SAMPLE_NONE; }
+    var think = 0;
+    if (e != 0 && cat_e_think(e) > 0) { think = cat_e_think(e); }
+    if ((think & CAT_THINK_ENABLED) != 0) { return CAT_SAMPLE_ONE; }
+    if (v == 0 || (think & CAT_THINK_ADAPTIVE) != 0) { return CAT_SAMPLE_NONE; }
+    return CAT_SAMPLE_ONE;
+}
+
 # ── what OpenAI's own chat endpoint takes (2.12.5) ──
 #
 # Measured on api.openai.com 2026-12-20, on every gpt-5.1 to gpt-6.3 model it lists that answers /v1/chat/completions
@@ -1122,6 +1205,20 @@ fn catalog_openai_efforts(model) {
     if (v == 501) { return "'none', 'low', 'medium', and 'high'"; }
     if (catalog_openai_no_tools(model) == 1) { return "'low', 'medium', 'high', and 'xhigh'"; }
     return "'none', 'low', 'medium', 'high', and 'xhigh'";
+}
+
+# 1 when a model refuses a temperature and a top_p at this effort (0: none asked for), which is while it reasons.
+# - Measured 2026-12-20 with a temperature of 0.2. No effort: gpt-5.5, 5.6-luna, 6-sol, 6-luna, 6.1-terra and 6.1-sol
+#   refuse, and gpt-5.2, 5.4 and 5.4-mini take it. `low`: gpt-5.2 and 5.4-mini refuse. `none`: gpt-5.2, 5.4-mini and
+#   6-luna take it.
+# - top_p was not measured, nor gpt-5.1. OpenAI's documentation has the two fields together: "remove both sampling
+#   fields" (gpt-5.4 at `low`), and gpt-5.1 and 5.2 refuse either at any effort but `none` (docs/sources.md).
+# What this gets wrong of another model, its refusal says (openai_refusal_fix).
+fn catalog_openai_no_sampling(model, word) {
+    var v = catalog_gpt_version(model);
+    if (word == 0) { return v >= 505; }
+    if (streq(word, "none") == 1) { return 0; }
+    return v >= 501;
 }
 
 # reasoning_effort's words, least first.

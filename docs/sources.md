@@ -73,6 +73,29 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **OpenRouter**, *Prompt caching* and `GET /api/v1/models`: the same top-level field, and `pricing.input_cache_read` and
   `input_cache_write` for each model. <https://openrouter.ai/docs/features/prompt-caching>
 
+## Sampling — `src/lib/catalog.cyr`, `src/lib/provider.cyr`
+
+- **Anthropic** (read 2026-12-22): *Model deprecations*, "API parameter deprecations", which models and API versions
+  refuse `temperature`, `top_p` and `top_k`, <https://platform.claude.com/docs/en/about-claude/model-deprecations>; the
+  *Thinking configuration* reference, the values each model takes and that the two together are refused,
+  <https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration>; *Migrating to 2026-10-21*,
+  <https://platform.claude.com/docs/en/api/migration-2026-10-21>.
+- **OpenAI**: what `/v1/chat/completions` on api.openai.com answered on 2026-12-20 to a `temperature` of 0.2.
+  `catalog_openai_no_sampling` has the models that were asked. For `top_p` (read 2026-12-22): the *Reasoning models* guide,
+  which has gpt-5.4 at `low` refuse both, <https://developers.openai.com/api/docs/guides/reasoning>; its migration text on
+  gpt-5.1 and 5.2, quoted in <https://community.openai.com/t/1369113>; and the refusal's words as users report them, there
+  and in <https://community.openai.com/t/o3-mini-unsupported-parameter-temperature/1140846>.
+
+## A stream's thinking, text and end — `src/lib/outcome.cyr`, `src/lib/handlers.cyr`
+
+- **Mistral**, *Reasoning* and its API description (read 2026-12-22): a `content` that is a list of `thinking` and `text`
+  parts. <https://docs.mistral.ai/capabilities/reasoning>, <https://docs.mistral.ai/openapi.yaml>
+- **Ollama**, *OpenAI compatibility* and `openai/openai.go` (read 2026-12-22): `/v1/chat/completions` streams server-sent
+  events, with `delta.reasoning`, tool calls and `stream_options.include_usage`. <https://docs.ollama.com/api/openai-compatibility>
+- **Gemini**, `generative_service.proto` (read 2026-12-22): `promptFeedback.blockReason` is set when the prompt was blocked, and
+  then there are no candidates.
+  <https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/generative_service.proto>
+
 ## Speech — `src/lib/svara_local.cyr`
 
 - **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and

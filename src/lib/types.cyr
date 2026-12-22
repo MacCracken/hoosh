@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "2.13.0";
+var HOOSH_VERSION = "2.13.1";
 
 # ================================================================
 # Error types
@@ -204,6 +204,7 @@ enum Strategy {
 #   +40 usage       1 = the client asked for stream_options.include_usage (2.8.0)
 #   +48 fixes       GEN_FIX_* bits (2.12.5): what this request's OpenAI-shaped body has to say differently
 #   +56 cache       GEN_CACHE_*: the client asked for its prompt to be cached, and for how long (2.13.0)
+#   +64 temp asked, +72 top_p asked: as at +16 and +24, and never changed (2.13.1)
 #
 # Cyrius carries no floats here, so the fractional params are scaled ints and
 # re-rendered by _sb_add_milli on the way out.
@@ -230,7 +231,7 @@ fn genopts_new(effort, max_tokens, temp_milli, top_p_milli) {
 
 # 2.10.3: in `a`, the request arena on the chat path (reqmem.cyr). A request's options live as long as its job.
 fn genopts_new_a(a, effort, max_tokens, temp_milli, top_p_milli) {
-    var g = alloc_via(a, 64);
+    var g = alloc_via(a, 80);
     if (g == 0) { return 0; }
     store64(g, effort);
     store64(g + 8, max_tokens);
@@ -240,6 +241,8 @@ fn genopts_new_a(a, effort, max_tokens, temp_milli, top_p_milli) {
     store64(g + 40, 0);
     store64(g + 48, 0);
     store64(g + 56, GEN_CACHE_OFF);
+    store64(g + 64, temp_milli);
+    store64(g + 72, top_p_milli);
     return g;
 }
 
@@ -281,6 +284,10 @@ fn gen_max_tokens(g) {
     return load64(g + 8);
 }
 fn gen_set_max_tokens(g, v) { if (g != 0) { store64(g + 8, v); } return 0; }
+fn gen_set_temp(g, v) { if (g != 0) { store64(g + 16, v); } return 0; }
+fn gen_set_top_p(g, v) { if (g != 0) { store64(g + 24, v); } return 0; }
+# The temperature and the top_p as the client asked for them, whatever was left out since (2.13.1).
+fn gen_sampling_asked(g) { if (g != 0) { memcpy(g + 16, g + 64, 16); } return 0; }
 
 fn gen_temp(g) {
     if (g == 0) { return GEN_UNSET; }
@@ -380,7 +387,7 @@ var FWD_RESULT = 72;
 # 2.12.5: the provider refused one parameter and named what it takes, and the request's options now say that: send it
 # again at once (retry.cyr), at most FWD_AGAIN_MAX times a request (once for each thing openai_refusal_fix knows).
 var FWD_AGAIN = 0 - 3;
-var FWD_AGAIN_MAX = 4;
+var FWD_AGAIN_MAX = 6;
 
 fn status_retryable(st) {
     if (st == 408 || st == 429) { return 1; }

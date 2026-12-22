@@ -47,7 +47,7 @@ modules = ["dist/ai-hwaccel.cyr"]
 # lib/unicode/normalize.cyr shares one, and a local shadows the global). Powers src/lib/tentib_local.cyr.
 [deps.tentib]
 git = "https://github.com/MacCracken/tentib"
-tag = "1.5.1"
+tag = "1.5.2"
 modules = ["dist/tentib.cyr"]
 
 # The command line (2.12.0, ADR 015): cmdit's single-file bundle, the AGNOS CLI parser. It has no git sub-deps, and
@@ -64,14 +64,12 @@ modules = ["dist/cmdit.cyr"]
 # asks: svara's maths and DSP (hisab, goonj, naad), svara, varna (phoneme inventories), shabdakosh (the
 # dictionaries), shabda. src/main.cyr includes them in this order. Their sidecars name the stdlib leaves they need
 # (ganita, result, simd, slice), which `cyrius deps` vendors without a line in [deps].stdlib above.
-# - Names (checked 2026-12-20 against hoosh, its vendored bundles, tentib's bundles and the stdlib set): goonj's
-#   `var ERR_NONE = 0`, the same 0 as hoosh's enum member (and majra's alias). Three of the libraries' functions have
-#   the names of new ones in cyrius 6.7.21's lib/math.cyr and the same arity, so the build warns `duplicate fn` and the
-#   library's wins: hisab's f64_fmod (exact, as the stdlib's is) and f64_copysign, and rosnet's f64_is_finite. Each
-#   answers as the stdlib's does.
+# - Names, against hoosh, its vendored bundles, tentib's bundles and the stdlib set: goonj's `var ERR_NONE = 0` is the
+#   same 0 as hoosh's enum member (and majra's alias). rosnet's f64_is_finite has the name and arity of one in the
+#   stdlib's lib/math.cyr, so the build warns `duplicate fn` and rosnet's wins; it answers as the stdlib's does.
 [deps.hisab]
 git = "https://github.com/MacCracken/hisab.git"
-tag = "3.5.0"
+tag = "3.6.0"
 modules = ["dist/hisab.cyr"]
 
 [deps.goonj]

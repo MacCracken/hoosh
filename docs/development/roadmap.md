@@ -8,12 +8,13 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.13.0 (cyrius 6.7.24). A client can ask for a provider's prompt cache, and what was cached is counted
-and priced ([ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)); `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
+**Current**: v2.13.1 (cyrius 6.7.24). A model's thinking reaches a streaming client from every provider that sends it,
+and a temperature goes only to a model that takes one; a client can ask for a provider's prompt cache, and what was
+cached is counted and priced ([ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)); `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
 and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
 an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
 command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-through-cmdit.md)); a packed ternary
-model is served in process through tentib 1.5.1 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
+model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
 **Next**: the rest of 2.13.x, accounting and capacity.
@@ -49,7 +50,8 @@ The bands are a plan, not a promise. Every item was checked against the code and
 
 - **Thinking on Gemini and Ollama.** `reasoning_effort` maps to Anthropic's thinking and is forwarded to
   OpenAI-compatible reasoning models. Gemini's `generationConfig.thinkingConfig` and Ollama's `think` are not
-  mapped. This is the smallest of the three; start here.
+  mapped, so neither can be asked for it; what Ollama thinks unasked does reach the client. This is the smallest of the
+  three; start here.
 - **Multimodal content parts.** `content` is read as a string, and a plain message passes through verbatim
   (`provider.cyr`). So an OpenAI `image_url` part is never translated to Anthropic `image` or Gemini `inline_data`.
   The catalog already knows each model's vision bit. This is the gate for thoth's F10 (image input).
@@ -61,13 +63,6 @@ The bands are a plan, not a promise. Every item was checked against the code and
     works without it. gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra cannot turn it off, so tools are refused.
   - The `-pro` and `-codex` models answer 404 on `/v1/chat/completions`, and the live catalog offers them.
   - Translate such a request into the Responses shape and back, streamed as well. This is the largest of the three.
-- **Sampling a model refuses.** hoosh forwards `temperature` whatever the model. On the real API, 2026-12-20:
-  - claude-haiku-5-5 answers 0.7 with "`temperature` is deprecated for this model"; claude-haiku-4-5 takes it.
-  - gpt-5.5, 5.6-luna, 6-sol, 6-luna, 6.1-terra and 6.1-sol answer 0.2 with "Only the default (1) value is supported",
-    and so do gpt-5.2 and 5.4-mini at effort `low`. gpt-5.2, 5.4 and 5.4-mini take it with no effort asked for, and
-    gpt-5.2, 5.4-mini and 6-luna take it at `none`.
-  - Filed by agnosai for Claude
-    ([issue](issues/2026-12-18-agnosai-temperature-is-sent-to-claude-models-that-refuse-it.md)).
 - **Sampling on a tentib route.** `temperature` and `top_p` are ignored there (greedy only). tentib leaves the logits
   in `ki_logits`, so hoosh can sample from them itself.
 
@@ -176,8 +171,8 @@ Each gets a band when its gate opens.
   - **`tool_choice` is read by nothing**, so no provider is sent it, the OpenAI-compatible ones included.
   - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
     `{}` (logged since 2.12.4).
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (2922 assertions
-  in one file at 2.13.0).
+- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (3281 assertions
+  in one file at 2.13.1).
 - **Threaded hardware detector** *(parked)*.
   - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
     the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching

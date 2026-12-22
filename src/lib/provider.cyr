@@ -182,18 +182,22 @@ fn _sb_add_messages(a, sb, messages_raw, messages_len, ollama) {
     return 0;
 }
 
+# 1 when the client's reasoning_effort goes to this model: when it is known to take one, or its refusal said so.
+fn _effort_goes(route, model, gen) {
+    return catalog_reasoning_ok(provider_name(route_provider(route)), model) | gen_has_fix(gen, GEN_FIX_EFFORT);
+}
+
 # 2.8.0: what an OpenAI-compatible route's body adds for this model (catalog.cyr): the client's reasoning_effort
 # when the model takes it, and stream_options.include_usage on an OpenAI / DeepSeek stream. Never on Ollama's
-# native /api/chat, which takes neither.
+# native /api/chat, which takes neither; its OpenAI-shaped endpoint takes both, and a remote stream is asked there.
 fn _sb_add_openai_extras(sb, route, model, gen, stream) {
     var prov = route_provider(route);
-    if (prov == PROV_OLLAMA) { return 0; }
+    if (prov == PROV_OLLAMA && (stream == 0 || route_is_remote(route) == 0)) { return 0; }
     var usage = 0;
     if (stream == 1) {
-        if (prov == PROV_OPENAI || prov == PROV_DEEPSEEK) { usage = 1; }
+        if (prov == PROV_OPENAI || prov == PROV_DEEPSEEK || prov == PROV_OLLAMA) { usage = 1; }
     }
-    var ok = catalog_reasoning_ok(provider_name(prov), model) | gen_has_fix(gen, GEN_FIX_EFFORT);
-    catalog_add_openai_extras(sb, gen_effort_name(gen), ok, usage);
+    catalog_add_openai_extras(sb, gen_effort_name(gen), _effort_goes(route, model, gen), usage);
     # 2.13.0: OpenRouter takes the client's cache_control as it is, for the providers behind it that need asking. OpenAI
     # and the rest cache by themselves, and are not sent a field they do not know.
     if (prov == PROV_OPENROUTER && gen_cache(gen) != GEN_CACHE_OFF) {
@@ -247,9 +251,11 @@ fn _openai_no_tools_msg(model) {
     return sb_cstr(sb);
 }
 
-# "none" for a request with tools, said once: the client asked for reasoning, or the model does it unasked.
+# "none" for a request with tools, said once: the client asked for reasoning, or the model does it unasked. What was
+# left out of the client's temperature and top_p because the model reasoned is there again (2.13.1).
 fn _openai_reasoning_off(model, gen) {
     gen_set_effort_name(gen, "none");
+    gen_sampling_asked(gen);
     gen_add_fix(gen, GEN_FIX_TOOLS_OFF);
     var hdr[SB_HDR];
     var line[256];
@@ -263,12 +269,188 @@ fn _openai_reasoning_off(model, gen) {
     return 0;
 }
 
-# Fit a request's options to the model, when `route` is OpenAI's own endpoint; nothing changes on any other route.
-# `tools` = 1 when the request has some. Returns 0, or the reason it cannot be served: tools for a model that takes
-# none there, unless the operator says it does ([[models]] tools = true).
+# 1 when the model may think and its stream not show all of it (outcome_charge). Anthropic's says so where the block
+# opens, and sends a summary of it or nothing. The reasoning models of the other providers think unless told not to, and
+# OpenAI's streams have none of it.
+fn model_thinks_unseen(prov, model, gen, st) {
+    if (prov == PROV_ANTHROPIC) { return load64(st + OC_THINKS); }
+    var word = gen_effort_name(gen);
+    if (word != 0 && streq(word, "none") == 1) { return 0; }
+    return catalog_reasoning_ok(provider_name(prov), model);
+}
+
+# ── a sampling setting the model does not take (2.13.1) ──
+# It is left out or trimmed, so the request is answered, and the log says so once per model: a client that sends a
+# temperature sends it on every chat. What was said is kept as a hash in a fixed table, because a model's name is the
+# client's to choose: past SAMPLING_TAB_MAX of them nothing more is said. A second table has what was refused
+# (_sampling_refused), which is asked again once it is full.
+var SAMPLING_TAB_MAX = 64;
+var _sampling_said[64];
+var _sampling_no[64];
+
+# Put `h` in one of the two. 1 when it was not there, 0 when it was, or when there is no room.
+fn _sampling_tab_add(tab, h) {
+    if (h == 0) { h = 1; }
+    var i = 0;
+    while (i < SAMPLING_TAB_MAX) {
+        var slot = tab + i * 8;
+        if (load64(slot) == 0) {
+            if (atomic_cas(slot, 0, h) == 1) { return 1; }
+        }
+        if (load64(slot) == h) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _sampling_tab_has(tab, h) {
+    if (h == 0) { h = 1; }
+    var i = 0;
+    while (i < SAMPLING_TAB_MAX) {
+        if (load64(tab + i * 8) == h) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 the first time these words are said of this model.
+fn _sampling_first(model, what) {
+    return _sampling_tab_add(&_sampling_said, hash_str(model) ^ (hash_str(what) << 1));
+}
+
+fn _sampling_note(model, what) {
+    if (_sampling_first(model, what) == 0) { return 0; }
+    var hdr[SB_HDR];
+    var line[256];
+    var sb = sb_on(&hdr, &line, 256);
+    str_builder_add_cstr(sb, "chat: ");
+    var n = strlen(model);
+    if (n > 64) { n = 64; }
+    sb_add_bytes(sb, model, n);
+    str_builder_add_cstr(sb, " ");
+    str_builder_add_cstr(sb, what);
+    str_builder_add_cstr(sb, " (said once for this model)");
+    hlog_warn(sb_cstr(sb));
+    return 1;
+}
+
+# A refusal says which values it is of. One value (x1000) is remembered as itself, and these two as what they are.
+const SAMPLING_ANY   = 0 - 2;     # "is not supported with this model": the field, whatever is in it
+const SAMPLING_NOT_1 = 0 - 3;     # "Only the default (1) value is supported"
+
+# What this model refused, `v`, of this kind of request: one it was sent the same effort with, with tools or without.
+# Both decide what it takes, and a setting it takes in one must not be lost to the other.
+fn _sampling_key(route, model, gen, tools, field, v) {
+    var h = hash_str(route_base_url(route)) * 31 + hash_str(model);
+    var word = gen_effort_name(gen);
+    if (word != 0 && _effort_goes(route, model, gen) != 0) { h = h * 31 + hash_str(word); }
+    return ((h * 31 + hash_str(field)) * 31 + v) * 2 + (tools != 0);
+}
+
+# 1 when the model has refused this value of the field before.
+fn _sampling_known(route, model, gen, tools, field, v) {
+    if (v == GEN_UNSET) { return 0; }
+    var no = &_sampling_no;
+    if (_sampling_tab_has(no, _sampling_key(route, model, gen, tools, field, SAMPLING_ANY)) == 1) { return 1; }
+    if (_sampling_tab_has(no, _sampling_key(route, model, gen, tools, field, v)) == 1) { return 1; }
+    if (v == 1000) { return 0; }
+    return _sampling_tab_has(no, _sampling_key(route, model, gen, tools, field, SAMPLING_NOT_1));
+}
+
+# Leave out what this model has refused before (openai_refusal_fix), without the refusal: each costs a request, and on a
+# remote stream two.
+fn _sampling_refused(route, model, gen, tools) {
+    if (route_base_url(route) == 0) { return 0; }                # an in-process route has none
+    if (_sampling_known(route, model, gen, tools, "temperature", gen_temp(gen)) == 1) { gen_set_temp(gen, GEN_UNSET); }
+    if (_sampling_known(route, model, gen, tools, "top_p", gen_top_p(gen)) == 1) { gen_set_top_p(gen, GEN_UNSET); }
+    return 0;
+}
+
+# Remember what the refusal `m` says of the field it names, which the request had at `v`. 0 when it had none.
+fn _sampling_learn(route, model, gen, tools, field, v, m) {
+    if (v == GEN_UNSET) { return 0; }
+    if (_cat_has(m, "' is not supported with this model") == 1) { v = SAMPLING_ANY; }
+    elif (_cat_has(m, "Only the default (1) value is supported") == 1) { v = SAMPLING_NOT_1; }
+    _sampling_tab_add(&_sampling_no, _sampling_key(route, model, gen, tools, field, v));
+    return 1;
+}
+
+# What goes to an Anthropic model of the client's temperature (out[0]) and top_p (out[8]); GEN_UNSET = not sent.
+# catalog_sampling has which model takes what. Where it is one of the two, the temperature goes, unless it is the
+# default 1, which asks for nothing. hoosh takes a temperature up to 2, OpenAI's range: above 1 it goes as 1, the most
+# these models have, as max_tokens is trimmed to a model's ceiling.
+# `thinks` = 1 when the request turns thinking on (reasoning_effort). Anthropic takes no temperature but 1 beside it, so
+# the effort wins and neither goes: sending them would turn a working request into a 400.
+fn _anthropic_sampling(e, model, gen, thinks, out) {
+    var temp = gen_temp(gen);
+    var topp = gen_top_p(gen);
+    store64(out, temp);
+    store64(out + 8, topp);
+    if (temp == GEN_UNSET && topp == GEN_UNSET) { return 0; }
+    var takes = catalog_sampling(e, model, anthropic_api_version());
+    if (takes == CAT_SAMPLE_NONE || thinks == 1) {
+        store64(out, GEN_UNSET);
+        store64(out + 8, GEN_UNSET);
+        if ((temp != GEN_UNSET && temp != 1000) || (topp != GEN_UNSET && topp < 990)) {     # 1 and 0.99: the defaults
+            if (takes == CAT_SAMPLE_NONE) {
+                _sampling_note(model, "takes no temperature or top_p: a client's is left out");
+            } else {
+                _sampling_note(model, "takes no temperature or top_p while it thinks: a client's is left out");
+            }
+        }
+        return 0;
+    }
+    if (takes == CAT_SAMPLE_ANY) { return 0; }
+    if (temp > 1000) {
+        store64(out, 1000);
+        _sampling_note(model, "takes a temperature up to 1: a client's higher one goes as 1");
+    }
+    if (temp != GEN_UNSET && topp != GEN_UNSET) {
+        if (temp >= 1000) {
+            store64(out, GEN_UNSET);
+        } else {
+            store64(out + 8, GEN_UNSET);
+            if (topp < 1000) {
+                _sampling_note(model, "takes a temperature or a top_p, not both: the top_p is left out");
+            }
+        }
+    }
+    return 0;
+}
+
+# Fit a request's options to the model, when `route` is OpenAI's own endpoint; on any other route only what the model
+# has refused before is left out (2.13.1). `tools` = 1 when the request has some. Returns 0, or the reason it cannot be
+# served: tools for a model that takes none there, unless the operator says it does ([[models]] tools = true).
 fn openai_shape(route, model, gen, tools) {
-    if (route_provider(route) != PROV_OPENAI || url_is_openai(route_base_url(route)) == 0) { return 0; }
-    gen_add_fix(gen, GEN_FIX_MAXC);
+    var no_tools = 0;
+    if (route_provider(route) == PROV_OPENAI && url_is_openai(route_base_url(route)) == 1) {
+        gen_add_fix(gen, GEN_FIX_MAXC);
+        no_tools = _openai_shape_effort(model, gen, tools);
+        if (no_tools == 0) { _openai_shape_sampling(model, gen); }
+    }
+    _sampling_refused(route, model, gen, tools);
+    return no_tools;
+}
+
+# With the effort settled, whether the model takes a temperature and a top_p beside it (2.13.1). A temperature of 1, the
+# default, always goes. A top_p does not, even at its own 1: OpenAI's guide says that can fail too.
+fn _openai_shape_sampling(model, gen) {
+    var temp = gen_temp(gen);
+    var topp = gen_top_p(gen);
+    if (temp == 1000) { temp = GEN_UNSET; }
+    if (temp == GEN_UNSET && topp == GEN_UNSET) { return 0; }
+    if (catalog_reasoning_ok(provider_name(PROV_OPENAI), model) == 0) { return 0; }
+    if (catalog_openai_no_sampling(model, gen_effort_name(gen)) == 0) { return 0; }
+    if (temp != GEN_UNSET) { gen_set_temp(gen, GEN_UNSET); }
+    gen_set_top_p(gen, GEN_UNSET);
+    if (temp != GEN_UNSET || topp < 1000) {
+        _sampling_note(model, "takes no temperature or top_p while it reasons: a client's is left out");
+    }
+    return 0;
+}
+
+# openai_shape's tools and reasoning_effort (2.12.5), with its answer.
+fn _openai_shape_effort(model, gen, tools) {
     if (tools == 1 && catalog_openai_no_tools(model) == 1) {
         var ce = catalog_config_find(model);
         var said = 0 - 1;
@@ -315,11 +497,26 @@ fn openai_refusal_fix(route, model, gen, tools) {
         if (gen_has_fix(gen, GEN_FIX_NO_NONE) == 0) {
             gen_add_fix(gen, GEN_FIX_EFFORT);
             _openai_reasoning_off(model, gen);
+            _sampling_refused(route, model, gen, tools);
             return 1;
         }
         var why = _openai_no_tools_msg(model);
         provider_err_set(400, why, strlen(why));
         return 0;
+    }
+    # 2.13.1: from a model catalog_openai_no_sampling does not know, or a server that is not OpenAI's. The next request
+    # like this one goes without it (_sampling_refused).
+    if (_says_no(m, "'temperature'") == 1) {
+        if (_sampling_learn(route, model, gen, tools, "temperature", gen_temp(gen), m) == 0) { return 0; }
+        gen_set_temp(gen, GEN_UNSET);
+        _sampling_note(model, "refuses a client's temperature: it is left out");
+        return 1;
+    }
+    if (_says_no(m, "'top_p'") == 1) {
+        if (_sampling_learn(route, model, gen, tools, "top_p", gen_top_p(gen), m) == 0) { return 0; }
+        gen_set_top_p(gen, GEN_UNSET);
+        _sampling_note(model, "refuses a client's top_p: it is left out");
+        return 1;
     }
     var word = gen_effort_name(gen);
     if (word == 0 || _cat_has(m, "'reasoning_effort' does not support '") == 0) { return 0; }
@@ -335,7 +532,19 @@ fn openai_refusal_fix(route, model, gen, tools) {
     if (streq(near, word) == 1) { return 0; }
     if (streq(word, "none") == 1) { gen_add_fix(gen, GEN_FIX_NO_NONE); }
     gen_set_effort_name(gen, near);
+    _sampling_refused(route, model, gen, tools);
     return 1;
+}
+
+# 1 when a refusal is of this field, quoted, in either of OpenAI's sentences for a setting: "Unsupported value:
+# 'temperature' does not support 0.2 with this model. Only the default (1) value is supported." and "Unsupported
+# parameter: 'top_p' is not supported with this model."
+fn _says_no(m, field) {
+    var at = _cmp_substr(m, strlen(m), field, strlen(field));
+    if (at < 0) { return 0; }
+    var rest = m + at + strlen(field);
+    if (_cat_prefix(rest, " does not support ") == 1) { return 1; }
+    return _cat_prefix(rest, " is not supported with this model");
 }
 
 # 2.10.3: one builder for both shapes, in `a`, the request arena on the chat path (reqmem.cyr), with room for the
@@ -926,23 +1135,19 @@ fn _build_anthropic_body_x(a, model, messages_raw, messages_len, stream, tools_r
     str_builder_add_int(body, a_max);
     str_builder_add_cstr(body, ",");
     catalog_add_thinking(body, plan);
-    if (pmode == CAT_PLAN_NONE) {
-        # temperature / top_p are forwarded ONLY with thinking off. Anthropic
-        # pins temperature to 1 when extended thinking is on and rejects any
-        # other value, so sending the client's here would turn a working
-        # reasoning_effort request into a 400. Effort wins; sampling is dropped.
-        var a_temp = gen_temp(gen);
-        if (a_temp != GEN_UNSET) {
-            str_builder_add_cstr(body, "\"temperature\":");
-            _sb_add_milli(body, a_temp);
-            str_builder_add_cstr(body, ",");
-        }
-        var a_topp = gen_top_p(gen);
-        if (a_topp != GEN_UNSET) {
-            str_builder_add_cstr(body, "\"top_p\":");
-            _sb_add_milli(body, a_topp);
-            str_builder_add_cstr(body, ",");
-        }
+    var samp[16];
+    _anthropic_sampling(cat_e, model, gen, pmode != CAT_PLAN_NONE, &samp);
+    var a_temp = load64(&samp);
+    if (a_temp != GEN_UNSET) {
+        str_builder_add_cstr(body, "\"temperature\":");
+        _sb_add_milli(body, a_temp);
+        str_builder_add_cstr(body, ",");
+    }
+    var a_topp = load64(&samp + 8);
+    if (a_topp != GEN_UNSET) {
+        str_builder_add_cstr(body, "\"top_p\":");
+        _sb_add_milli(body, a_topp);
+        str_builder_add_cstr(body, ",");
     }
     if (stream == 1) {
         str_builder_add_cstr(body, "\"stream\":true,");
@@ -1190,6 +1395,23 @@ fn _bearer_value(key) {
     return sb_cstr(sb);
 }
 
+# The anthropic-version hoosh sends. ANTHROPIC_API_VERSION overrides the pinned default, so a new API version can be
+# adopted without a rebuild (rust-old read the same env var). Unset -> the version hoosh is tested against. Read once:
+# getenv keeps a copy on the heap each time, and the body builder asks as well as the headers (2.13.1).
+var _anthropic_version = 0;
+fn anthropic_api_version() {
+    if (_anthropic_version == 0) { _anthropic_version = _anthropic_version_of(getenv("ANTHROPIC_API_VERSION")); }
+    return _anthropic_version;
+}
+
+# The version a setting of `av` (0: unset) asks for. HTTP drops the white space before a header's value, so what the
+# server reads has none, and neither has what the body is made by.
+fn _anthropic_version_of(av) {
+    if (av == 0) { return "2023-06-01"; }
+    while (load8(av) == 32 || load8(av) == 9) { av = av + 1; }
+    return av;
+}
+
 # sandhi header set: Content-Type + per-provider auth. Anthropic uses
 # x-api-key + anthropic-version; Google authenticates via the URL key query
 # param (no auth header); everything else uses Authorization: Bearer.
@@ -1203,12 +1425,7 @@ fn _provider_headers(route) {
     if (key != 0) {
         if (route_provider(route) == PROV_ANTHROPIC) {
             sandhi_headers_add_a(a, h, "x-api-key", key);
-            # ANTHROPIC_API_VERSION overrides the pinned default, so a new API
-            # version can be adopted without a rebuild (rust-old read the same
-            # env var). Unset -> the version hoosh is tested against.
-            var av = getenv("ANTHROPIC_API_VERSION");
-            if (av == 0) { av = "2023-06-01"; }
-            sandhi_headers_add_a(a, h, "anthropic-version", av);
+            sandhi_headers_add_a(a, h, "anthropic-version", anthropic_api_version());
         } else {
             if (route_provider(route) != PROV_GOOGLE) {
                 sandhi_headers_add_a(a, h, "Authorization", _bearer_value(key));
@@ -1634,6 +1851,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
             tokens = extract_gemini_tokens(rb, rbl);
         } else {
             text = _json_extract_str_a(a, rb, rbl, "content", 7);
+            if (strlen(text) == 0) { text = reply_text_parts(a, rb, rbl); }    # 2.13.1: Mistral's, of a thinking model
             # Ollama exposes prompt_eval_count/eval_count; OpenAI-compat uses
             # usage.prompt_tokens/completion_tokens. Try Ollama first, fall back.
             tokens = extract_ollama_tokens(rb, rbl);
@@ -1684,7 +1902,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     if (is_anthropic == 1) {
         finish = outcome_finish_anthropic(_json_extract_str_in(rb, rbl, "stop_reason", 11, &fw, 64));
     } else { if (is_google == 1) {
-            finish = outcome_finish_gemini(_json_extract_str_in(rb, rbl, "finishReason", 12, &fw, 64));
+            finish = outcome_gemini_finish(rb, rbl);
         } else { if (route_provider(route) == PROV_OLLAMA) {
                 finish = outcome_finish_openai(_json_extract_str_in(rb, rbl, "done_reason", 11, &fw, 64));
             } else {
