@@ -7,7 +7,7 @@
 # reload (config.cyr).
 #
 # Requires: lib/tentib.cyr (with lib/rosnet.cyr and lib/tyche.cyr) included first; types.cyr (PROV_TENTIB, GEN_UNSET,
-# gen_max_tokens); reqmem.cyr (req_arena, sb_room_a, sb_on, sb_cstr, sb_len); jsonlite.cyr
+# gen_max_tokens, gen_temp, gen_top_p); reqmem.cyr (req_arena, sb_room_a, sb_on, sb_cstr, sb_len); jsonlite.cyr
 # (_json_escape_into, _json_obj_end, _json_str_span); outcome.cyr (FIN_*, OC_*); provider_err.cyr (sse_content_send,
 # upstream_error_sse_body, provider_err_*); http_server.cyr (http_sse_event); logging.cyr; lib/io.cyr
 # (file_read_whole_max); lib/str.cyr (_str_json_unesc_into); lib/sync (mutex_*).
@@ -24,11 +24,12 @@
 #   may declare it (tentib >= 1.4.0, flags bit 0); one that declares nothing is assumed to use it, as 2.11.0 did. The
 #   header is read with tx_pack_peek before tentib is touched, so a model with another V is refused (TNT_ERR_VOCAB)
 #   without replacing the one serving, and so is a header tentib refuses (its status).
-# - Decoding is greedy (the argmax token); temperature and top_p are not applied, and tools are not offered. The
-#   window slides over the model's last T positions. Until it slides, a token is one tentib decode step (2.11.1):
-#   tentib's cache holds the keys and values of the window's earlier positions, and the step's logits are the same
-#   bits as the full forward's last row (tentib's architecture note 002). Once the window slides, every position
-#   moves, so each token is a tx_fwd_packed over the window again, as in 2.11.0.
+# - Decoding is greedy (the argmax token) unless the request asks for a temperature or a top_p (2.14.0, "sampling"
+#   below; both were ignored through 2.13.4). Tools are not offered. The window slides over the model's last T
+#   positions. Until it slides, a token is one tentib decode step (2.11.1): tentib's cache holds the keys and values of
+#   the window's earlier positions, and the step's logits are the same bits as the full forward's last row (tentib's
+#   architecture note 002). Once the window slides, every position moves, so each token is a tx_fwd_packed over the
+#   window again, as in 2.11.0.
 # - tentib has ONE decode cache per process, and replies interleave step by step. The cache belongs to the
 #   generation that last reset it (_tnt_dec_owner). A step by any other generation takes it over: a reset and its
 #   window fed back in, which costs what the full forward it replaces does. So a lone reply decodes one position per
@@ -80,7 +81,11 @@ fn TNT_G_T() { return 16; }      # the model's T when the generation began
 fn TNT_G_EPOCH() { return 24; }  # the model's epoch when the generation began
 fn TNT_G_ID() { return 32; }     # the generation's id (> 0), for the decode cache's owner
 fn TNT_G_SLID() { return 40; }   # 1 once the window has slid (every position moved: the cache cannot serve it)
-fn TNT_G_SIZE() { return 48; }
+fn TNT_G_TEMP() { return 48; }   # the temperature (f64), or 0 for a greedy reply (2.14.0)
+fn TNT_G_TOPP() { return 56; }   # the top_p (f64); 1 when the request has none
+fn TNT_G_RNG() { return 64; }    # the state of this reply's random numbers
+fn TNT_G_ROW() { return 72; }    # room for one row of logits, V f64, and V i64 of scratch after it
+fn TNT_G_SIZE() { return 80; }
 
 # ---- state -----------------------------------------------------------------------------------------------------
 
@@ -266,6 +271,125 @@ fn tnt_prompt_a(a, messages_raw, messages_len, prompt, lenp) {
     return out;
 }
 
+# ---- sampling (2.14.0) -----------------------------------------------------------------------------------------
+# With a temperature t above 0 the next token is drawn, token i with a weight of e^(logit i / t); a top_p below 1 keeps
+# only the likeliest tokens, as few as have that share of the weight between them (the nucleus: Holtzman et al. 2020,
+# docs/sources.md). A top_p alone is at a temperature of 1, OpenAI's default for the field that is missing. A request
+# with neither, or with a temperature of 0, is greedy, as every one was through 2.13.4: hoosh's default for a tentib
+# route is not OpenAI's.
+
+# 2^-53, as f64 bits.
+fn TNT_ULP53() { return 0x3CA0000000000000; }
+
+# The next number in [0, 1) (f64) from the splitmix64 state at `st`. A reply has a state of its own: tyche's generator
+# has one for the process, which replies on other threads would share.
+fn _tnt_uniform(st) {
+    var s = load64(st) + 0x9E3779B97F4A7C15;
+    store64(st, s);
+    var z = (s ^ (s >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return f64_mul(f64_from(z >> 11), TNT_ULP53());
+}
+
+# Have generation g sample as `gen` asks, with its room in `a`. It stays greedy when `gen` asks for nothing.
+fn tnt_gen_sampling(a, g, gen) {
+    var temp = gen_temp(gen);
+    var topp = gen_top_p(gen);
+    if (topp == GEN_UNSET || topp > 1000) { topp = 1000; }
+    if (temp == GEN_UNSET && topp < 1000) { temp = 1000; }
+    if (temp <= 0 || topp == 0) { return 0; }               # a top_p of 0 leaves the likeliest token
+    var row = alloc_via(a, TNT_VOCAB() * 16);
+    if (row == 0) { return 0; }
+    store64(g + TNT_G_ROW(), row);
+    store64(g + TNT_G_TOPP(), f64_div(f64_from(topp), f64_from(1000)));
+    if (sys_getrandom(g + TNT_G_RNG(), 8, 0) != 8) {
+        store64(g + TNT_G_RNG(), clock_now_ns() ^ (load64(g + TNT_G_ID()) << 32));
+    }
+    store64(g + TNT_G_TEMP(), f64_div(f64_from(temp), f64_from(1000)));
+    return 1;
+}
+
+# The token that the draw u in [0, 1) picks from the logits row[0..V), which become weights; ord[0..V) is scratch.
+# Without a top_p the tokens are walked as they come. With one they come off a heap, the likeliest first, so that a
+# distribution with its weight on a few tokens is not sorted whole.
+fn tnt_pick(row, ord, V, temp, topp, u) {
+    var best = logits_argmax(row, V);
+    var top = load64(row + best * 8);
+    var least = f64_from(0 - 745);                          # e^x is 0 below it
+    var sum = 0;
+    var i = 0;
+    while (i < V) {
+        var x = f64_div(f64_sub(load64(row + i * 8), top), temp);
+        var weight = 0;
+        if (f64_gt(x, least) == 1) { weight = f64_exp(x); }
+        store64(row + i * 8, weight);
+        store64(ord + i * 8, i);
+        sum = f64_add(sum, weight);
+        i = i + 1;
+    }
+    var acc = 0;
+    if (f64_lt(topp, f64_from(1)) == 0) {
+        var want = f64_mul(u, sum);
+        i = 0;
+        while (i < V) {
+            acc = f64_add(acc, load64(row + i * 8));
+            if (f64_gt(acc, want) == 1) { return i; }
+            i = i + 1;
+        }
+        return best;                                        # rounding: u * sum came out as all of it
+    }
+    i = V / 2;
+    while (i > 0) { i = i - 1; _tnt_sift(row, ord, i, V); }
+    var need = f64_mul(topp, sum);
+    var n = V;
+    var kept = 0;
+    while (n > 0) {                                         # the ones taken are ord[n..V), the likeliest last
+        n = n - 1;
+        var t = load64(ord);
+        store64(ord, load64(ord + n * 8));
+        store64(ord + n * 8, t);
+        kept = f64_add(kept, load64(row + t * 8));
+        if (f64_lt(kept, need) == 0) { break; }
+        _tnt_sift(row, ord, 0, n);
+    }
+    var draw = f64_mul(u, kept);
+    i = V;
+    while (i > n) {
+        i = i - 1;
+        var k = load64(ord + i * 8);
+        acc = f64_add(acc, load64(row + k * 8));
+        if (f64_gt(acc, draw) == 1) { return k; }
+    }
+    return best;
+}
+
+# 1 when token p is ahead of token q: the heavier, and of two as heavy the first, as logits_argmax has it.
+fn _tnt_ahead(row, p, q) {
+    var wp = load64(row + p * 8);
+    var wq = load64(row + q * 8);
+    if (f64_gt(wp, wq) == 1) { return 1; }
+    if (f64_gt(wq, wp) == 1) { return 0; }
+    return p < q;
+}
+
+# Put ord[i] in its place in the heap ord[0..n), whose first is ahead of all.
+fn _tnt_sift(row, ord, i, n) {
+    var t = load64(ord + i * 8);
+    var c = 2 * i + 1;
+    while (c < n) {
+        if (c + 1 < n) {
+            if (_tnt_ahead(row, load64(ord + (c + 1) * 8), load64(ord + c * 8)) == 1) { c = c + 1; }
+        }
+        if (_tnt_ahead(row, load64(ord + c * 8), t) == 0) { break; }
+        store64(ord + i * 8, load64(ord + c * 8));
+        i = c;
+        c = 2 * i + 1;
+    }
+    store64(ord + i * 8, t);
+    return 0;
+}
+
 # ---- decode ----------------------------------------------------------------------------------------------------
 
 # The next token after generation g's window[0..w), or -1 when the model g began on is gone (a reload or none).
@@ -276,14 +400,17 @@ fn tnt_prompt_a(a, messages_raw, messages_len, prompt, lenp) {
 # - the window has slid: one tx_fwd_packed over it (every position moved, so no cache can serve it).
 # Every token id is a byte and V is 256, and w never exceeds the model's T, so no tentib guard can fire: a step
 # never runs on a cache older than the model (a load clears the owner), nor on a full one (w - 1 < T).
+#
+# A reply that samples copies the row out and draws from it after the lock is released: 256 exponentials take longer
+# than a step of a small model does.
 fn _tnt_next(g, w, epoch) {
     var window = load64(g + TNT_G_WIN());
     mutex_lock(_tnt_lock);
     if (_tnt_ready == 0 || _tnt_epoch != epoch) { mutex_unlock(_tnt_lock); return 0 - 1; }
-    var nx = 0;
+    var row = ki_logits;
     if (load64(g + TNT_G_SLID()) == 1) {
         tx_fwd_packed(window, _tnt_V, w, _tnt_C, _tnt_F);
-        nx = logits_argmax(ki_logits + (w - 1) * _tnt_V * 8, _tnt_V);
+        row = ki_logits + (w - 1) * _tnt_V * 8;
         _tnt_n_full = _tnt_n_full + 1;
     } else {
         var id = load64(g + TNT_G_ID());
@@ -297,10 +424,17 @@ fn _tnt_next(g, w, epoch) {
             _tnt_dec_owner = id;
             _tnt_n_takeover = _tnt_n_takeover + 1;
         }
-        nx = logits_argmax(ki_logits, _tnt_V);
     }
+    if (load64(g + TNT_G_TEMP()) == 0) {
+        var nx = logits_argmax(row, _tnt_V);
+        mutex_unlock(_tnt_lock);
+        return nx;
+    }
+    memcpy(load64(g + TNT_G_ROW()), row, TNT_VOCAB() * 8);
     mutex_unlock(_tnt_lock);
-    return nx;
+    var mine = load64(g + TNT_G_ROW());
+    return tnt_pick(mine, mine + TNT_VOCAB() * 8, TNT_VOCAB(), load64(g + TNT_G_TEMP()), load64(g + TNT_G_TOPP()),
+      _tnt_uniform(g + TNT_G_RNG()));
 }
 
 # A generation over prompt[0..plen), a TNT_G_SIZE record in `a` (see TNT_G_*); the window holds the prompt's last T
@@ -327,10 +461,11 @@ fn tnt_gen_begin(a, prompt, plen) {
     }
     store64(g + TNT_G_WIN(), win); store64(g + TNT_G_W(), w); store64(g + TNT_G_T(), T);
     store64(g + TNT_G_EPOCH(), epoch); store64(g + TNT_G_ID(), id); store64(g + TNT_G_SLID(), 0);
+    store64(g + TNT_G_TEMP(), 0);
     return g;
 }
 
-# One greedy step: the next byte (0..255), appended to the window (sliding when it is full), or -1 when the model the
+# One step: the next byte (0..255), appended to the window (sliding when it is full), or -1 when the model the
 # generation began on is gone.
 fn tnt_gen_step(g) {
     var win = load64(g + TNT_G_WIN()); var w = load64(g + TNT_G_W()); var T = load64(g + TNT_G_T());
@@ -439,6 +574,7 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
         provider_err_set(503, "tentib: no model is loaded", 26);
         return FWD_PERMANENT;
     }
+    tnt_gen_sampling(a, g, gen);
     var maxn = tnt_max_new(gen);
     var raw = alloc_via(a, maxn + 1);
     if (raw == 0) { return 0; }
@@ -491,6 +627,7 @@ fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     var plen = load64(&plenb);
     var g = tnt_gen_begin(a, pb, plen);
     if (g == 0) { return 0; }
+    tnt_gen_sampling(a, g, gen);
     var maxn = tnt_max_new(gen);
     var u = tnt_utf8_new(a);
     var hdr[SB_HDR];

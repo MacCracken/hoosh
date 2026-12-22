@@ -650,6 +650,39 @@ fn main() {
     bench_report(b);
     catalog_publish(0);
 
+    # 2.14.0: what a client's reasoning_effort is to an Ollama model, by the catalog: asked for `t150`, listed `t150:latest`
+    var oe_base = _b_s("http://127.0.0.1:11434");
+    var oe_es = vec_new();
+    i = 0;
+    while (i < 200) {
+        var oe_id = str_builder_new();
+        str_builder_add_cstr(oe_id, "t");
+        str_builder_add_int(oe_id, i);
+        str_builder_add_cstr(oe_id, ":latest");
+        var oe_e = catalog_entry_new(str_data(str_builder_build(oe_id)), CATSRC_LIVE);
+        store64(oe_e + CAT_E_THINK, CAT_THINK_ON);
+        store64(oe_e + CAT_E_EFFORT, 7);
+        vec_push(oe_es, oe_e);
+        i = i + 1;
+    }
+    var oe_rec = catalog_record_new(PROV_OLLAMA, oe_base);
+    store64(oe_rec + CAT_R_ENTRIES, oe_es);
+    store64(oe_rec + CAT_R_INDEX, catalog_index_new(oe_es));
+    var oe_snap = vec_new();
+    vec_push(oe_snap, oe_rec);
+    catalog_publish(oe_snap);
+    var oe_rt = route_new(PROV_OLLAMA, 1, oe_base);
+    var oe_g = genopts_new(CAT_EFF_XHIGH, 100, GEN_UNSET, GEN_UNSET);
+    gen_set_effort_name(oe_g, "xhigh");
+    var oe_m = _b_s("t150");
+    b = bench_new("ollama_effort");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100000) { ollama_effort(oe_rt, oe_m, oe_g); i = i + 1; }
+    bench_batch_stop(b, 100000);
+    bench_report(b);
+    catalog_publish(0);
+
     # Benchmark: audit_record — one event on a chain: the entry hash (SHA-256), the HMAC signature over it and the
     # previous hash, the entry linked in, and the oldest evicted once the chain holds max_entries (1000 here).
     # Storage write-through is off, as without [[storage]].
@@ -1043,6 +1076,43 @@ fn main() {
     }
     bench_batch_stop(b, 2000);
     bench_report(b);
+    # 2.14.0: the same reply drawn at a temperature, with a top_p; and one draw from 256 tokens, each way
+    b = bench_new("tentib_reply_22tok_sampled");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 2000) {
+        req_arena_begin();
+        var tb_gs = genopts_new_a(ra, 0, 22, 700, 900);
+        tnt_forward(tb_route, b_llama3, 0, tb_msgs, tb_mlen, tb_gs);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 2000);
+    bench_report(b);
+    var tb_row = alloc(256 * 24);
+    var tb_rng[8];
+    store64(&tb_rng, 7);
+    i = 0;
+    while (i < 256) { store64(tb_row + 256 * 16 + i * 8, f64_mul(_tnt_uniform(&tb_rng), f64_from(8))); i = i + 1; }
+    var tb_way = 0;
+    while (tb_way < 2) {
+        var tb_top = f64_from(1);
+        if (tb_way == 0) {
+            b = bench_new("tentib_pick_temperature");
+        } else {
+            b = bench_new("tentib_pick_top_p");
+            tb_top = f64_div(f64_from(9), f64_from(10));
+        }
+        bench_batch_start(b);
+        i = 0;
+        while (i < 20000) {
+            memcpy(tb_row, tb_row + 256 * 16, 256 * 8);
+            tnt_pick(tb_row, tb_row + 256 * 8, 256, f64_from(1), tb_top, _tnt_uniform(&tb_rng));
+            i = i + 1;
+        }
+        bench_batch_stop(b, 20000);
+        bench_report(b);
+        tb_way = tb_way + 1;
+    }
     b = bench_new("tentib_load");
     bench_batch_start(b);
     i = 0;

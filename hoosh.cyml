@@ -55,7 +55,8 @@ health_check_interval_secs = 30
 #                        # OpenAI model hoosh would refuse them for
 # kind = "chat"          # chat | embedding | other (for the catalog)
 # reasoning = true       # OpenAI-compatible routes: forward reasoning_effort (o-series and GPT-5 take it); false also
-#                        # keeps a client's reasoning_content from a Mistral or an Anthropic-shaped route (2.13.4)
+#                        # keeps a client's reasoning_content from a Mistral or an Anthropic-shaped route (2.13.4).
+#                        # On Ollama, whether an effort goes as `think`, over what Ollama says of the model (2.14.0)
 # listed = false         # known for lookups and pricing, not offered by the catalog
 
 # Hardware detection + placement. disabled_backends skips named ai-hwaccel
@@ -230,10 +231,11 @@ models = ["ornith*", "llama*", "mistral*", "qwen*", "nemotron*", "phi*", "gemma*
 
 # In-process ternary (1.58-bit) inference (2.11.0, ADR 014): a packed model tentib's tx_pack_serialize wrote,
 # served in this process with no socket. One tentib route per process. Tokens are bytes (the model's V must be
-# 256; the file may declare it), decoding is greedy, a reload whose file is unchanged loads nothing, and one to
+# 256; the file may declare it), a reload whose file is unchanged loads nothing, and one to
 # another model of the same shape reuses the model's memory (2.11.1). A model is loaded for serving only
-# (2.11.2), a quarter to an eighth of a full load. List literal ids: the route has no
-# provider to ask, so its patterns are its model list.
+# (2.11.2), a quarter to an eighth of a full load. Decoding is greedy unless a request has a temperature
+# above 0 or a top_p below 1 (2.14.0). List literal ids: the route has no provider to ask, so its patterns
+# are its model list.
 #[[providers]]
 # type = "tentib"
 # model_file = "/var/lib/hoosh/model.tpk"

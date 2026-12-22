@@ -19,7 +19,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~24,400 lines / 58 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 3758 assertions, 246 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 3860 assertions, 251 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 54 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -57,7 +57,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
 | **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1) |
-| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes; and to Gemini as its level or budget (2.13.2); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2), as does another server with Anthropic's API, such as DeepSeek's (2.13.4) |
+| **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes, to Gemini as its level or budget (2.13.2), and to Ollama as `think`, at a level the model has (2.14.0); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2), as does another server with Anthropic's API, such as DeepSeek's (2.13.4) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
@@ -188,7 +188,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "2.13.4"
+tag = "2.14.0"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -286,7 +286,8 @@ tokens = "your-secret-token"
 # In-process ternary inference (2.11.0): a packed model tentib wrote, served with no socket.
 # One per process; tokens are bytes (V = 256); a reload of the same file loads nothing, and one of
 # another model of the same shape reuses the model's memory (2.11.1). A model is loaded for serving
-# only (2.11.2): 164,888 bytes at T = 25, C = 16, not the 732,136 of a full load.
+# only (2.11.2): 164,888 bytes at T = 25, C = 16, not the 732,136 of a full load. Decoding is greedy
+# unless the request has a temperature or a top_p (2.14.0).
 # [[providers]]
 # type = "tentib"
 # model_file = "/var/lib/hoosh/model.tpk"
@@ -323,7 +324,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (3758 assertions across 246 groups, and 74 for the client bundle)
+# Run tests (3860 assertions across 251 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

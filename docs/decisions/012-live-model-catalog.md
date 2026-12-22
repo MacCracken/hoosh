@@ -157,3 +157,22 @@ is where a mistake collects: whatever is priced too low comes first. So:
   table's hosted models are not on it, though a route with no patterns takes any name.
 
 **Not done:** with a strategy other than `priority`, any route that takes a model may serve it, and the first stands for them all.
+
+## Addendum (2.14.0): what an Ollama model's thinking takes
+
+A client's `reasoning_effort` was dropped on an Ollama route. It goes as Ollama's `think` now, and what a model takes is asked of
+Ollama, as everything else here is: `/api/show`, which each refresh asks for every tag already, says whether the model thinks and,
+since Ollama 0.35, has `thinking.values`.
+
+- **It is kept in the fields Claude's is:** `thinking` (`on`, and `off` when it can be turned off) and the effort mask, with one bit
+  more for a `minimal` of the model's own. The names are the model's. Those that no client can say in `reasoning_effort`, such as
+  `ultra`, are left out.
+- **An effort the model does not have goes as the nearest,** by the rule Claude's goes by: the next one down, else the next one up.
+  Ollama would take an unknown name as the model's default, which can be its highest.
+- **Unknown is not no.** An older Ollama lists no levels, and a static route nothing. Then `low`, `medium` or `high` goes, the three
+  that every version with levels knows, and a refusal teaches the rest: `true` instead, or nothing. That is remembered by address
+  and model until a restart, as a refused `temperature` is (2.13.1).
+- **A model that does not think is sent nothing,** as an OpenAI model that takes no effort is. Ollama refuses the request, and a client
+  that sends one effort to every model it uses would lose the ones that do not think. `none` goes to any model.
+- **A client that names no effort is not spoken for.** Ollama lets a model think unasked, and hoosh leaves that to it.
+- **A name without a tag is `:latest`,** in this lookup only: Ollama lists `qwen3:latest` and is asked for `qwen3`.

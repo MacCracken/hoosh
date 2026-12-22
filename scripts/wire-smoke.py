@@ -80,18 +80,27 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   client    (2.13.2) docs/examples/tool-loop.cyr, built on dist/hoosh-client.cyr, run through a gateway to each provider
             shape. Build it first: cyrius build docs/examples/tool-loop.cyr build/tool-loop
             docs/development/issues/archived/2026-11-15-pramana-no-client-bundle-for-tool-calling.md
+  levels    (2.14.0) reasoning_effort on an Ollama route, against stubs that take and refuse `think` as four versions of
+            Ollama do (0.9, 0.14, 0.22, 0.40), with the catalog and without, buffered and streamed, over plain HTTP and
+            TLS: every request is answered, a model thinks as asked or as near as it can, and what was refused once is
+            not sent again.
+  tentib    (2.14.0) temperature and top_p on a tentib route, on a model file whose tokens have known probabilities:
+            how often each comes is its probability, buffered and streamed, and without either the reply is greedy.
 
 Exits non-zero when a check failed. No network beyond 127.0.0.1.
 
 Usage: scripts/wire-smoke.py [build/hoosh [run ...]], for example `wire-smoke.py build/hoosh gone ends` for those two.
 """
+import collections
 import http.server
 import json
+import math
 import os
 import re
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2943,6 +2952,215 @@ def run_workers(binary):
     stub.shutdown()
 
 
+class LevelStub(http.server.BaseHTTPRequestHandler):
+    """Ollama on `think`, by its source at four versions (docs/sources.md). A reply says what the model was run with."""
+    protocol_version = "HTTP/1.0"
+    version = "0.40"
+    asked = []
+    # what /api/show has on each since 0.35; None: a template of its own, with nothing said
+    MODELS = {"qwen3:latest": [False, True], "gpt-oss:20b": ["low", "medium", "high"], "glm:latest": ["low", "high", "max"],
+              "own:latest": None, "llama3.2:1b": False}
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, code, doc, kind="application/json"):
+        raw = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/api/tags":
+            return self.answer(200, {"models": [{"name": m, "details": {"family": "x"}} for m in self.MODELS]})
+        return self.answer(404, {"error": "no"})
+
+    def run_with(self, model, think):
+        """(what the model is run with, None), or (None, why not)."""
+        v, takes = self.version, self.MODELS[model]
+        named = isinstance(think, str)
+        if v == "0.9" and named:
+            return None, "json: cannot unmarshal string into Go struct field ChatRequest.think of type bool"
+        knows = v == "0.40" and takes
+        levels = ("low", "medium", "high") + (() if v == "0.14" else ("max",))
+        if named and not knows and think not in levels:
+            return None, f'invalid think value: "{think}" (must be "high", "medium", "low", true, or false)'
+        if takes is False:
+            return ("unset", None) if not think else (None, f'"{model}" does not support thinking')
+        if v == "0.14" and named and model != "gpt-oss:20b":
+            return None, f'think value "{think}" is not supported for this model'
+        if knows and think is not None:
+            if think is False and False not in takes:
+                return takes[0], None
+            if named and think not in takes:
+                return "default", None
+        return ("unset" if think is None else think), None
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        model = b["model"] if ":" in b["model"] else b["model"] + ":latest"
+        if self.path == "/api/show":
+            doc = {"capabilities": ["completion"] + ([] if self.MODELS[model] is False else ["thinking"])}
+            if self.version == "0.40" and self.MODELS[model]:
+                doc["thinking"] = {"values": self.MODELS[model], "default": self.MODELS[model][-1]}
+            return self.answer(200, doc)
+        openai = self.path == "/v1/chat/completions"
+        LevelStub.asked.append(b.get("reasoning_effort" if openai else "think"))
+        think, why = LevelStub.asked[-1], None
+        if openai and self.version == "0.9":
+            think = None
+        elif openai and think is not None:
+            words = {"high": "high", "medium": "medium", "low": "low", "none": False, **({} if self.version == "0.14" else {"max": "max"})}
+            if think not in words:
+                why = f"invalid reasoning value: '{think}'"
+            think = words.get(think)
+            if self.version == "0.40" and self.MODELS[model] == [False, True] and think:
+                think = True
+        got = None
+        if not why:
+            got, why = self.run_with(model, think)
+        if why:
+            return self.answer(400, {"error": {"message": why, "type": "invalid_request_error"}} if openai else {"error": why})
+        said = json.dumps({"ran": got})
+        if openai:
+            evs = [{"choices": [{"index": 0, "delta": {"content": said}, "finish_reason": None}]},
+                   {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+            return self.answer(200, "".join(f"data: {json.dumps(e)}\n\n" for e in evs).encode() + b"data: [DONE]\n\n", "text/event-stream")
+        whole = {"message": {"role": "assistant", "content": said}, "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1}
+        return self.answer(200, json.dumps(whole).encode() + b"\n", "application/x-ndjson")
+
+
+def run_levels(binary):
+    print("levels")
+    words = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+    near = {"gpt-oss:20b": {"minimal": "low", "xhigh": "high", "max": "high"},
+            "glm": {"minimal": "low", "medium": "low", "xhigh": "high"}}
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for version in ("0.9", "0.14", "0.22", "0.40"):
+            for tls in (None, pem):
+                stub = serve(type("Versioned", (LevelStub,), {"version": version}), tls)
+                for known in (True, False):
+                    where = f"{version} {'https' if tls else 'http'} {'listed' if known else 'unlisted'}"
+                    static = "" if known else 'catalog = "static"\n'
+                    gw = Gateway(binary, shape_route("ollama", stub.server_address[1], tls).rstrip("\n") + "\n" + static + "\n[[retry]]\nmax_retries = 0\n")
+                    try:
+                        for _ in range(100 if known else 0):
+                            c = catalog(gw)
+                            if "llama3.2:1b" in c and c["llama3.2:1b"].get("source") == "live":
+                                break
+                            time.sleep(0.05)
+                        if known and version == "0.40":
+                            want = {"qwen3:latest": (["on", "off"], []), "gpt-oss:20b": (["on"], ["low", "medium", "high"]),
+                                    "glm:latest": (["on"], ["low", "high", "max"]), "own:latest": (["on"], None), "llama3.2:1b": ([], [])}
+                            got = {m: (caps(c[m]).get("thinking"), caps(c[m]).get("effort")) for m in want}
+                            check(got == want, f"{where}: the catalog says what each model's thinking takes {'' if got == want else got}")
+                        wrong = []
+                        for model in ("qwen3", "gpt-oss:20b", "glm", "own", "llama3.2:1b"):
+                            for word in (None, *words):
+                                for stream in (False, True):
+                                    LevelStub.asked.clear()
+                                    more = {"reasoning_effort": word} if word else {}
+                                    text = f"{model} {word} {stream}"
+                                    st, raw = gw.req("/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": text}], **more})
+                                    text = "".join(t for k, t in said(raw) if k == "c") if stream else ((strict(raw) or {}).get("choices") or [{}])[0].get("message", {}).get("content")
+                                    ran = (strict(text or "") or {}).get("ran", "nothing")
+                                    level = near.get(model, {}).get(word, word)
+                                    by_itself = tls and stream and version in ("0.9", "0.14") and not (version == "0.14" and model == "gpt-oss:20b")
+                                    if word is None or model == "llama3.2:1b":
+                                        fine = ran == "unset"
+                                    elif word == "none":
+                                        fine = ran == ("low" if version == "0.40" and model in ("gpt-oss:20b", "glm") else "unset" if by_itself and version == "0.9" else False)
+                                    elif by_itself:             # its OpenAI-shaped endpoint takes no such thing
+                                        fine = ran == "unset"
+                                    elif model == "gpt-oss:20b" and version != "0.9" or model == "glm" and version == "0.40" and known:
+                                        fine = ran == level
+                                    else:                       # on, at a level or not
+                                        fine = ran in (True, "low", "medium", "high") or ran == "default" and not known
+                                    first = known and version in ("0.22", "0.40") or word in (None, "none")
+                                    if st != 200 or not fine or (first and len(LevelStub.asked) != 1) or len(LevelStub.asked) > 3:
+                                        wrong.append((model, word, stream, st, ran, list(LevelStub.asked), raw[:160]))
+                        check(not wrong, f"{where}: 80 requests, each answered as asked ({len(wrong)} wrong {wrong[:2]})")
+                        LevelStub.asked.clear()
+                        for model in ("qwen3", "gpt-oss:20b", "glm", "own", "llama3.2:1b"):
+                            for stream in (False, True):
+                                gw.req("/v1/chat/completions", {"model": model, "stream": stream, "reasoning_effort": "high", "messages": [{"role": "user", "content": "once more"}]})
+                        check(len(LevelStub.asked) == 10, f"{where}: and nothing that was refused is sent again ({len(LevelStub.asked)} for 10)")
+                    finally:
+                        gw.stop()
+                stub.shutdown()
+
+
+def tentib_file(path, weights):
+    """A packed model (tentib's docs/architecture/001-packed-model-format.md) with no weights but its head's bias, so that
+    every token has the same probabilities whatever came before: `weights` by byte, and next to nothing for the rest."""
+    V, T, C, F = 256, 8, 4, 4
+    body = struct.pack("<8s7Q", b"TENTIBPK", 1, 0, V, T, C, F, 1)
+    for k, n in ((C, C),) * 4 + ((C, F), (F, C), (C, V)):
+        packed = (k * n + 3) // 4
+        body += struct.pack("<d", 0.0) + bytes((packed + 7) // 8 * 8)
+    body += struct.pack(f"<{V * C + T * C + 3 * C}d", *[1.0] * (V * C + T * C + 3 * C))
+    body += struct.pack(f"<{V}d", *[math.log(weights[v]) if v in weights else -60.0 for v in range(V)])
+    body = body[:16] + struct.pack("<Q", len(body) + 8) + body[24:]
+    h = 0xCBF29CE484222325
+    for x in body:
+        h = (h ^ x) * 0x100000001B3 % 2**64
+    with open(path, "wb") as f:
+        f.write(body + struct.pack("<Q", h))
+
+
+def run_tentib(binary):
+    print("tentib")
+    weights = {ord("a"): 8, ord("b"): 4, ord("c"): 2, ord("d"): 1, ord("e"): 1}
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "m.tpk")
+        tentib_file(path, weights)
+        gw = Gateway(binary, f'[[providers]]\ntype = "tentib"\nmodel_file = "{path}"\npriority = 1\nmodels = ["dice"]\n')
+
+        def ask(text, stream=False, n=4000, **more):
+            st, raw = gw.req("/v1/chat/completions", {"model": "dice", "stream": stream, "max_tokens": n, "messages": [{"role": "user", "content": text}], **more})
+            if stream:
+                return st, "".join(t for k, t in said(raw) if k == "c")
+            return st, (strict(raw) or {"choices": [{"message": {"content": raw}}]})["choices"][0]["message"]["content"]
+
+        def shares(temp, top):
+            w = {k: v ** (1 / temp) for k, v in weights.items()}
+            kept, have = {}, 0.0
+            for k in sorted(w, key=lambda k: (-w[k], k)):
+                kept[k] = w[k]
+                have += w[k]
+                if have >= top * sum(w.values()):
+                    break
+            return {chr(k): v / have for k, v in kept.items()}
+        try:
+            for more in ({}, {"temperature": 0}, {"temperature": 0, "top_p": 0.5}, {"top_p": 1}, {"temperature": 2, "top_p": 0}):
+                st, text = ask("greedy", n=50, **more)
+                check(st == 200 and text == "a" * 50, f"{more or 'neither'}: greedy ({st} {text[:20]!r})")
+            for temp, top in ((1, None), (0.5, None), (2, None), (1, 0.7), (1, 0.9), (None, 0.7), (2, 0.8)):
+                want = shares(temp or 1, top or 1)
+                more = {k: v for k, v in (("temperature", temp), ("top_p", top)) if v is not None}
+                for stream in (False, True):
+                    st, text = ask(f"roll {temp} {top}", stream, **more)
+                    seen = collections.Counter(text)
+                    off = max(abs(seen[k] / 4000 - want.get(k, 0)) for k in {*seen, *want})
+                    check(st == 200 and len(text) == 4000 and set(seen) <= set(want) and off < 0.045,       # over five standard deviations
+                          f"{more} {'streamed' if stream else 'buffered'}: {len(want)} tokens, each as often as its probability (off by {off:.3f})")
+            texts = []
+            ts = [threading.Thread(target=lambda i=i: texts.append(ask(f"at once {i}", i % 2 == 0, 300, temperature=1)[1])) for i in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            check(len(set(texts)) == 8 and all(len(t) == 300 and set(t) <= set("abcde") for t in texts), "eight at once, no two the same")
+            st, raw = gw.req("/v1/chat/completions", {"model": "dice", "temperature": 2.5, "messages": [{"role": "user", "content": "hot"}]})
+            check(st == 400 and b"temperature" in raw, f"a temperature past 2 is refused ({st})")
+            check(gw.proc.poll() is None, "the gateway stayed up")
+        finally:
+            gw.stop()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     if len(sys.argv) > 2:                      # wire-smoke.py build/hoosh gone ends: only these
@@ -2974,6 +3192,8 @@ if __name__ == "__main__":
     run_client(bin_path)
     run_recommend(bin_path)
     run_workers(bin_path)
+    run_levels(bin_path)
+    run_tentib(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

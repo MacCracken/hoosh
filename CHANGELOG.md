@@ -5,6 +5,51 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.14.0] — 2026-12-22
+
+**Local models get two settings that hoosh used to drop: `reasoning_effort` on Ollama, and `temperature` and `top_p` on a tentib
+route.**
+
+**3860 assertions** in 251 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(664/1198, 55%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (975 checks, 919 in
+2.13.4). The x86_64, aarch64 and AGNOS builds compile.
+
+⚠ **Not checked on a real Ollama.** The stub takes and refuses `think` as Ollama's source does at 0.9, 0.14, 0.22 and 0.40. The
+aarch64 and AGNOS builds were not run.
+
+⚠ **What changes for a client.**
+- **On Ollama, a `reasoning_effort` that did nothing does something.** `none` turns thinking off, and any other turns it on, at the
+  level where the model has levels. A request without one is as it was: Ollama lets a model think unasked.
+- **On a tentib route, a request with a `temperature` above 0, or a `top_p` below 1, gets a drawn reply,** another each time. One with
+  neither, or with a `temperature` of 0, is greedy, as every one was.
+
+### Added — thinking on Ollama (`provider.cyr`, `catalog.cyr`)
+
+- **`reasoning_effort` goes as Ollama's `think`:** `false`, `true`, or a level by the model's own name for it. A level the model does
+  not have goes as the next one down that it has, or else the next one up.
+- **What a model takes comes from Ollama** (`/api/show`, which hoosh asks for each tag already): whether it thinks, whether that can be
+  turned off, and its levels, which Ollama lists since 0.35. `GET /v1/models/catalog` has them as `capabilities.thinking` (`on`,
+  `off`) and `capabilities.effort`.
+- **A model that does not think is sent nothing,** where Ollama would refuse the request. The log says so once.
+- **An older Ollama, or a route with `catalog = "static"`, says none of that.** A level it refuses goes again as `true`, or not at all,
+  at once, and the next request goes right the first time.
+- **`[[models]] reasoning` is the last word:** `false` never sends an effort, and `true` sends it whatever Ollama says.
+- A stream from an `https://` Ollama is asked for at its OpenAI-shaped endpoint, and has the same as `reasoning_effort`.
+
+### Added — `temperature` and `top_p` on a tentib route (`tentib_local.cyr`)
+
+- **A token is drawn by its probability** at the temperature, from the fewest likeliest tokens that have a `top_p` share of it between
+  them. A `top_p` alone is at a temperature of 1, OpenAI's default. Without either, hoosh's default stays 0.
+- **Each reply has random numbers of its own,** and draws outside the model's lock, so that others can decode meanwhile.
+
+### Benchmarks
+
+61 rows, four new: a 22-token tentib reply that is drawn (`tentib_reply_22tok_sampled`, 359 µs, where the greedy one takes 153), one
+draw from 256 tokens at a temperature (`tentib_pick_temperature`, 5.2 µs) and with a `top_p` too (`tentib_pick_top_p`, 12.3 µs),
+and what an effort is to an Ollama model (`ollama_effort`, 0.56 µs). A greedy reply takes what it did. Against 2.13.4's, built again
+and run in turn five times on a quiet machine, 45 of the other 57 are within 3%. `batch_split_4` takes 464 ns (421) and
+`cache_get_hit` 55 (50); neither's code changed.
+
 ## [2.13.4] — 2026-12-22
 
 **Two issues closed: a client is told all of a provider's reason for refusing, and its thinking goes back to a server that has

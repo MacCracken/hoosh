@@ -156,3 +156,18 @@ above stand.
   2–3× the decode cost until cyrius has a vector byte shuffle.
 - **A model built in this process** (the tests only) is never reused by a serving load. So hoosh's "reused" log line
   would be wrong for one of the same dims, as this ADR already says for the full load.
+
+## Update (2.14.0): temperature and top_p
+
+The "Greedy only" consequence above no longer holds. tentib leaves a step's logits in `ki_logits`, and hoosh draws from them.
+
+- **Greedy is still the default.** OpenAI's is a temperature of 1. A client of a tentib route that sends neither field has had the
+  same reply to the same request since 2.11.0, and keeps it. A `top_p` below 1 alone is a request to sample, at a temperature of 1.
+- **The draw is hoosh's, not tentib's.** tentib has none, and its argmax is the only policy it needs for its own gate. `tnt_pick` is a
+  function of the logits, the two settings and one number in [0, 1), so the tests give it that number and check exact shares.
+- **It is made outside the model's lock.** The row, 2 KB, is copied out under it. 256 exponentials take about 5 µs, near what a decode
+  step of a small model takes, and other replies would wait for them.
+- **Each reply has its own generator,** splitmix64 from eight random bytes of the system's. tyche's has one state for the process, which
+  replies on several threads would write at once.
+- **A reply cannot be asked for again by a seed.** OpenAI's `seed` is not carried to any provider; when it is, this generator is
+  where it goes.

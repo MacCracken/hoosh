@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "2.13.4";
+var HOOSH_VERSION = "2.14.0";
 
 # ================================================================
 # Error types
@@ -221,6 +221,8 @@ enum GenFix {
     GEN_FIX_TOOLS_OFF = 4;   # reasoning is off for the tools' sake (effort "none")
     GEN_FIX_NO_NONE   = 8;   # the model refused "none"
     GEN_FIX_NO_THINK  = 16;  # an Anthropic-shaped server refused a thinking block with no signature (2.13.4)
+    GEN_FIX_THINKLESS = 32;  # Ollama says that the model does not think (2.14.0)
+    GEN_FIX_THINK_ON  = 64;  # Ollama takes `think` for the model as true or false, and no level (2.14.0)
 }
 
 enum GenCache {

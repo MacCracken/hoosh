@@ -41,6 +41,10 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **Incremental decode**: tentib's `docs/architecture/002-incremental-decode.md`, why a cached step is the same bits as
   the full forward's last row and why the cache stops at T. hoosh shares the one cache between interleaved replies
   ([ADR 014](decisions/014-in-process-ternary-inference.md)'s 2.11.1 update).
+- **Sampling** (2.14.0): softmax at a temperature, and the nucleus (`top_p`) of Ari Holtzman et al., "The Curious Case of
+  Neural Text Degeneration", ICLR 2020, arXiv:1904.09751: the smallest set of the likeliest tokens whose probability is at least
+  `top_p`. The random numbers are splitmix64: Guy Steele, Doug Lea, Christine Flood, "Fast Splittable Pseudorandom Number
+  Generators", OOPSLA 2014.
 - **UTF-8**: The Unicode Standard, Version 15.0, §3.9, Table 3-7 ("Well-Formed UTF-8 Byte Sequences"), for the byte
   ranges a character's second byte may take (E0 A0–BF, ED 80–9F, F0 90–BF, F4 80–8F, else 80–BF); and §3.9's "U+FFFD
   Substitution of Maximal Subparts", the practice hoosh follows: each maximal subpart of an ill-formed sequence becomes
@@ -95,6 +99,16 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **Gemini**, `generative_service.proto` (read 2026-12-22): `promptFeedback.blockReason` is set when the prompt was blocked, and
   then there are no candidates.
   <https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/generative_service.proto>
+
+## Thinking on Ollama — `src/lib/provider.cyr`, `src/lib/catalog.cyr`
+
+- **Ollama**, *Thinking* and *OpenAI compatibility* (read 2026-12-22): `think` is `true`, `false` or one of the model's
+  `thinking.values`, which `/api/show` lists with its default. <https://docs.ollama.com/capabilities/thinking>
+- **What each version does**, from its source at the tags 0.8 to 0.40 (`api/types.go`, `server/routes.go`, `openai/openai.go`,
+  `types/model/thinking.go`). None was run:
+  - `think` came with 0.9, as `true` or `false`. Levels came with 0.11, to 0.17 for gpt-oss only, and `max` with 0.22.
+  - `/api/show` has `thinking.values` since 0.35. A model that has them takes an unknown name as its default; the others refuse it.
+  - A model that thinks does so unasked at 0.12.6 and later. One that does not think refuses `true` and any level in every version, and takes `false`.
 
 ## A conversation sent back — `src/lib/turns.cyr`, `src/lib/gemini.cyr`, `src/lib/images.cyr`
 

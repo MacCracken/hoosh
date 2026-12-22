@@ -132,7 +132,8 @@ fn _effort_goes(route, model, gen) {
 
 # 2.8.0: what an OpenAI-compatible route's body adds for this model (catalog.cyr): the client's reasoning_effort
 # when the model takes it, and stream_options.include_usage on an OpenAI / DeepSeek stream. Never on Ollama's
-# native /api/chat, which takes neither; its OpenAI-shaped endpoint takes both, and a remote stream is asked there.
+# native /api/chat, which takes neither (its `think` is _sb_add_ollama_think's); its OpenAI-shaped endpoint takes both,
+# and a remote stream is asked there.
 fn _sb_add_openai_extras(sb, route, model, gen, stream) {
     var prov = route_provider(route);
     if (prov == PROV_OLLAMA && (stream == 0 || route_is_remote(route) == 0)) { return 0; }
@@ -140,7 +141,13 @@ fn _sb_add_openai_extras(sb, route, model, gen, stream) {
     if (stream == 1) {
         if (prov == PROV_OPENAI || prov == PROV_DEEPSEEK || prov == PROV_OLLAMA) { usage = 1; }
     }
-    catalog_add_openai_extras(sb, gen_effort_name(gen), _effort_goes(route, model, gen), usage);
+    var word = gen_effort_name(gen);
+    var goes = _effort_goes(route, model, gen);
+    if (prov == PROV_OLLAMA) {
+        word = _ollama_effort_word(route, model, gen);
+        goes = word != 0;
+    }
+    catalog_add_openai_extras(sb, word, goes, usage);
     # 2.13.0: OpenRouter takes the client's cache_control as it is, for the providers behind it that need asking. OpenAI
     # and the rest cache by themselves, and are not sent a field they do not know.
     if (prov == PROV_OPENROUTER && gen_cache(gen) != GEN_CACHE_OFF) {
@@ -217,6 +224,7 @@ fn _openai_reasoning_off(model, gen) {
 # OpenAI's streams have none of it.
 fn model_thinks_unseen(prov, model, gen, st) {
     if (prov == PROV_ANTHROPIC) { return load64(st + OC_THINKS); }
+    if (prov == PROV_OLLAMA) { return 0; }                   # 2.14.0: it sends all of it, whatever [[models]] says
     var word = gen_effort_name(gen);
     if (word != 0 && streq(word, "none") == 1) { return 0; }
     return catalog_reasoning_ok(provider_name(prov), model);
@@ -226,7 +234,7 @@ fn model_thinks_unseen(prov, model, gen, st) {
 # It is left out or trimmed, so the request is answered, and the log says so once per model: a client that sends a
 # temperature sends it on every chat. What was said is kept as a hash in a fixed table, because a model's name is the
 # client's to choose: past SAMPLING_TAB_MAX of them nothing more is said. A second table has what was refused
-# (_sampling_refused, _thinking_goes), which is asked again once it is full.
+# (_sampling_refused, _thinking_goes, _ollama_learned), which is asked again once it is full.
 var SAMPLING_TAB_MAX = 64;
 var _sampling_said[64];
 var _sampling_no[64];
@@ -439,14 +447,105 @@ fn _thinking_refused(route, model, gen, m) {
     return 1;
 }
 
+# ── a client's reasoning_effort on Ollama (2.14.0) ──
+# Ollama's field is `think`: true, false, or a level by the name the model has for it. Through 2.13.4 a client's effort
+# was dropped there. What a model takes is in the catalog (/api/show, _cat_ollama_thinking). By version, from Ollama's
+# source (docs/sources.md): before 0.9 it has no such field and ignores it; before 0.11 it takes no level, and for some
+# versions after it one only for gpt-oss; `max` came with 0.22, and an unknown level is refused, except where the model
+# has names of its own, since 0.35. A level for a model that does not think is refused by all of them.
+
+fn _ollama_key(route, model, what) {
+    return (hash_str(route_base_url(route)) * 31 + hash_str(model)) * 31 + hash_str(what);
+}
+
+fn _ollama_learned(route, model, gen, bit, what) {
+    if (gen_has_fix(gen, bit) == 1) { return 1; }
+    return _sampling_tab_has(&_sampling_no, _ollama_key(route, model, what));
+}
+
+# What the client's effort is to this model: "none", "true", or a level it takes; 0 when nothing is sent, which leaves
+# it to the model. The operator's [[models]] reasoning wins over what Ollama says of a model.
+fn ollama_effort(route, model, gen) {
+    var word = gen_effort_name(gen);
+    if (word == 0) { return 0; }
+    var says = _model_reasons(model);
+    if (says == 0) { return 0; }
+    if (streq(word, "none") == 1) { return word; }           # no model refuses that, and one that can not think less
+    if (_ollama_learned(route, model, gen, GEN_FIX_THINKLESS, "thinkless") == 1) { return 0; }
+    var mask = 0 - 1;
+    var e = catalog_find_tag(PROV_OLLAMA, route_base_url(route), model);
+    if (e != 0) {
+        mask = cat_e_effort(e);
+        if (cat_e_think(e) == 0 && says < 0) {
+            _sampling_note(model, "does not think, says Ollama: a client's reasoning_effort is left out");
+            return 0;
+        }
+    }
+    if (mask == 0 || _ollama_learned(route, model, gen, GEN_FIX_THINK_ON, "think on") == 1) { return "true"; }
+    var level = gen_effort(gen);
+    if (mask < 0) {                                          # the three that every version with levels has
+        if (level > CAT_EFF_HIGH) { level = CAT_EFF_HIGH; }
+        return catalog_effort_name(level);
+    }
+    if (streq(word, "minimal") == 1 && (mask & CAT_EFF_HAS_MINIMAL) != 0) { return word; }
+    var near = catalog_effort_name(catalog_effort_clamp(mask, level));
+    if (near == 0) { return "minimal"; }                     # the only one it has
+    return near;
+}
+
+# The same as a reasoning_effort, for Ollama's OpenAI-shaped endpoint, which has no "true": `medium` is what Ollama
+# takes it for. One that takes no level there is sent nothing, and its models think unasked.
+fn _ollama_effort_word(route, model, gen) {
+    var w = ollama_effort(route, model, gen);
+    if (w == 0) { return 0; }
+    if (streq(w, "true") == 0) { return w; }
+    if (_ollama_learned(route, model, gen, GEN_FIX_THINK_ON, "think on") == 1) { return 0; }
+    return "medium";
+}
+
+fn _sb_add_ollama_think(sb, route, model, gen) {
+    var w = ollama_effort(route, model, gen);
+    if (w == 0) { return 0; }
+    str_builder_add_cstr(sb, ",\"think\":");
+    if (streq(w, "none") == 1) { str_builder_add_cstr(sb, "false"); return 1; }
+    if (streq(w, "true") == 1) { str_builder_add_cstr(sb, w); return 1; }
+    str_builder_putc(sb, 34);
+    str_builder_add_cstr(sb, w);
+    str_builder_putc(sb, 34);
+    return 1;
+}
+
+# After a 400 with the words `m`: 1 when it is over the effort, from a model the catalog has nothing of. The request
+# goes again with `true`, or with nothing, and so do the next ones.
+fn _ollama_think_refused(route, model, gen, m) {
+    var w = ollama_effort(route, model, gen);
+    if (w == 0) { return 0; }
+    if (streq(w, "none") == 1) { return 0; }
+    if (_cat_has(m, "does not support thinking") == 1) {
+        gen_add_fix(gen, GEN_FIX_THINKLESS);
+        _sampling_tab_add(&_sampling_no, _ollama_key(route, model, "thinkless"));
+        _sampling_note(model, "does not think, says Ollama: a client's reasoning_effort is left out");
+        return 1;
+    }
+    if (streq(w, "true") == 1) { return 0; }
+    # "invalid think value: ..", "think value .. is not supported for this model", "cannot unmarshal string into Go
+    # struct field ChatRequest.think of type bool"
+    if (_cat_has(m, "think value") == 0 && _cat_has(m, "ChatRequest.think") == 0) { return 0; }
+    gen_add_fix(gen, GEN_FIX_THINK_ON);
+    _sampling_tab_add(&_sampling_no, _ollama_key(route, model, "think on"));
+    _sampling_note(model, "takes no level of thinking from this Ollama: a client's reasoning_effort turns it on");
+    return 1;
+}
+
 # After a 400: when it is one of the refusals above, from a model or a server openai_shape did not know, change the
 # options to what it asks for and return 1, so the forward sends the request again (FWD_AGAIN). 0 otherwise. The
 # refusals are matched on OpenAI's own sentences, which a proxy in front of it passes on.
 fn openai_refusal_fix(route, model, gen, tools) {
     var prov = route_provider(route);
     if (gen == 0 || provider_last_error_status() != 400) { return 0; }
-    if (prov == PROV_GOOGLE || prov == PROV_OLLAMA) { return 0; }
+    if (prov == PROV_GOOGLE) { return 0; }
     var m = provider_last_error_msg();
+    if (prov == PROV_OLLAMA) { return _ollama_think_refused(route, model, gen, m); }
     if (prov == PROV_ANTHROPIC) { return _thinking_refused(route, model, gen, m); }
     if (_cat_has(m, "'max_tokens' is not supported with this model. Use 'max_completion_tokens'") == 1) {
         if (gen_has_fix(gen, GEN_FIX_MAXC) == 1) { return 0; }
@@ -535,7 +634,10 @@ fn _build_chat_body_raw_x(a, model, messages_raw, messages_len, tools_raw, tools
         if (ollama == 0) { _sb_add_tool_choice(sb, gen); }
     }
     _sb_add_sampling(sb, gen, ollama);
-    if (route != 0) { _sb_add_openai_extras(sb, route, model, gen, stream); }
+    if (route != 0) {
+        if (ollama == 1) { _sb_add_ollama_think(sb, route, model, gen); }
+        _sb_add_openai_extras(sb, route, model, gen, stream);
+    }
     str_builder_add_cstr(sb, "}");
     return sb_cstr(sb);
 }

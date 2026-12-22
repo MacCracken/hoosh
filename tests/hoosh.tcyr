@@ -7297,6 +7297,339 @@ fn _t2134_stream_refused(lfd, port) {
     return 0;
 }
 
+# ── 2.14.0 ──
+
+# What an Ollama entry says after /api/show answered `body`: think * 1000 + effort, or -1 when it could not be read.
+fn _t2140_show(body) {
+    var e = catalog_entry_new("m", CATSRC_LIVE);
+    var b = _t_copy(body);
+    if (catalog_parse_ollama_show(default_alloc(), b, strlen(b), e) == 0) { return 0 - 1; }
+    return cat_e_think(e) * 1000 + cat_e_effort(e);
+}
+
+fn _t2140_ollama_show() {
+    test_group("what an Ollama model's thinking takes (2.14.0)");
+    var c = "{\"capabilities\":[\"completion\",\"thinking\"]";
+    assert_eq(_t2140_show(_t_cat(c, "}")), 8000 - 1, "show: it thinks, and an older Ollama does not say how");
+    assert_eq(_t2140_show("{\"capabilities\":[\"completion\"]}"), 0, "show: it does not think");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":[false],\"default\":false}}")), 0, "show: [false] is one that does not");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":[false,true],\"default\":true}}")), 12000, "show: on and off, and no levels");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":[true],\"default\":true}}")), 8000, "show: always on");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":[\"low\",\"medium\",\"high\"],\"default\":\"medium\"}}")), 8007, "show: gpt-oss");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":[false,\"none\",\"minimal\",\"low\",\"xhigh\",\"ultra\",\"max\"]}}")), 12000 + 32 + 1 + 8 + 16, "show: names that are efforts, and not the others");
+    assert_eq(_t2140_show(_t_cat(c, ",\"thinking\":{\"values\":\"low\"}}")), 8000 - 1, "show: what is not a list says nothing");
+
+    var e = catalog_entry_new("m", CATSRC_LIVE);
+    _cat_ollama_thinking(e, 1, 0);
+    var sb = str_builder_new();
+    _cat_add_caps(sb, e);
+    assert_streq(sb_cstr(sb), ",\"capabilities\":{\"thinking\":[\"on\"]}", "listed: it thinks");
+    var b = _t_copy(_t_cat(c, ",\"thinking\":{\"values\":[false,\"minimal\",\"low\",\"high\"],\"default\":\"high\"}}"));
+    catalog_parse_ollama_show(default_alloc(), b, strlen(b), e);
+    sb = str_builder_new();
+    _cat_add_caps(sb, e);
+    assert_streq(sb_cstr(sb), ",\"capabilities\":{\"vision\":false,\"tools\":false,\"thinking\":[\"on\",\"off\"],\"effort\":[\"minimal\",\"low\",\"high\"]}",
+      "listed: with what it takes");
+    return 0;
+}
+
+# An Ollama tag with this thinking and these efforts, put in `es`.
+fn _t2140_tag(es, id, think, effort) {
+    var e = catalog_entry_new(id, CATSRC_LIVE);
+    store64(e + CAT_E_THINK, think);
+    store64(e + CAT_E_EFFORT, effort);
+    vec_push(es, e);
+    return e;
+}
+
+# Options with the client's effort `word`, as the handler reads it.
+fn _t2140_gen(word) {
+    var b = _t_cat(_t_cat("{\"reasoning_effort\":\"", word), "\"}");
+    var w[8];
+    var level = catalog_req_effort(b, strlen(b), &w);
+    var g = genopts_new(level, 100, GEN_UNSET, GEN_UNSET);
+    gen_set_effort_name(g, load64(&w));
+    return g;
+}
+
+# The body for `model` with this effort ("" for none), from "think" on: what follows the messages and the options.
+fn _t2140_sent(rt, model, word, native) {
+    var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var g = _t2140_gen(word);
+    var b = _build_chat_body_raw_x(default_alloc(), model, m, strlen(m), 0, 0, g, native, rt, 1);
+    if (native == 0) { return b + _t_find(b, "\"max_tokens\":100") + 16; }
+    return b + _t_find(b, "\"num_predict\":100}") + 18;
+}
+
+fn _t2140_ollama_effort() {
+    test_group("a client's reasoning_effort on Ollama (2.14.0)");
+    var base = "http://127.0.0.1:11434";
+    var rt = route_new(PROV_OLLAMA, 1, base);
+    var es = vec_new();
+    _t2140_tag(es, "onoff:latest", 12, 0);
+    _t2140_tag(es, "oss:20b", 8, 7);
+    _t2140_tag(es, "gaps:latest", 12, 32 + 1 + 4 + 16);
+    _t2140_tag(es, "tiny:latest", 12, 32);
+    _t2140_tag(es, "old:latest", 8, 0 - 1);
+    _t2140_tag(es, "plain:latest", 0, 0);
+    _t2140_tag(es, "host:5000/me/far:latest", 12, 0);
+    _t2140_tag(es, "bare:latest", 0 - 1, 0 - 1);
+    var r = catalog_record_new(PROV_OLLAMA, base);
+    store64(r + CAT_R_ENTRIES, es);
+    var snap = vec_new();
+    vec_push(snap, r);
+    catalog_publish(snap);
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, "oss:20b") != 0, 1, "tag: as it is listed");
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, "onoff") != 0, 1, "tag: without its :latest");
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, "oss"), 0, "tag: another tag is another model");
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, "onoff:8b"), 0, "tag: and one with a tag gets no second");
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, "host:5000/me/far") != 0, 1, "tag: a registry's port is no tag");
+    assert_eq(catalog_find_tag(PROV_OLLAMA, base, 0) + catalog_find_tag(PROV_OLLAMA, "http://other", "onoff"), 0, "tag: none");
+
+    assert_streq(_t2140_sent(rt, "onoff", "", 1), "}", "sent: nothing for a client that asks for nothing");
+    assert_streq(_t2140_sent(rt, "onoff", "high", 1), ",\"think\":true}", "sent: on, to a model with no levels");
+    assert_streq(_t2140_sent(rt, "onoff", "none", 1), ",\"think\":false}", "sent: off");
+    assert_streq(_t2140_sent(rt, "oss:20b", "low", 1), ",\"think\":\"low\"}", "sent: the level");
+    assert_streq(_t2140_sent(rt, "oss:20b", "max", 1), ",\"think\":\"high\"}", "sent: the most it takes");
+    assert_streq(_t2140_sent(rt, "oss:20b", "minimal", 1), ",\"think\":\"low\"}", "sent: the least it takes");
+    assert_streq(_t2140_sent(rt, "gaps", "minimal", 1), ",\"think\":\"minimal\"}", "sent: a minimal of its own");
+    assert_streq(_t2140_sent(rt, "gaps", "medium", 1), ",\"think\":\"low\"}", "sent: the next one down");
+    assert_streq(_t2140_sent(rt, "gaps", "max", 1), ",\"think\":\"max\"}", "sent: max");
+    assert_streq(_t2140_sent(rt, "tiny", "high", 1), ",\"think\":\"minimal\"}", "sent: the one it has");
+    assert_streq(_t2140_sent(rt, "old", "medium", 1), ",\"think\":\"medium\"}", "sent: a level, where Ollama does not say which");
+    assert_streq(_t2140_sent(rt, "old", "xhigh", 1), ",\"think\":\"high\"}", "sent: ...of the three every version knows");
+    assert_streq(_t2140_sent(rt, "bare", "max", 1), ",\"think\":\"high\"}", "sent: and to a tag nothing is known of");
+    assert_streq(_t2140_sent(rt, "unlisted", "max", 1), ",\"think\":\"high\"}", "sent: or one not listed");
+    assert_streq(_t2140_sent(rt, "plain", "high", 1), "}", "sent: nothing to a model that does not think");
+    assert_streq(_t2140_sent(rt, "plain", "none", 1), ",\"think\":false}", "sent: off is no harm to it");
+
+    # the OpenAI-shaped endpoint, which a stream over https is asked at
+    var far = route_new(PROV_OLLAMA, 1, "https://ollama.example");
+    store64(r + CAT_R_BASE, "https://ollama.example");
+    var tail = ",\"stream_options\":{\"include_usage\":true}}";
+    assert_streq(_t2140_sent(far, "oss:20b", "max", 0), _t_cat(",\"reasoning_effort\":\"high\"", tail), "https: the level");
+    assert_streq(_t2140_sent(far, "onoff", "low", 0), _t_cat(",\"reasoning_effort\":\"medium\"", tail), "https: on");
+    assert_streq(_t2140_sent(far, "onoff", "none", 0), _t_cat(",\"reasoning_effort\":\"none\"", tail), "https: off");
+    assert_streq(_t2140_sent(far, "plain", "low", 0), tail, "https: nothing");
+    store64(r + CAT_R_BASE, base);
+
+    var hg = _t2140_gen("xhigh");
+    ollama_effort(rt, "plain", hg);
+    var u0 = alloc_used();
+    var i = 0;
+    while (i < 100) { ollama_effort(rt, "gaps", hg); ollama_effort(rt, "plain", hg); ollama_effort(rt, "unlisted", hg); i = i + 1; }
+    assert_eq(alloc_used() - u0, 0, "sent: and working it out keeps nothing on the heap");
+
+    # the operator's word
+    var cv = vec_new();
+    var no = catalog_entry_new("onoff", CATSRC_CONFIG);
+    store64(no + CAT_E_REASON, 0);
+    vec_push(cv, no);
+    var yes = catalog_entry_new("plain", CATSRC_CONFIG);
+    store64(yes + CAT_E_REASON, 1);
+    vec_push(cv, yes);
+    catalog_config_set(cv);
+    assert_streq(_t2140_sent(rt, "onoff", "high", 1), "}", "[[models]]: reasoning = false sends nothing");
+    assert_streq(_t2140_sent(rt, "plain", "high", 1), ",\"think\":true}", "[[models]]: true sends it, whatever Ollama says");
+    assert_eq(model_thinks_unseen(PROV_OLLAMA, "plain", _t2140_gen("high"), outcome_new()), 0, "[[models]]: nor is its thinking unseen");
+    catalog_config_set(0);
+    catalog_publish(0);
+    return 0;
+}
+
+# 1 when the refusal `why` of status `st` has the request sent again.
+fn _t2140_again(rt, model, g, st, why) {
+    provider_err_set(st, why, strlen(why));
+    return openai_refusal_fix(rt, model, g, 0);
+}
+
+fn _t2140_ollama_refused() {
+    test_group("what an Ollama that does not say refuses (2.14.0)");
+    catalog_publish(0);
+    var rt = route_new(PROV_OLLAMA, 1, "http://127.0.0.1:11999");
+    var other = route_new(PROV_OLLAMA, 1, "http://127.0.0.1:11998");
+    var not = "{\"error\":\"\\\"m\\\" does not support thinking\"}";
+    var g = _t2140_gen("high");
+    assert_eq(_t2140_again(rt, "m", g, 500, not), 0, "refused: only a 400 is one");
+    assert_eq(_t2140_again(rt, "m", g, 400, "{\"error\":\"\\\"m\\\" does not support tools\"}"), 0, "refused: and only over thinking");
+    assert_eq(_t2140_again(rt, "m", _t2140_gen("none"), 400, not) + _t2140_again(rt, "m", _t2140_gen(""), 400, not), 0, "refused: nothing to leave out");
+    assert_eq(_t2140_again(rt, "m", g, 400, not), 1, "refused: a model that does not think is asked again");
+    assert_eq(ollama_effort(rt, "m", g), 0, "refused: ...with nothing");
+    assert_eq(_t2140_again(rt, "m", g, 400, not), 0, "refused: ...once");
+    assert_eq(ollama_effort(rt, "m", _t2140_gen("low")), 0, "refused: nor is the next request's sent");
+    assert_streq(ollama_effort(rt, "m", _t2140_gen("none")), "none", "refused: but for off");
+    assert_streq(ollama_effort(rt, "m2", _t2140_gen("low")), "low", "refused: by that model");
+    assert_streq(ollama_effort(other, "m", _t2140_gen("low")), "low", "refused: at that address");
+    var says = vec_new();
+    vec_push(says, "{\"error\":\"think value \\\"high\\\" is not supported for this model\"}");
+    vec_push(says, "{\"error\":\"invalid think value: \\\"high\\\" (must be \\\"high\\\", \\\"medium\\\", \\\"low\\\", true, or false)\"}");
+    vec_push(says, "{\"error\":\"json: cannot unmarshal string into Go struct field ChatRequest.think of type bool\"}");
+    var i = 0;
+    while (i < 3) {
+        var name = _t_line("lv", i, "");
+        var h = _t2140_gen("high");
+        assert_eq(_t2140_again(rt, name, h, 400, vec_get(says, i)), 1, "no levels: the request goes again");
+        assert_streq(ollama_effort(rt, name, h), "true", "no levels: ...with true");
+        assert_eq(_t2140_again(rt, name, h, 400, vec_get(says, i)), 0, "no levels: ...once");
+        assert_streq(ollama_effort(rt, name, _t2140_gen("low")), "true", "no levels: as the next one does");
+        assert_eq(_ollama_effort_word(rt, name, h), 0, "no levels: and nothing goes to the OpenAI-shaped endpoint");
+        assert_eq(_t2140_again(rt, name, h, 400, not), 1, "no levels: and a model that does not think at all");
+        assert_eq(ollama_effort(rt, name, h), 0, "no levels: ...is asked with nothing");
+        i = i + 1;
+    }
+    provider_err_reset();
+    return 0;
+}
+
+# How often each of V tokens is picked over n draws spread evenly over [0, 1), as a number with a digit pair each, from
+# logits that are the logarithms of `w` (V integers of 1..9, one digit each, most significant first).
+fn _t2140_spread(w, V, temp, topp, n) {
+    var row = alloc(V * 16);
+    var got = alloc(V * 8);
+    var i = 0;
+    while (i < V) { store64(got + i * 8, 0); i = i + 1; }
+    var d = 0;
+    while (d < n) {
+        i = 0;
+        while (i < V) { store64(row + i * 8, f64_ln(f64_from(load8(w + i) - 48))); i = i + 1; }
+        var u = f64_div(f64_add(f64_from(d), f64_div(f64_from(1), f64_from(2))), f64_from(n));
+        var k = tnt_pick(row, row + V * 8, V, f64_div(f64_from(temp), f64_from(1000)), f64_div(f64_from(topp), f64_from(1000)), u);
+        store64(got + k * 8, load64(got + k * 8) + 1);
+        d = d + 1;
+    }
+    var out = 0;
+    i = 0;
+    while (i < V) { out = out * 100 + load64(got + i * 8); i = i + 1; }
+    return out;
+}
+
+fn _t2140_pick() {
+    test_group("tentib_local: a token drawn by its probability (2.14.0)");
+    # draws spread evenly over [0, 1) give each token its exact share
+    assert_eq(_t2140_spread("4211", 4, 1000, 1000, 8), 4020101, "pick: 4:2:1:1 at temperature 1");
+    assert_eq(_t2140_spread("1214", 4, 1000, 1000, 8), 1020104, "pick: whatever the order");
+    assert_eq(_t2140_spread("2111", 4, 500, 1000, 7), 4010101, "pick: at 0.5 the weights are squared");
+    assert_eq(_t2140_spread("4111", 4, 2000, 1000, 5), 2010101, "pick: at 2 they are rooted");
+    assert_eq(_t2140_spread("4211", 4, 10, 1000, 50), 50000000, "pick: near 0 it is the likeliest");
+    assert_eq(_t2140_spread("4211", 4, 1000, 500, 60), 60000000, "top_p: 0.5 is the first token's own half");
+    assert_eq(_t2140_spread("4211", 4, 1000, 510, 60), 40200000, "top_p: past it, the second is in with all of its share");
+    assert_eq(_t2140_spread("1142", 4, 1000, 750, 60), 4020, "top_p: up to 0.75 those two");
+    assert_eq(_t2140_spread("1142", 4, 1000, 760, 70), 10004020, "top_p: of two as likely the first is in first");
+    assert_eq(_t2140_spread("4211", 4, 1000, 990, 80), 40201010, "top_p: 0.99 has all four");
+    assert_eq(_t2140_spread("4211", 4, 500, 700, 60), 60000000, "top_p: is of the weights at the temperature");
+    assert_eq(_t2140_spread("1", 1, 1000, 900, 9), 9, "pick: a vocabulary of one");
+
+    # 256 tokens with weights in no order: the heap keeps what a full sort would
+    var V = 256;
+    var row = alloc(V * 16);
+    var w = alloc(V * 8);
+    var st[8];
+    store64(&st, 7);
+    var bad = 0;
+    var round = 0;
+    while (round < 40) {
+        var i = 0;
+        while (i < V) { store64(w + i * 8, f64_mul(_tnt_uniform(&st), f64_from(4))); i = i + 1; }
+        var tp = f64_div(f64_from(100 + round * 20), f64_from(1000));
+        # the nucleus by its definition: a token is in it when the weight of all ahead of it is below top_p of the sum
+        var sum = 0;
+        i = 0;
+        while (i < V) { sum = f64_add(sum, f64_exp(load64(w + i * 8))); i = i + 1; }
+        var d = 0;
+        while (d < 16) {
+            memcpy(row, w, V * 8);
+            var k = tnt_pick(row, row + V * 8, V, f64_from(1), tp, _tnt_uniform(&st));
+            var ahead = 0;
+            i = 0;
+            while (i < V) {
+                var wi = load64(w + i * 8);
+                if (f64_gt(wi, load64(w + k * 8)) == 1) { ahead = f64_add(ahead, f64_exp(wi)); }
+                i = i + 1;
+            }
+            if (f64_lt(ahead, f64_mul(tp, sum)) == 0) { bad = bad + 1; }
+            d = d + 1;
+        }
+        round = round + 1;
+    }
+    assert_eq(bad, 0, "top_p: 640 draws from 256 tokens are all in the nucleus");
+
+    # the generator: splitmix64's own first numbers from 0, and [0, 1)
+    store64(&st, 0);
+    var first = f64_mul(f64_from(0xE220A8397B1DCDAF >> 11), TNT_ULP53());
+    var second = f64_mul(f64_from(0x6E789E6AA1B965F4 >> 11), TNT_ULP53());
+    assert_eq(_tnt_uniform(&st) == first && _tnt_uniform(&st) == second, 1, "random: splitmix64");
+    var out = 0;
+    var n = 0;
+    var mean = 0;
+    while (n < 20000) {
+        var x = _tnt_uniform(&st);
+        if (f64_lt(x, 0) == 1 || f64_lt(x, f64_from(1)) == 0) { out = out + 1; }
+        mean = f64_add(mean, x);
+        n = n + 1;
+    }
+    assert_eq(out, 0, "random: in [0, 1)");
+    var pct = f64_to(f64_div(mean, f64_from(200)));
+    assert_eq(pct >= 49 && pct <= 50, 1, "random: around a half");
+    return 0;
+}
+
+# The text of `n` steps of a generation with these options, its random numbers from `seed` (0: its own).
+fn _t2140_text(gen, seed, n) {
+    var g = tnt_gen_begin(req_arena(), "the", 3);
+    tnt_gen_sampling(req_arena(), g, gen);
+    if (seed != 0) { store64(g + TNT_G_RNG(), seed); }
+    var out = alloc(n + 1);
+    var i = 0;
+    while (i < n) { store8(out + i, tnt_gen_step(g)); i = i + 1; }
+    store8(out + n, 0);
+    return out;
+}
+
+fn _t2140_tentib_sampling() {
+    test_group("tentib_local: temperature and top_p (2.14.0)");
+    var path = _t_line("/tmp/hoosh-tcyr-", sys_getpid(), "-s.tpk");
+    assert_eq(_t211_write_model(path, "the gateway serves ternary", 16, 32, 60, 1) > 0, 1, "sampling: wrote a model, half trained");
+    assert_eq(tnt_load(path), 0, "sampling: it loads");
+    var none = GEN_UNSET;
+    var greedy = _t2140_text(genopts_new(0, 0, none, none), 0, 40);
+    assert_streq(_t2140_text(genopts_new(0, 0, 0, none), 5, 40), greedy, "sampling: a temperature of 0 is greedy");
+    assert_streq(_t2140_text(genopts_new(0, 0, 0, 900), 5, 40), greedy, "sampling: with a top_p too");
+    assert_streq(_t2140_text(genopts_new(0, 0, 2000, 0), 5, 40), greedy, "sampling: a top_p of 0 is greedy");
+    assert_streq(_t2140_text(genopts_new(0, 0, none, 1000), 5, 40), greedy, "sampling: a top_p of 1 alone asks for nothing");
+    assert_streq(_t2140_text(genopts_new(0, 0, 1, none), 5, 40), greedy, "sampling: a temperature near 0 comes to the same");
+    var hot = _t2140_text(genopts_new(0, 0, 1500, none), 5, 40);
+    assert_eq(memeq(hot, greedy, 40), 0, "sampling: a high temperature does not, past the slide too");
+    assert_eq(memeq(_t2140_text(genopts_new(0, 0, 1500, none), 5, 40), hot, 40), 1, "sampling: the same random numbers, the same text");
+    assert_eq(memeq(_t2140_text(genopts_new(0, 0, 1500, none), 6, 40), hot, 40), 0, "sampling: others, another");
+    assert_eq(memeq(_t2140_text(genopts_new(0, 0, 2000, none), 0, 40), _t2140_text(genopts_new(0, 0, 2000, none), 0, 40), 40), 0, "sampling: and each reply has its own");
+    assert_eq(memeq(_t2140_text(genopts_new(0, 0, none, 950), 5, 40), _t2140_text(genopts_new(0, 0, 1000, 950), 5, 40), 40), 1, "sampling: a top_p alone is at temperature 1");
+    assert_streq(_t2140_text(genopts_new(0, 0, none, none), 0, 40), greedy, "sampling: and a greedy reply after them is as before");
+
+    # through the provider, buffered and streamed, keeping nothing on the heap
+    var route = route_new(PROV_TENTIB, 1, path);
+    var msgs = "[{\"role\":\"user\",\"content\":\"the\"}]";
+    var g = genopts_new(0, 22, 2000, 950);
+    var dn = sys_open("/dev/null", 1, 0);
+    var oc = outcome_new();
+    req_arena_begin();
+    var first = _t_copy(load64(tnt_forward(route, "m", 0, msgs, strlen(msgs), g)));
+    tnt_stream(dn, "m", msgs, strlen(msgs), g, oc);
+    var u0 = alloc_used();
+    var same = 0;
+    var i = 0;
+    while (i < 100) {
+        req_arena_begin();
+        if (streq(load64(tnt_forward(route, "m", 0, msgs, strlen(msgs), g)), first) == 1) { same = same + 1; }
+        tnt_stream(dn, "m", msgs, strlen(msgs), g, oc);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - u0, 0, "sampling: 100 replies and 100 streams keep nothing on the heap");
+    assert_eq(same < 100, 1, "sampling: and are not all the same");
+    sys_close(dn);
+    sys_unlink(path);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     signal_ignore(13);         # as cmd_serve does: a client that has gone is a failed write, not the end of the process
@@ -12002,6 +12335,12 @@ fn main() {
     _t2134_local_shapes();
     _t2134_stream_asked();
     _t2134_http_key();
+
+    _t2140_ollama_show();
+    _t2140_ollama_effort();
+    _t2140_ollama_refused();
+    _t2140_pick();
+    _t2140_tentib_sampling();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

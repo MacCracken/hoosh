@@ -8,7 +8,10 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.13.3 (cyrius 6.7.24). `/v1/cost/recommend` ranks every model the gateway offers
+**Current**: v2.14.0 (cyrius 6.7.24). A client's `reasoning_effort` reaches Ollama as the model takes it
+([ADR 012](../decisions/012-live-model-catalog.md#addendum-2140-what-an-ollama-models-thinking-takes)), and a tentib route applies
+`temperature` and `top_p` ([ADR 014](../decisions/014-in-process-ternary-inference.md#update-2140-temperature-and-top_p)).
+`/v1/cost/recommend` ranks every model the gateway offers
 ([ADR 012](../decisions/012-live-model-catalog.md#addendum-2133-recommending-from-the-catalog)), and the pool is as large as the
 operator says ([ADR 011](../decisions/011-multithreaded-accept-loop.md#update-2133-as-many-workers-as-the-operator-says)).
 A client that left is seen while a provider is silent
@@ -23,7 +26,7 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: 2.14.x, requests for current models.
+**Next**: the rest of 2.14.x, an OpenAI Responses API path.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
 - **2.14.x and 2.15.x minors** each take one theme: they add features or change answers, compatibly. They go in order,
@@ -36,9 +39,6 @@ The bands are a plan, not a promise. Every item was checked against the code and
 
 ## 2.14.x — requests for current models
 
-- **Thinking on Ollama.** `reasoning_effort` reaches Claude, OpenAI-compatible reasoning models and, since 2.13.2, Gemini.
-  Ollama's `think` is not mapped, so it cannot be asked for; what Ollama thinks unasked does reach the client. This is the
-  smallest of the three; start here.
 - **An OpenAI Responses API path.** It is the only way to have tools and reasoning together on a current OpenAI model.
   - **Seen on the real API, 2026-12-20.** `/v1/chat/completions` answers "Function tools with reasoning_effort are not
     supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort
@@ -46,9 +46,8 @@ The bands are a plan, not a promise. Every item was checked against the code and
   - **What 2.12.5 does meanwhile:** it turns reasoning off for a request with tools, so an agent on gpt-5.4 to 6.1-terra
     works without it. gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra cannot turn it off, so tools are refused.
   - The `-pro` and `-codex` models answer 404 on `/v1/chat/completions`, and the live catalog offers them.
-  - Translate such a request into the Responses shape and back, streamed as well. This is the largest of the three.
-- **Sampling on a tentib route.** `temperature` and `top_p` are ignored there (greedy only). tentib leaves the logits
-  in `ki_logits`, so hoosh can sample from them itself.
+  - Translate such a request into the Responses shape and back, streamed as well. It is what is left of the band: thinking on
+    Ollama and sampling on a tentib route shipped in 2.14.0.
 
 ---
 

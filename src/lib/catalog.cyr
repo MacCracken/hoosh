@@ -42,11 +42,13 @@ enum CatSource {
     CATSRC_CONFIG  = 2;
 }
 
-# Thinking modes a model accepts (a bitmask; -1 = not known). Anthropic declares each one per model.
+# Thinking modes a model accepts (a bitmask; -1 = not known). Anthropic declares each one per model, and Ollama says
+# whether a model thinks, and whether that can be turned off (2.14.0).
 enum CatThink {
     CAT_THINK_ADAPTIVE = 1;  # {"type":"adaptive"} + output_config.effort (Claude 4.6 and later)
     CAT_THINK_ENABLED  = 2;  # {"type":"enabled","budget_tokens":N} (Claude 4.5 and earlier)
-    CAT_THINK_DISABLE  = 4;  # {"type":"disabled"} is accepted
+    CAT_THINK_DISABLE  = 4;  # {"type":"disabled"} is accepted; on Ollama "think":false
+    CAT_THINK_ON       = 8;  # Ollama: the model thinks, and "think":true asks for it
 }
 
 # Effort levels. The LEVEL is what a request asks for (1..5); the MASK is what a model accepts, bit (level - 1).
@@ -58,6 +60,9 @@ enum CatEffort {
     CAT_EFF_XHIGH  = 4;
     CAT_EFF_MAX    = 5;
 }
+
+# In the mask only (2.14.0): an Ollama model that has a `minimal` of its own, below `low`.
+const CAT_EFF_HAS_MINIMAL = 32;
 
 # Entry record. Unknown numbers are -1, unknown strings 0.
 enum CatEntryField {
@@ -557,7 +562,65 @@ fn catalog_parse_ollama_show(a, body, len, e) {
     else { store64(e + CAT_E_KIND, CAT_KIND_OTHER); }
     store64(e + CAT_E_TOOLS, _cat_arr_has(caps, "tools"));
     store64(e + CAT_E_VISION, _cat_arr_has(caps, "vision"));
+    _cat_ollama_thinking(e, _cat_arr_has(caps, "thinking"), bayan_json_v_obj_get_by_cstr(v, "thinking"));
     return 1;
+}
+
+# What an Ollama model's thinking takes (2.14.0). `thinks` = its capabilities name it. `th` is what /api/show has on it
+# since 0.35: {"values":[false,"low","high"],"default":"high"}, each value one that `think` can have, `false` that it
+# can be turned off. The names are the model's own, and those that are not a reasoning_effort are left out. An older
+# Ollama, or a model with a template of its own, has no `thinking`: then the efforts stay unknown.
+fn _cat_ollama_thinking(e, thinks, th) {
+    var vals = bayan_json_v_obj_get_by_cstr(th, "values");
+    if (bayan_json_v_is_arr(vals) == 0) {
+        store64(e + CAT_E_THINK, thinks * CAT_THINK_ON);
+        if (thinks == 0) { store64(e + CAT_E_EFFORT, 0); }
+        return 0;
+    }
+    var think = 0;
+    var mask = 0;
+    var n = bayan_json_v_arr_len(vals);
+    var i = 0;
+    while (i < n) {
+        var x = bayan_json_v_arr_get(vals, i);
+        if (bayan_json_v_is_bool(x) == 1 && bayan_json_v_bool(x) == 0) {
+            think = think | CAT_THINK_DISABLE;
+        } else {
+            think = think | CAT_THINK_ON;
+        }
+        i = i + 1;
+    }
+    if (think == CAT_THINK_DISABLE) { think = 0; }           # [false]: it does not think
+    if (_cat_arr_has(vals, "minimal") == 1) { mask = CAT_EFF_HAS_MINIMAL; }
+    var l = 1;
+    while (l <= 5) {
+        if (_cat_arr_has(vals, catalog_effort_name(l)) == 1) { mask = mask | (1 << (l - 1)); }
+        l = l + 1;
+    }
+    store64(e + CAT_E_THINK, think);
+    store64(e + CAT_E_EFFORT, mask);
+    return 1;
+}
+
+# catalog_find_on for an Ollama route (2.14.0): Ollama lists `qwen3:latest` and is asked for `qwen3`.
+fn catalog_find_tag(prov, base_url, model) {
+    var r = catalog_record_find(_cat_snap, prov, base_url);
+    if (r == 0 || model == 0) { return 0; }
+    var e = catalog_record_entry(r, model);
+    if (e != 0) { return e; }
+    var n = strlen(model);
+    if (n > 240) { return 0; }
+    var i = n;
+    while (i > 0 && load8(model + i - 1) != 47) {            # past the last '/': a registry's port is no tag
+        if (load8(model + i - 1) == 58) { return 0; }
+        i = i - 1;
+    }
+    var hdr[SB_HDR];
+    var buf[256];
+    var sb = sb_on(&hdr, &buf, 256);
+    str_builder_add_cstr(sb, model);
+    str_builder_add_cstr(sb, ":latest");
+    return catalog_record_entry(r, sb_cstr(sb));
 }
 
 # ── per-route records and the published snapshot ──
@@ -1383,6 +1446,10 @@ fn _cat_add_caps(sb, e) {
             str_builder_add_cstr(sb, "\"budget\"");
             tf = 0;
         }
+        if ((think & CAT_THINK_ON) != 0) {                   # 2.14.0: Ollama's
+            str_builder_add_cstr(sb, "\"on\"");
+            if ((think & CAT_THINK_DISABLE) != 0) { str_builder_add_cstr(sb, ",\"off\""); }
+        }
         str_builder_add_cstr(sb, "]");
         first = 0;
     }
@@ -1390,6 +1457,7 @@ fn _cat_add_caps(sb, e) {
         if (first == 0) { str_builder_add_cstr(sb, ","); }
         str_builder_add_cstr(sb, "\"effort\":[");
         var ef = 1;
+        if ((eff & CAT_EFF_HAS_MINIMAL) != 0) { str_builder_add_cstr(sb, "\"minimal\""); ef = 0; }
         var l = 1;
         while (l <= 5) {
             if ((eff & (1 << (l - 1))) != 0) {
