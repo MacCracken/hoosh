@@ -63,7 +63,13 @@ The aarch64 and AGNOS builds were not run.
 
 ### Benchmarks
 
-@BENCH@
+70 rows, none of them new. Against 2.15.2's, run in turn nine times, the median of the other 69 is unchanged and 61 are within 3%.
+**`rate_limit_check`** takes 46 ns (5): it is the limiter's new lock, taken and released once for each request to a route that has a
+`rate_limit`.
+
+Four more are over 5% slower. Their code did not change, and is at other addresses:
+- **`image_1mb_to_anthropic`,** 3.33 ms (3.11), and **`cache_get_hit`,** 52 ns (49).
+- **`estimate_tokens_per_provider`,** 5.2 ns (4.7), and **`catalog_body_held_200`,** 4.7 ns (4.3): half a nanosecond each.
 
 ## [2.15.2] — 2026-12-23
 
