@@ -638,9 +638,8 @@ fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     while (n < maxn) {
         var b = tnt_gen_step(g);
         if (b < 0) {
-            var eb = upstream_error_sse_body(a, model, 503, "tentib: the model was reloaded during the reply");
-            http_sse_event(cfd, eb, strlen(eb));
-            finish = FIN_LENGTH;
+            _sse_error_chunk(cfd, model, oc, 503, "tentib: the model was reloaded during the reply");
+            finish = FIN_ERROR;                 # 2.14.2: "length" through 2.14.1, in a chunk after the error's
             break;
         }
         if (b == 0) { finish = FIN_STOP; break; }

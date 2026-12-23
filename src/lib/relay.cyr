@@ -24,8 +24,10 @@ fn _sse_tool_chunk(cfd, model, tool_calls) {
 }
 
 # _sse_error_chunk: send the upstream-error frame built by provider_err.cyr. The BODY lives there (and
-# is unit-tested there); this is only the send, which needs a socket.
-fn _sse_error_chunk(cfd, model, status, message) {
+# is unit-tested there); this is only the send, which needs a socket. 2.14.2: `st`, the stream's outcome, remembers it,
+# so that nothing after it says that the reply is whole (_sse_stop).
+fn _sse_error_chunk(cfd, model, st, status, message) {
+    store64(st + OC_FINISH, FIN_ERROR);
     var d = upstream_error_sse_body(req_arena(), model, status, message);
     return http_sse_event(cfd, d, strlen(d));
 }
@@ -34,9 +36,14 @@ fn _sse_error_chunk(cfd, model, status, message) {
 # used to end "stop", so a reply cut at max_tokens, a call for tools and a classifier refusal all read as a clean
 # finish — and, before [DONE], the usage chunk when the client asked for one (stream_options.include_usage).
 # `usage` is 0 for none, else the chunk's Str (outcome_usage_chunk).
+#
+# 2.14.2: after an error there is no stop chunk. The error's has "error" for its finish_reason, and then came one with
+# "stop", or with "tool_calls" for a call that had broken off, to a client that goes by the last it reads.
 fn _sse_stop(cfd, model, finish, usage) {
-    var s = outcome_stop_chunk_a(req_arena(), model, finish);    # 2.10.3: the request arena, and no copy
-    http_sse_event(cfd, str_data(s), str_len(s));
+    if (finish != FIN_ERROR) {
+        var s = outcome_stop_chunk_a(req_arena(), model, finish);    # 2.10.3: the request arena, and no copy
+        http_sse_event(cfd, str_data(s), str_len(s));
+    }
     if (usage != 0) { http_sse_event(cfd, str_data(usage), str_len(usage)); }
     http_sse_done(cfd);
     return 0;
@@ -300,7 +307,7 @@ fn _responses_event(ctx, rs, data, dlen) {
     if (failed == 1) {
         var why = _pe_own_text(req_arena(), data, dlen, _json_own_value(data, dlen, reply, "error", 5), "message", 7);
         if (strlen(why) == 0) { why = "the provider reported an error mid-stream but gave no message"; }
-        _sse_error_chunk(cfd, model, 0, why);
+        _sse_error_chunk(cfd, model, st, 0, why);
         hlog_error(why);
     }
     return 0;
@@ -325,7 +332,7 @@ fn _stream_event(ctx, data, dlen, failed) {
     # streaming path as `finish_reason:"stop"` with no content and NOTHING in hoosh's log. Forward it.
     if (failed == 1) {
         var perr = _sse_error_message(data, dlen);
-        _sse_error_chunk(cfd, model, 0, perr);
+        _sse_error_chunk(cfd, model, load64(ctx + 32), 0, perr);
         hlog_error(perr);
         return 0;                                  # stop pulling: the provider is done talking
     }
@@ -371,7 +378,24 @@ fn _stream_event(ctx, data, dlen, failed) {
     if (tools < 0) { return 0; }
     if (text + tools > 0) { store64(ctx + 24, SENT_ANSWER); }
     elif (load64(&ksp + 8) > 0 && load64(ctx + 24) == SENT_NONE) { store64(ctx + 24, SENT_THOUGHT); }
+    if (outcome_finish(st) == FIN_ERROR) { return _stream_broke(cfd, model, st, data, dlen, 0); }
     return 1;
+}
+
+# The event p[0..n) ends its reply with a word for an error, and has no error beside it (2.14.2). Returns 0: nothing
+# more is to be read.
+fn _stream_broke(cfd, model, st, p, n, ollama) {
+    var fw[64];
+    var said = outcome_broke_text(req_arena(), outcome_finish_word(p, n, ollama, &fw));
+    _sse_error_chunk(cfd, model, st, 0, said);
+    hlog_error(said);
+    return 0;
+}
+
+# A stream's [DONE]. Returns `r`, what its reader answers with there.
+fn _stream_done(ctx, r) {
+    reply_end_unsaid(load64(ctx + 16), load64(ctx + 8), outcome_finish(load64(ctx + 32)));
+    return r;
 }
 
 # SSE event callback for incremental remote streaming (sandhi_http_stream contract: return nonzero to continue, 0 to
@@ -383,7 +407,7 @@ fn _remote_stream_cb(ctx, ev) {
     if (dlen == 0) { return 1; }
     # OpenAI-compat terminates the stream with a literal `[DONE]` sentinel.
     if (dlen == 6) {
-        if (memeq(data, "[DONE]", 6) == 1) { return 0; }
+        if (memeq(data, "[DONE]", 6) == 1) { return _stream_done(ctx, 0); }
     }
     return _stream_event(ctx, data, dlen, _sse_is_error_event(ev, data, dlen));
 }
@@ -460,7 +484,7 @@ fn _local_stream_line(ctx, p, n) {
     if (n < 5 || memeq(p, "data:", 5) == 0) { return LINE_NOTHING; }
     var data = _sse_value(p, 5);
     n = n - (data - p);
-    if (n >= 6 && memeq(data, "[DONE]", 6) == 1) { return LINE_LAST; }
+    if (n >= 6 && memeq(data, "[DONE]", 6) == 1) { return _stream_done(ctx, LINE_LAST); }
     if (n == 0) { return LINE_NOTHING; }
     var failed = load64(ctx + 48) == 1 || _sse_is_error_data(data, n) == 1;
     if (_stream_event(ctx, data, n, failed) == 0) { return LINE_LAST; }
@@ -486,7 +510,7 @@ fn _local_ollama_line(ctx, p, n) {
     # one.
     if (_sse_is_error_data(p, n) == 1) {
         var said = _sse_error_message(p, n);
-        _sse_error_chunk(cfd, model, 0, said);
+        _sse_error_chunk(cfd, model, st, 0, said);
         hlog_error(said);
         return LINE_LAST;
     }
@@ -496,12 +520,13 @@ fn _local_ollama_line(ctx, p, n) {
     stream_text_ollama(req_arena(), p, n, &ksp, &tsp);
     # 2.6.1: ...and its tool calls. Reading only "content" meant a locally streamed tool call was parsed off the wire
     # and then thrown away. Converted out of Ollama's native shape, exactly as the non-streaming path does.
-    var tc = _ollama_tool_calls(p, n);
+    var tc = _ollama_tool_calls(p, n, ctx + 40);
     # 2.5.11: a chunk write that fails, i.e. a client that hung up, ends the stream. Before, hoosh drained the WHOLE
     # upstream response into a closed socket: a worker and real provider tokens spent on a request that had already
     # left, and something an unauthenticated caller could do in a loop.
     if (_sse_text_chunks(cfd, model, st, &ksp, &tsp) < 0) { return LINE_LAST; }
     if (tc != 0 && _sse_tool_pass(cfd, model, tc, st) < 0) { return LINE_LAST; }
+    if (outcome_finish(st) == FIN_ERROR) { _stream_broke(cfd, model, st, p, n, 1); }
     if (last == 1) { return LINE_LAST; }
     return LINE_DATA;
 }

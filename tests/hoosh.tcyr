@@ -524,7 +524,7 @@ fn _ollc(s) {
     var n = strlen(s);
     var b = alloc(n + 1);
     memcpy(b, s, n);
-    return _ollama_tool_calls(b, n);
+    return _ollama_tool_calls(b, n, 0);
 }
 
 # Convert a cstr OpenAI-tools literal; return the converted cstr.
@@ -1329,8 +1329,8 @@ fn _t2102_error_capture() {
     assert_streq(_t2102_capture("{\"error\":{\"message\":\"a \\u003cmodel\\u003e \\u0026 caf\\u00e9 \\ud83d\\ude00\"}}"),
       "a <model> & caf\xc3\xa9 \xf0\x9f\x98\x80", "capture: every RFC 8259 escape, as Go's encoder writes them");
     assert_streq(_t2102_capture("{\"message\":\"line one\\nline two\"}"), "line one line two", "capture: still one line");
-    assert_streq(_t2102_capture("{\"error\": \"model 'x' not found\"}"), "{\"error\": \"model 'x' not found\"}",
-      "capture: no `message`: the raw body, as Ollama's refusal needs");
+    assert_streq(_t2102_capture("{\"error\": \"model 'x' not found\"}"), "model 'x' not found",
+      "capture: Ollama's refusal is a text, and that is the reason (2.14.2: through 2.14.1 the raw body)");
     assert_streq(_t2102_capture("<html lang=\"en\">"), "<html lang=\"en\">", "capture: nor from a proxy's page");
     # A message that reaches the clip inside what was an escape: 510 bytes, then \"tail\".
     var sb = str_builder_new();
@@ -6194,8 +6194,8 @@ fn _t2132_local_ends() {
     assert_eq(_sse_is_error_data(e, strlen(e)), 0, "error: null is none");
     e = "{\"message\":{\"content\":\"{\\\"error\\\":\\\"x\\\"}\"}}";
     assert_eq(_sse_is_error_data(e, strlen(e)), 0, "error: nor is one in the answer");
-    e = "{\"choices\":[{\"error\":{\"message\":\"x\"}}]}";
-    assert_eq(_sse_is_error_data(e, strlen(e)), 0, "error: nor one that is not the event's own");
+    e = "{\"choices\":[{\"delta\":{\"error\":{\"message\":\"x\"}}}]}";
+    assert_eq(_sse_is_error_data(e, strlen(e)), 0, "error: nor one that is not the event's own, or its choice's (2.14.2)");
     e = "{\"type\":\"error\",\"message\":\"x\"}";
     assert_eq(_sse_is_error_data(e, strlen(e)), 1, "error: Anthropic's type");
     e = _t_copy("{\"error\":\"no such model\"}");
@@ -7024,7 +7024,7 @@ fn _t2134_body_error() {
     assert_eq(_t2134_status("{\"error\":{\"code\":4"), 502, "status: read inside itself");
     assert_eq(_t2134_status("{\"error\":null,\"choices\":[]}") + _t2134_status("{\"error\":\"\"}") + _t2134_status("{\"error\":{ }}")
       + _t2134_status("{\"error\":false}") + _t2134_status("{\"error\":") + _t2134_status(""), 0, "status: an error with nothing in it is an answer");
-    assert_eq(_t2134_status("{\"choices\":[{\"message\":{\"content\":\"\\\"error\\\":{\"},\"error\":{\"code\":400}}]}"), 0, "status: only its own");
+    assert_eq(_t2134_status("{\"choices\":[{\"message\":{\"content\":\"\\\"error\\\":{\"},\"refusal\":{\"error\":{\"code\":400}}}]}"), 0, "status: only its own");
     # an event of a stream
     assert_eq(_t2134_is_error("{\"type\":\"error\",\"message\":\"m\"}") + _t2134_is_error("{ \"type\" : \"error\" }")
       + _t2134_is_error("{\"error\":{\"message\":\"m\"},\"choices\":[]}"), 3, "event: by its type, or its error");
@@ -8160,6 +8160,212 @@ fn _t2141_config() {
     return 0;
 }
 # ── 2.14.1 ends ──
+
+# ── 2.14.2: a reply its provider broke off ──
+
+fn _t2142_status(b) { return body_error_status(b, strlen(b)); }
+fn _t2142_event(b) { return _sse_is_error_data(b, strlen(b)); }
+
+fn _t2142_own_error() {
+    test_group("an error in the choice, and one that says nothing (2.14.2)");
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"code\":502,\"message\":\"Provider disconnected mid-stream\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}"), 502, "OpenRouter's, beside half a text");
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"code\":429,\"message\":\"m\"}}]}"), 429, "the status it names");
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":\"it broke\"}]}"), 502, "a text");
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"code\":502,\"message\":\"Provider disconnected mid-stream\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}],\"error\":{\"code\":503,\"message\":\"top\"}}"), 503, "the body's own comes first");
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"code\":502,\"message\":\"Provider disconnected mid-stream\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}],\"error\":{}}"), 502, "... when it says something");
+    assert_eq(_t2142_event("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"error\":{\"code\":502,\"message\":\"Provider disconnected mid-stream\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}"), 1, "in a stream as well");
+    # not the choice's: the answer's, a tool's arguments, a later choice's
+    assert_eq(_t2142_status("{\"choices\":[{\"message\":{\"content\":\"x\",\"error\":{\"code\":400}},\"finish_reason\":\"stop\"}]}")
+      + _t2142_status("{\"choices\":[{\"message\":{\"content\":\"the \\\"error\\\":{\\\"code\\\":1}\"}}]}")
+      + _t2142_status("{\"choices\":[],\"x\":{\"error\":{\"code\":400}}}") + _t2142_status("{\"choices\":{\"error\":{\"code\":400}}}")
+      + _t2142_status("{\"choices\":[[\"error\",{\"error\":\"x\"}]]}"), 0, "nobody else's");
+    # nothing in it, beside a whole answer
+    assert_eq(_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":{}}") + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":\"\"}") + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":{\"message\":\"\",\"code\":0}}")
+      + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":{\"message\":null,\"type\":\"\",\"param\":null,\"code\":null,\"details\":[],\"metadata\":{},\"fatal\":false}}")
+      + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{}}]}") + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"message\":\"\"}}]}") + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":[1]}") + _t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":0}"), 0, "in a body");
+    assert_eq(_t2142_event("{\"error\":{},\"choices\":[]}") + _t2142_event("{\"error\":\"\",\"choices\":[]}") + _t2142_event("{\"error\":{\"message\":\"\",\"code\":0},\"choices\":[]}")
+      + _t2142_event("{\"error\": { } }") + _t2142_event("{\"error\":{\"details\":[ ]}}"), 0, "... or in a stream, which it ended");
+    assert_eq((_t2142_status("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":{\"message\":\"\",\"code\":7}}") == 502) + (_t2142_status("{\"error\":{\"details\":[\"x\"]}}") == 502)
+      + (_t2142_status("{\"error\":{\"meta\":{\"a\":0}}}") == 502) + (_t2142_status("{\"error\":{\"wait\":0.5}}") == 502)
+      + (_t2142_status("{\"error\":{\"message\":\"]\"}}") == 502) + (_t2142_status("{\"error\":\"}\"}") == 502) + (_t2142_status("{\"error\":{\"retry\":true}}") == 502), 7, "one thing said is an error");
+    return 0;
+}
+
+fn _t2142_text(b) { return provider_err_text(req_arena(), _t_copy(b), strlen(b)); }
+
+fn _t2142_reason() {
+    test_group("the reason is the error's, and not the answer's (2.14.2)");
+    assert_streq(_t2142_text("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}],\"error\":{\"code\":502,\"message\":\"Provider disconnected unexpectedly\",\"metadata\":{\"provider_name\":\"DeepSeek\",\"raw\":\"upstream connect error\"}}}"), "Provider disconnected unexpectedly (DeepSeek): upstream connect error", "beside half a text");
+    assert_streq(_t2142_text("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":{\"code\":502,\"message\":\"Provider disconnected unexpectedly\",\"metadata\":{\"provider_name\":\"DeepSeek\",\"raw\":\"upstream connect error\"}}}]}"), "Provider disconnected unexpectedly (DeepSeek): upstream connect error", "in the choice");
+    assert_streq(_t2142_text("{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"error\":\"model runner has unexpectedly stopped\"}"), "model runner has unexpectedly stopped", "Ollama's");
+    var t = "{\"choices\":[{\"delta\":{\"content\":\"\",\"message\":\"the model's\"},\"error\":{\"message\":\"the provider's\"}}]}";
+    assert_streq(_sse_error_message(_t_copy(t), strlen(t)), "the provider's", "in a stream");
+    # none in the error: never the model's words
+    assert_streq(_t2142_text("{\"choices\":[{\"message\":{\"content\":\"half an ans\",\"message\":\"mine\"}}],\"error\":{\"code\":502}}"), "", "an error with no message has none");
+    assert_streq(_t2142_text("{\"code\":502,\"metadata\":{\"raw\":\"why\"}}"), "", "nor by itself");
+    # the other places a reason is in
+    assert_streq(_t2142_text("{\"statusCode\":400,\"error\":\"Bad Request\",\"message\":\"why\"}"), "why", "a message beside a text says more");
+    assert_streq(_t2142_text("{\"error\":\"Bad Request\",\"message\":\"\"}"), "Bad Request", "... unless it is empty");
+    assert_streq(_t2142_text("{\"error\":{\"code\":1,\"details\":[{\"message\":\"further in\"}]},\"message\":\"top\"}"), "further in", "further in the error");
+    assert_streq(_t2142_text("{\"error\":{\"code\":1},\"message\":\"top\"}"), "top", "beside it");
+    assert_streq(_t2142_text("{\"detail\":[{\"message\":\"deep\"}]}"), "deep", "no error at all: the first message, as before");
+    assert_streq(_t2142_text("\"it \\\"broke\\\"\""), "it \"broke\"", "a body that is a text");
+    assert_streq(_t2142_text("{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"{\\\"error\\\":\\\"no such tool\\\"}\"}}}"), "Provider returned error: no such tool", "one behind the other");
+    # what is handed on of a 200: the error and nothing around it
+    var b = "{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"the context window is too long\"}}],\"error\":{\"code\":503,\"type\":\"overloaded\"}}";
+    var e = _own_error(b, strlen(b));
+    _provider_err_capture(503, _t_copy(b + e), _json_value_end(b, strlen(b), e) - e);
+    assert_streq(provider_last_error_msg(), "{\"code\":503,\"type\":\"overloaded\"}", "no message: the error as it is, without the answer");
+    # every beginning of one is read inside itself
+    var n = strlen(b);
+    var i = 0;
+    var bad = 0;
+    while (i <= n) {
+        var c = alloc(i + 1);
+        memcpy(c, b, i);
+        store8(c + i, 0);
+        if (body_error_status(c, i) != 0 && i < e + 9) { bad = bad + 1; }
+        if (strlen(provider_err_text(req_arena(), c, i)) > 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "every prefix of it");
+    return 0;
+}
+
+fn _t2142_word(b, ollama) {
+    var w = alloc(64);
+    var got = outcome_finish_word(b, strlen(b), ollama, w);
+    if (got == 0) { return ""; }
+    return got;
+}
+
+fn _t2142_finish() {
+    test_group("the words of a reply that broke off (2.14.2)");
+    assert_eq((outcome_finish_openai("error") == FIN_ERROR) + (outcome_finish_openai("insufficient_system_resource") == FIN_ERROR)
+      + (outcome_finish_openai("aborted") == FIN_ERROR) + (outcome_finish_openai("abort") == FIN_ERROR), 4, "each provider's own");
+    assert_eq(outcome_finish_openai("model_length"), FIN_LENGTH, "Mistral's word for a full context");
+    assert_eq(outcome_finish_openai("eos") == FIN_STOP && outcome_finish_openai("errors") == FIN_STOP, 1, "a word nobody has said is an end, as before");
+    assert_streq(outcome_finish_name(FIN_ERROR), "error", "its name");
+    assert_eq(outcome_finish_final(FIN_ERROR, 1), FIN_ERROR, "a call that broke off is no request for tools");
+    # the reply's own word
+    assert_streq(_t2142_word("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}]}", 0), "error", "the choice's");
+    assert_streq(_t2142_word("{\"choices\":[{\"message\":{\"tool_calls\":[{\"function\":{\"arguments\":{\"finish_reason\":\"error\"}}}]},\"finish_reason\":\"tool_calls\"}]}", 0), "tool_calls", "not an argument's");
+    assert_streq(_t2142_word("{\"finish_reason\":\"error\",\"choices\":[]}", 0), "", "nor one from outside a choice");
+    assert_streq(_t2142_word("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}]}", 0), "", "null is none");
+    assert_streq(_t2142_word("{\"message\":{\"tool_calls\":[{\"function\":{\"arguments\":{\"done_reason\":\"error\"}}}]},\"done\":true,\"done_reason\":\"stop\"}", 1), "stop", "Ollama's");
+    assert_eq(strlen(_t2142_word("{\"id\":\"gen-1\",\"object\":\"chat.completion\",\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}]}", 0)), 63, "one that is too long is cut");
+    assert_streq(outcome_broke_text(req_arena(), "error"), "the provider ended the reply with an error and gave no reason", "what the client is told");
+    assert_streq(outcome_broke_text(req_arena(), "aborted"), "the provider broke off the reply: aborted", "... with the word where it says something");
+    # none at all
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_FATAL);
+    assert_eq(reply_end_unsaid(PROV_VLLM, "t2142-m", FIN_NONE), 1, "no word at all: logged");
+    assert_eq(reply_end_unsaid(PROV_VLLM, "t2142-n", FIN_STOP) + reply_end_unsaid(PROV_OLLAMA, "t2142-n", FIN_NONE), 0, "... and nothing else is");
+    var oc = outcome_new_a(default_alloc());
+    var ctx[STREAM_CTX];
+    stream_ctx(&ctx, 0 - 1, "t2142-d", route_new(PROV_VLLM, 1, "http://127.0.0.1:1"), oc);
+    var unsaid = "gave a reply with no finish_reason, which is taken for a whole one";
+    store64(oc + OC_FINISH, FIN_LENGTH);
+    assert_eq(_stream_done(&ctx, 7), 7, "a stream's [DONE], after a word");
+    store64(oc + OC_FINISH, FIN_NONE);
+    assert_eq(_sampling_tab_has(&_sampling_said, hash_str("t2142-d") ^ (hash_str(unsaid) << 1)), 0, "... is not in the log");
+    _stream_done(&ctx, 0);
+    assert_eq(_sampling_first("t2142-d", unsaid), 0, "and with none it is");
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+# A stream whose end is `sent`, after half a text: what the client is told, once, and how the reply is said to end.
+fn _t2142_ends(prov, sent, said, what) {
+    var o[24];
+    assert_eq(_t_relay_as(prov, 0, sent, 1, &o), STREAM_WHOLE, "nothing more is read");
+    var got = load64(&o);
+    var at = _t_find(got, said);
+    assert_eq(_t_find(got, "half") > 0 && at > 0 && _t_find(got + at + 1, "\"error\":{") < 0, 1, what);
+    assert_eq(load64(&o + 8) == FIN_ERROR && outcome_finish_final(load64(&o + 8), outcome_tools(load64(&o + 16))) == FIN_ERROR, 1, "... and its end is an error");
+    return got;
+}
+
+fn _t2142_stream() {
+    test_group("a stream its provider broke off (2.14.2)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_FATAL);
+    _t2142_ends(PROV_VLLM, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\",\"error\":{\"code\":502,\"message\":\"Provider disconnected mid-stream\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}\n\ndata: [DONE]\n\n", "Provider disconnected mid-stream", "an error in the choice");
+    _t2142_ends(PROV_VLLM, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ha\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n", "ended the reply with an error and gave no reason", "the word alone, and the text beside it");
+    _t2142_ends(PROV_DEEPSEEK, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"insufficient_system_resource\"}]}\n\ndata: [DONE]\n\n", "broke off the reply: insufficient_system_resource", "DeepSeek's");
+    _t2142_ends(PROV_VLLM, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"arguments\":\"{\\\"p\\\":\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n", "gave no reason", "with a call in it");
+    _t2142_ends(PROV_OLLAMA, "{\"message\":{\"content\":\"half\"},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"error\"}\n", "gave no reason", "Ollama's");
+    var o[24];
+    assert_eq(_t_relay(PROV_VLLM, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null,\"error\":{\"message\":\"\"}}]}\n\ndata: {\"error\":{},\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", 1, &o), STREAM_WHOLE, "errors that say nothing");
+    assert_eq(_t_find(load64(&o), "\"b\"") > 0 && _t_find(load64(&o), "error") < 0 && load64(&o + 8) == FIN_STOP, 1, "... end nothing");
+    # what follows an error
+    var c[16];
+    _t2132_pair(&c);
+    _sse_stop(load64(&c), "m", FIN_ERROR, str_from("{\"usage\":1}"));
+    assert_streq(_t2132_got(load64(&c + 8)), "data: {\"usage\":1}\n\ndata: [DONE]\n\n", "after an error: the counts and [DONE], and no other word of its end");
+    _sse_stop(load64(&c), "m", FIN_STOP, 0);
+    assert_eq(_t_find(_t2132_got(load64(&c + 8)), "\"finish_reason\":\"stop\"") > 0, 1, "after an answer: its word");
+    sys_close(load64(&c));
+    sys_close(load64(&c + 8));
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+fn _t2142_ollama_index() {
+    test_group("Ollama's streamed calls have their index (2.14.2)");
+    var sent = "{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}},{\"id\":\"own\",\"function\":{\"index\":1,\"name\":\"g\",\"arguments\":\"{}\"}}]},\"done\":false}\n{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"h\"}}]},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+    var o[24];
+    _t_relay(PROV_OLLAMA, sent, 0, &o);
+    var got = load64(&o);
+    assert_eq(_t_find(got, "[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\"") > 0, 1, "the first");
+    assert_eq(_t_find(got, ",{\"index\":1,\"id\":\"own\",\"type\":\"function\",\"function\":{\"name\":\"g\"") > 0, 1, "the second, on the same line, with an id of its own");
+    assert_eq(_t_find(got, "[{\"index\":2,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"h\"") > 0, 1, "the third, on the next");
+    var b = _t_copy(sent);
+    assert_eq(_t_find(_ollama_tool_calls(b, strlen(b), 0), "index"), 0 - 1, "a whole reply's have none");
+    return 0;
+}
+
+# Reads a stream to its end into `_t2142_all`, and once it has begun, does to tentib's model what a reload does.
+var _t2142_all = 0;
+var _t2142_len = 0;
+fn _t2142_reader(fd) {
+    _t2142_all = alloc(4194304);
+    var n = sys_read(fd, _t2142_all, 100);
+    mutex_lock(_tnt_lock);
+    _tnt_epoch = _tnt_epoch + 1;
+    mutex_unlock(_tnt_lock);
+    while (n > 0 && _t2142_len < 4190000) {
+        _t2142_len = _t2142_len + n;
+        n = sys_read(fd, _t2142_all + _t2142_len, 4000);
+    }
+    store8(_t2142_all + _t2142_len, 0);
+    return 0;
+}
+
+fn _t2142_tentib_reloaded() {
+    test_group("a tentib stream whose model is reloaded (2.14.2)");
+    var path = _t_line("/tmp/hoosh-tcyr-", sys_getpid(), "-r.tpk");
+    assert_eq(_t211_write_model(path, "the gateway serves ternary", 16, 32, 60, 1) > 0, 1, "wrote a model");
+    assert_eq(tnt_load(path) >= 0, 1, "it loads, or is the one that is");
+    var c[16];
+    _t2132_pair(&c);
+    var th = thread_create(&_t2142_reader, load64(&c + 8));
+    var msgs = "[{\"role\":\"user\",\"content\":\"the\"}]";
+    var oc = outcome_new();
+    tnt_stream(load64(&c), "m", msgs, strlen(msgs), genopts_new(0, 4096, GEN_UNSET, GEN_UNSET), oc);
+    _sse_stop(load64(&c), "m", outcome_finish_final(outcome_finish(oc), 0), 0);
+    sys_close(load64(&c));
+    thread_join(th);
+    sys_close(load64(&c + 8));
+    assert_eq(outcome_finish(oc), FIN_ERROR, "its end is an error");
+    var at = _t_find(_t2142_all, "tentib: the model was reloaded during the reply");
+    assert_eq(at > 0 && _t_find(_t2142_all + at, "\"finish_reason\":\"error\"") > 0, 1, "the client is told");
+    assert_eq(at > 0 && _t_find(_t2142_all + at, "chat.completion.chunk") < 0, 1, "... last");
+    sys_unlink(path);
+    return 0;
+}
+
+# ── 2.14.2 ends ──
 
 fn main() {
     alloc_init();
@@ -12893,6 +13099,13 @@ fn main() {
     _t2141_ring();
     _t2141_dlp();
     _t2141_config();
+
+    _t2142_own_error();
+    _t2142_reason();
+    _t2142_finish();
+    _t2142_stream();
+    _t2142_ollama_index();
+    _t2142_tentib_reloaded();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

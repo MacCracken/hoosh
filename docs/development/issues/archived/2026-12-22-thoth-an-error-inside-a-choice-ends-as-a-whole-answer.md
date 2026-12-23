@@ -1,11 +1,16 @@
-# An error inside a choice, or a finish reason of "error", ends as a whole answer — open
+# An error inside a choice, or a finish reason of "error", ends as a whole answer — RESOLVED
 
-**Status:** 🟡 **OPEN**. Seen on 2026-12-22 against hoosh 2.13.4, 2.14.0 and the unreleased 2.14.1 tree with stand-in providers, over http
-and TLS, streamed and not. **Not seen on a real provider**, but the first shape below is the one OpenRouter documents.
-**Placement:** unpinned.
+**Status:** ✅ **RESOLVED** in hoosh 2.14.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — a reply that its provider broke off*).
+An error in the choice, and a finish reason of `error` with none, are a 502 or end the stream as an error, with a call in the half or not.
+DeepSeek's `insufficient_system_resource` and `aborted` and vLLM's `abort` are read too. A stream has no `"stop"` or `"tool_calls"` after its error
+any more. A reply with no finish reason is passed on as whole, and logged once for each model. `scripts/wire-smoke.py`'s `broken` run has each
+row below, over http and TLS, streamed and not. **Not seen on a real provider.** thoth needs no change.
+**Seen** on 2026-12-22 against hoosh 2.13.4, 2.14.0 and the unreleased 2.14.1 tree with stand-in providers, over http and TLS, streamed and
+not. The first shape below is the one OpenRouter documents.
+**Placement:** 2.14.2.
 **Discovered:** 2026-12-22, checking thoth 0.63.1 against 2.13.4.
 **Severity:** Medium. Half an answer reads as a finished one, with nothing in the log, and a tool call in it is run.
-**Affects:** hoosh 2.14.0 and earlier.
+**Affects:** hoosh 2.14.1 and earlier.
 
 ## Summary
 

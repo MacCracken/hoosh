@@ -1469,8 +1469,8 @@ fn _stream_meter(route, model, bpool, est_tokens, st, gen, served) {
 
 # A stream that broke off in the middle of the answer, told to the client and the log. 2.13.1 on a remote route and
 # 2.13.2 on a local one: before, it ended as a clean "stop" with nothing in the log.
-fn _stream_was_cut(cfd, model) {
-    _sse_error_chunk(cfd, model, 0, "the provider's stream was cut before the answer ended");
+fn _stream_was_cut(cfd, model, oc) {
+    _sse_error_chunk(cfd, model, oc, 0, "the provider's stream was cut before the answer ended");
     hlog_error("chat stream: the provider's stream was cut before the answer ended");
     return 0;
 }
@@ -1478,7 +1478,7 @@ fn _stream_was_cut(cfd, model) {
 # A stream that no provider answered. 2.6.5: nothing will be sent after this but the stop frame, so this is the last
 # chance to say why — otherwise the client receives a clean, empty, successful completion and blames the model.
 # 2.13.2: on a local route too; and a client that left is no failure of the provider's.
-fn _stream_unserved(cfd, route, model) {
+fn _stream_unserved(cfd, route, model, oc) {
     if (client_gone() == 1) {
         hlog_info("chat stream: the client left before the provider answered");
         return 0;
@@ -1486,7 +1486,7 @@ fn _stream_unserved(cfd, route, model) {
     var status = provider_last_error_status();
     var msg = provider_last_error_msg();
     if (status == 0) { msg = "the provider could not be reached"; }
-    _sse_error_chunk(cfd, model, status, msg);
+    _sse_error_chunk(cfd, model, oc, status, msg);
     hlog_error("chat stream: no content produced; reporting upstream error to the client");
     var prov = provider_name(route_provider(route));
     if (_audit_chain != 0) {
@@ -1572,7 +1572,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         var served = SERVED_STREAM;
         if (end != STREAM_WHOLE) {
             if (end == STREAM_CUT && load64(ctx + 24) == SENT_ANSWER) {
-                _stream_was_cut(cfd, model);
+                _stream_was_cut(cfd, model, oc);
             } elif (rresult != 0) {
                 served = SERVED_BUFFERED;
                 var rtext = load64(rresult);
@@ -1596,7 +1596,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
                 if (load64(rresult + 40) != FIN_NONE) { store64(oc + OC_FINISH, load64(rresult + 40)); }
             } else {
                 served = SERVED_NONE;
-                _stream_unserved(cfd, route, model);
+                _stream_unserved(cfd, route, model, oc);
             }
         }
         if (_audit_chain != 0) {
@@ -1621,7 +1621,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
       _retry_cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
     var lserved = SERVED_NONE;
     if (bfd < 0) {
-        _stream_unserved(cfd, route, model);
+        _stream_unserved(cfd, route, model, oc);
     } else {
         var lctx[STREAM_CTX];
         stream_ctx(&lctx, cfd, model, route, oc);
@@ -1629,7 +1629,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         var lend = _local_stream_run(bfd, &lctx);
         sys_close(bfd);
         if (lend == STREAM_WHOLE || lend == STREAM_CUT) { lserved = SERVED_STREAM; }
-        if (lend == STREAM_CUT || lend == STREAM_NONE) { _stream_was_cut(cfd, model); }
+        if (lend == STREAM_CUT || lend == STREAM_NONE) { _stream_was_cut(cfd, model, oc); }
     }
     var luchunk = _stream_meter(route, model, bpool, est_tokens, oc, gen, lserved);
     _sse_stop(cfd, model, outcome_finish_final(outcome_finish(oc), outcome_tools(oc)), luchunk);

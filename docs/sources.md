@@ -135,6 +135,17 @@ All read 2026-12-22; none was tried on the provider.
 - **Anthropic**: *Tool use* (platform.claude.com), which models refuse a forced `tool_choice`, and that a thinking budget does;
   *Vision*, images by base64 or by url.
 
+## A reply that its provider broke off — `src/lib/outcome.cyr`, `src/lib/provider_err.cyr`
+
+Read 2026-12-22.
+
+- **OpenRouter**: *Errors and debugging*, <https://openrouter.ai/docs/api_reference/errors-and-debugging>: a 200 with only an `error`, an
+  `error` in `choices[0]` beside partial content with `finish_reason: "error"`, and in a stream one at the top level.
+- **DeepSeek**: *Create chat completion*, <https://api-docs.deepseek.com/api/create-chat-completion>: `insufficient_system_resource` and
+  `aborted`.
+- **Mistral**: its OpenAPI description, <https://docs.mistral.ai/openapi.yaml>: `error` and `model_length`, with no word on what they mean.
+- **vLLM**: `FinishReason` in <https://github.com/vllm-project/vllm/blob/main/vllm/v1/engine/__init__.py>: `abort` and `error`.
+
 ## OpenAI's Responses API — `src/lib/responses.cyr`
 
 Read 2026-12-22. None of it was tried on api.openai.com.

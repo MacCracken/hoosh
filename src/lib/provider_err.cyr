@@ -318,23 +318,19 @@ fn _chat_completion_body(model, resp_text, think, ptok, ctok, tool_calls, cost_m
 # provider error text. The message buffer was also truncated before being
 # re-terminated, so a concurrent strlen could splice new bytes onto a stale tail.
 #
-# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 32 bytes:
-#   0: status   8: msg cstr   16: log line cstr   24: client msg cstr
+# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 16 bytes:
+#   0: status   8: msg cstr
 var PROVIDER_ERR_SLOT = 3;
 var PE_STATUS = 0;
 var PE_MSG = 8;
-var PE_LINE = 16;
-var PE_CMSG = 24;
 
 fn _pe() {
     var e = thread_local_get(PROVIDER_ERR_SLOT);
     if (e == 0) {
-        e = alloc(32);
+        e = alloc(16);
         if (e == 0) { return 0; }
         store64(e + PE_STATUS, 0);
         store64(e + PE_MSG, 0);
-        store64(e + PE_LINE, 0);
-        store64(e + PE_CMSG, 0);
         thread_local_set(PROVIDER_ERR_SLOT, e);
     }
     return e;
@@ -447,14 +443,15 @@ fn provider_err_set(status, msg, len) {
 
 # provider_err_log_line: `provider: HTTP <status>, not retrying - <message>`, or the pre-2.6.5 sentence
 # when nothing was captured — an allocation failure must not also cost the line that says something
-# went wrong.
+# went wrong. 2.14.2: this and the client's sentence are in the request arena. On the heap, what a provider refused was
+# kept for the life of the process, up to 3 KB of it for each request.
 fn provider_err_log_line() {
     var e = _pe();
     if (e == 0) { return "provider: permanent error, not retrying"; }
     var st = load64(e + PE_STATUS);
     if (st == 0) { return "provider: permanent error, not retrying"; }
     var m = load64(e + PE_MSG);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), PROVIDER_ERR_MSG_CAP + 64);
     str_builder_add_cstr(sb, "provider: HTTP ");
     str_builder_add_int(sb, st);
     str_builder_add_cstr(sb, ", not retrying");
@@ -464,9 +461,7 @@ fn provider_err_log_line() {
             str_builder_add_cstr(sb, m);
         }
     }
-    var line = to_cstr(str_builder_build(sb));
-    store64(e + PE_LINE, line);
-    return line;
+    return sb_cstr(sb);
 }
 
 # provider_err_client_msg: the same fact worded for the CALLER rather than the log. Kept separate so the
@@ -480,7 +475,7 @@ fn provider_err_client_msg() {
     var st = load64(e + PE_STATUS);
     if (st == 0) { return "provider backend unreachable"; }
     var m = load64(e + PE_MSG);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), PROVIDER_ERR_MSG_CAP + 64);
     str_builder_add_cstr(sb, "upstream provider returned HTTP ");
     str_builder_add_int(sb, st);
     if (m != 0) {
@@ -489,9 +484,7 @@ fn provider_err_client_msg() {
             str_builder_add_cstr(sb, m);
         }
     }
-    var cmsg = to_cstr(str_builder_build(sb));
-    store64(e + PE_CMSG, cmsg);
-    return cmsg;
+    return sb_cstr(sb);
 }
 
 # sb_add_json_escaped: append `s` as the body of a JSON string. The message came from a provider, so a
@@ -554,7 +547,8 @@ fn _sse_is_error_event(ev, data, dlen) {
 
 # The same by the data alone (2.13.2, a local stream's lines). An `error` of the event's own, an object or a text, is
 # one whatever else is there: Ollama sends {"error":"..."}, and vLLM, llama.cpp and OpenRouter {"error":{...}} with no
-# "type":"error" beside it, which was read as an event that says nothing. `"error":null` is none.
+# "type":"error" beside it, which was read as an event that says nothing. `"error":null` is none, and since 2.14.2 nor
+# is any other that says nothing (_own_error).
 fn _sse_is_error_data(data, dlen) {
     if (_own_error(data, dlen) >= 0) { return 1; }
     return _sse_type_is(data, dlen, "error");
@@ -568,25 +562,58 @@ fn _sse_type_is(data, dlen, word) {
     return load8(data + t) == 34 && memeq(data + t + 1, word, n) == 1 && load8(data + t + n + 1) == 34;
 }
 
-# The index of the `error` a body or an event has of its own, an object or a text; else -1.
+# The index of the `error` a body or an event has of its own, an object or a text; else -1. 2.14.2: or its first choice
+# has. OpenRouter puts it there beside what there was of the answer by then, which read as a whole answer.
 fn _own_error(p, len) {
+    if (_cmp_substr(p, len, "\"error\"", 7) < 0) { return 0 - 1; }         # nearly always
     var e = _top_key_value(p, len, "\"error\"", 7);
-    if (e < 0 || e >= len) { return 0 - 1; }
-    if (load8(p + e) != 123 && load8(p + e) != 34) { return 0 - 1; }
-    return e;
+    if (_says_error(p, len, e) == 1) { return e; }
+    e = _json_own_value(p, len, _oc_first_choice(p, len), "error", 5);
+    if (_says_error(p, len, e) == 1) { return e; }
+    return 0 - 1;
+}
+
+# 1 when the value at p[i] is an error: a text, or an object, that says something. A server may have the field on every
+# answer, as "", {} or {"message":"","code":0}. (Through 2.14.1 the first two ended a stream, and the last was an error
+# in a body too.)
+fn _says_error(p, len, i) {
+    if (i < 0 || i >= len) { return 0; }
+    if (load8(p + i) == 34) { return _says_nothing(p, len, i) == 0; }
+    if (load8(p + i) != 123) { return 0; }
+    var key[16];
+    i = _json_member(p, len, i + 1, &key);
+    while (i >= 0) {
+        if (_says_nothing(p, len, i) == 0) { return 1; }
+        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+    }
+    return 0;
+}
+
+# 1 when the value at p[i] is null, false, 0, or an empty text, list or object.
+fn _says_nothing(p, len, i) {
+    if (i >= len) { return 1; }
+    var c = load8(p + i);
+    if (c == 'n' || c == 'f') { return 1; }
+    if (c == '0') {
+        c = load8(p + i + 1);
+        return i + 1 >= len || (c != '.' && c != 'e' && c != 'E');
+    }
+    var close = 34;
+    var next = i + 1;
+    if (c != 34) {
+        if (c != 91 && c != 123) { return 0; }
+        close = c + 2;                                         # ']' and '}'
+        next = _json_ws(p, len, next);
+    }
+    return next >= len || load8(p + next) == close;
 }
 
 # What a 2xx answer that is an error stands for (2.13.4): the status it would have had, or 0 for a real answer. Once a
 # provider has taken the request, OpenRouter answers 200 and reports what goes wrong in the body, with the status in
-# `error.code`. Through 2.13.3 that was an empty reply that had gone well. An `error` with nothing in it is no error: a
-# server may have the field on every answer.
+# `error.code`. Through 2.13.3 that was an empty reply that had gone well.
 fn body_error_status(p, len) {
     var e = _own_error(p, len);
     if (e < 0) { return 0; }
-    var next = _json_ws(p, len, e + 1);
-    var close = 34;
-    if (load8(p + e) == 123) { close = 125; }
-    if (next >= len || load8(p + next) == close) { return 0; }
     var c = _json_own_value(p, len, e, "code", 4);
     if (c >= 0 && load8(p + c) == 34) { c = c + 1; }
     if (c < 0 || c + 3 > len) { return 502; }
@@ -616,17 +643,17 @@ fn _digits3(p) {
 # Through 2.13.3 only the first `message` was read. A client was told "Provider returned error" and no more, and one
 # that puts its request right by the provider's words, as thoth does, had none to go by.
 
-# The first `message` of p[0..len), and what the error object has beside it, as plain text in `a`: "Provider returned
-# error (DeepSeek): The reasoning_content ..". "" when there is no `message`. Writes a NUL at p[len].
+# The reason in the error p[0..len), and what the error object has beside it, as plain text in `a`: "Provider returned
+# error (DeepSeek): The reasoning_content ..". "" when there is none. Writes a NUL at p[len].
 fn provider_err_text(a, p, len) { return _pe_text(a, p, len, 1); }
 
 # `outer` = 0 for a body that was in another's `raw`, whose own `raw` is not looked into.
 fn _pe_text(a, p, len, outer) {
-    var msg = _json_extract_text_a(a, p, len, "message", 7);
+    var top = _json_ws(p, len, 0);
+    var e = _own_error(p, len);
+    if (e < 0 || load8(p + e) == 34) { e = top; }             # the body is the error itself, as an older vLLM's is
+    var msg = _pe_message(a, p, len, top, e);
     if (strlen(msg) == 0) { return msg; }
-    var e = _json_ws(p, len, 0);
-    var own = _json_own_value(p, len, e, "error", 5);
-    if (own >= 0 && load8(p + own) == 123) { e = own; }       # else the body is the error itself, as an older vLLM's is
     var meta = _json_own_value(p, len, e, "metadata", 8);
     var who = _pe_clip(_pe_own_text(a, p, len, meta, "provider_name", 13));
     var param = _pe_clip(_pe_own_text(a, p, len, e, "param", 5));
@@ -659,6 +686,31 @@ fn _pe_text(a, p, len, outer) {
         }
     }
     return sb_cstr(sb);
+}
+
+# The message of an error, which opens at p[e] or is the body, at p[top]. 2.14.2: the error's own comes first. It was
+# the first `message` at any depth, and beside half an answer that is the answer's. A text is the reason itself, but
+# for {"error":"Bad Request","message":"why"}.
+fn _pe_message(a, p, len, top, e) {
+    var msg = "";
+    if (e < len && load8(p + e) == 34) { return _pe_text_at(a, p, len, e); }
+    msg = _pe_own_text(a, p, len, e, "message", 7);
+    if (strlen(msg) > 0) { return msg; }
+    var own = _own_error(p, len);
+    if (own < 0) { return _json_extract_text_a(a, p, len, "message", 7); }
+    if (load8(p + own) == 34) { return _pe_text_at(a, p, len, own); }
+    var n = _json_value_end(p, len, own) - own;
+    var c = _mem_keep_a(a, p + own, n);                        # further in: {"error":{"details":[{"message":".."}]}}
+    if (c != 0) { msg = _json_extract_text_a(a, c, n, "message", 7); }
+    if (strlen(msg) > 0) { return msg; }
+    return _pe_own_text(a, p, len, top, "message", 7);
+}
+
+# The string at p[i] as text in `a`.
+fn _pe_text_at(a, p, len, i) {
+    var s[16];
+    if (_oc_str_at(p, len, i, &s) == 0) { return ""; }
+    return _pe_clip(_json_text_a(a, load64(&s), load64(&s + 8)));
 }
 
 # The string `name` of the object that opens at p[i], as text in `a`; "" when it has none.
@@ -695,8 +747,6 @@ fn _pe_clip(t) {
 fn _sse_error_message(data, dlen) {
     var a = req_arena();
     var m = provider_err_text(a, data, dlen);
-    if (strlen(m) > 0) { return m; }
-    m = _json_extract_text_a(a, data, dlen, "error", 5);         # 2.13.2: Ollama's, which is the text itself
     if (strlen(m) > 0) { return m; }
     return "the provider reported an error mid-stream but gave no message";
 }

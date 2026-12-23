@@ -74,6 +74,11 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             a server wants it signed.
             docs/development/issues/archived/2026-12-22-thoth-a-refusals-reason-is-lost-behind-openrouter-and-mimo.md
             docs/development/issues/archived/2026-12-22-thoth-the-anthropic-kind-drops-thinking-deepseek-asks-for.md
+  broken    (2.14.2) a reply that its provider broke off, by an error in its choice, an error beside half a text, or only a
+            word for its end, is an error to the client, in the provider's words and never the model's. One that ended
+            well beside an error that says nothing is whole. Buffered and streamed, over plain HTTP and TLS.
+            docs/development/issues/archived/2026-12-22-thoth-an-error-inside-a-choice-ends-as-a-whole-answer.md
+            docs/development/issues/archived/2026-12-22-thoth-the-reason-of-a-200-is-the-models-own-words.md
   responses (2.14.1) OpenAI's /v1/responses, against a stub that is strict about what it is sent and refuses by OpenAI's
             sentences: a tool loop with the reasoning on, which comes back with each call from a client that returns it
             and from hoosh's memory for one that does not; the models that are only there, by name and by their 404;
@@ -1846,25 +1851,25 @@ LOCAL_ENDS = {
     "ollama, whole": ("ollama", ol("ab") + ol("", done=True, done_reason="stop"), "c", ["stop"], None),
     "ollama, an older one's end": ("ollama", ol("ab") + ol("", done=True), "c", ["stop"], None),
     "ollama, no line break at the end": ("ollama", ol("ab") + ol("cd", done=True, done_reason="length")[:-1], "cc", ["length"], None),
-    "ollama, cut": ("ollama", ol("ab") + ol("cd"), "cc", ["error", "stop"], CUT_SAID),
-    "ollama, cut in a line": ("ollama", ol("ab") + ol("cd")[:20], "c", ["error", "stop"], CUT_SAID),
-    "ollama, its own error": ("ollama", ol("ab") + line(error='llama runner "died"'), "c", ["error", "stop"], 'llama runner "died"'),
-    "ollama, nothing at all": ("ollama", b"", "", ["error", "stop"], CUT_SAID),
+    "ollama, cut": ("ollama", ol("ab") + ol("cd"), "cc", ["error"], CUT_SAID),
+    "ollama, cut in a line": ("ollama", ol("ab") + ol("cd")[:20], "c", ["error"], CUT_SAID),
+    "ollama, its own error": ("ollama", ol("ab") + line(error='llama runner "died"'), "c", ["error"], 'llama runner "died"'),
+    "ollama, nothing at all": ("ollama", b"", "", ["error"], CUT_SAID),
     "vllm, whole": ("vllm", ev(content="ab") + ev("stop") + b"data: [DONE]\n\n", "c", ["stop"], None),
     "vllm, a finish and no [DONE]": ("vllm", ev(content="ab") + ev("length"), "c", ["length"], None),
     "vllm, a [DONE] and no finish": ("vllm", ev(content="ab") + b"data: [DONE]\n\n", "c", ["stop"], None),
     "vllm, no space and no line break": ("vllm", ev(content="ab").replace(b"data: ", b"data:") + ev("length")[:-2], "c", ["length"], None),
-    "vllm, cut": ("vllm", ev(content="ab"), "c", ["error", "stop"], CUT_SAID),
-    "vllm, its own error": ("vllm", ev(content="ab") + b'data: {"error":{"message":"out of memory","code":500}}\n\n', "c", ["error", "stop"], "out of memory"),
+    "vllm, cut": ("vllm", ev(content="ab"), "c", ["error"], CUT_SAID),
+    "vllm, its own error": ("vllm", ev(content="ab") + b'data: {"error":{"message":"out of memory","code":500}}\n\n', "c", ["error"], "out of memory"),
     "anthropic, whole": ("anthropic", an(*AB, STOPPED, {"type": "message_stop"}), "c", ["length"], None),
     "anthropic, left open": ("anthropic", an(*AB, STOPPED, {"type": "message_stop"}), "c", ["length"], None),
     "anthropic, a finish and no message_stop": ("anthropic", an(*AB, STOPPED), "c", ["length"], None),
-    "anthropic, cut": ("anthropic", an(*AB), "c", ["error", "stop"], CUT_SAID),
-    "anthropic, its own error": ("anthropic", an(*AB, OVERLOADED), "c", ["error", "stop"], "Overloaded"),
-    "anthropic, an error by its event's name": ("anthropic", an(*AB) + b'event: error\ndata: {"message":"it broke"}\n\n', "c", ["error", "stop"], "it broke"),
+    "anthropic, cut": ("anthropic", an(*AB), "c", ["error"], CUT_SAID),
+    "anthropic, its own error": ("anthropic", an(*AB, OVERLOADED), "c", ["error"], "Overloaded"),
+    "anthropic, an error by its event's name": ("anthropic", an(*AB) + b'event: error\ndata: {"message":"it broke"}\n\n', "c", ["error"], "it broke"),
     "google, whole": ("google", gm() + gm("MAX_TOKENS"), "c", ["length"], None),
-    "google, cut": ("google", gm(), "c", ["error", "stop"], CUT_SAID),
-    "google, its own error": ("google", gm() + b'data: {"error":{"code":503,"message":"The model is overloaded."}}\r\n\r\n', "c", ["error", "stop"], "The model is overloaded."),
+    "google, cut": ("google", gm(), "c", ["error"], CUT_SAID),
+    "google, its own error": ("google", gm() + b'data: {"error":{"code":503,"message":"The model is overloaded."}}\r\n\r\n', "c", ["error"], "The model is overloaded."),
 }
 
 
@@ -1933,19 +1938,19 @@ ENDS = {
                                 "s", "r", ["content_filter"], [1000, 9, 9, 1]),
     "out of tokens in a thought": ("claude-x", [(200, [*HMM, {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 700}}])],
                                    "s", "r", ["length"], [1000, 700, 700, 1]),
-    "cut in a thought, and then refused": ("claude-x", [(200, HMM, CUT), (529, OVERLOADED)], "sbbbb", "r", ["error", "stop"], [1000, 6, 2000, 1]),
+    "cut in a thought, and then refused": ("claude-x", [(200, HMM, CUT), (529, OVERLOADED)], "sbbbb", "r", ["error"], [1000, 6, 2000, 1]),
     "cut in a thought, and then answered": ("claude-x", [(200, HMM, CUT), (200, reply("claude-x"))], "sb", "rc", ["stop"], [2000, 26, 2020, 2]),
-    "cut at a tool call's start": ("claude-x", [(200, [START, block("tool_use", id="t", name="f", input={})], CUT)], "s", "t", ["error", "tool_calls"], [1000, 0, 0, 1]),
-    "the provider's own error": ("claude-x", [(200, [START] + [part(type="text_delta", text="seven b")] * 9 + [OVERLOADED])], "s", "c" * 9, ["error", "stop"], [1000, 18, 18, 1]),
-    "text that just ends": ("gpt-x", [(200, CHUNKS)], "s", "cc", ["error", "stop"], [None, 2, 2, 1]),
-    "a tool call that just ends": ("gpt-x", [(200, [delta(tool_calls=CALL)])], "s", "t", ["error", "tool_calls"], [None, 17, 17, 1]),
+    "cut at a tool call's start": ("claude-x", [(200, [START, block("tool_use", id="t", name="f", input={})], CUT)], "s", "t", ["error"], [1000, 0, 0, 1]),
+    "the provider's own error": ("claude-x", [(200, [START] + [part(type="text_delta", text="seven b")] * 9 + [OVERLOADED])], "s", "c" * 9, ["error"], [1000, 18, 18, 1]),
+    "text that just ends": ("gpt-x", [(200, CHUNKS)], "s", "cc", ["error"], [None, 2, 2, 1]),
+    "a tool call that just ends": ("gpt-x", [(200, [delta(tool_calls=CALL)])], "s", "t", ["error"], [None, 17, 17, 1]),
     "a thought that just ends": ("gpt-x", [(200, [delta(reasoning="so")]), (200, reply("gpt-x"))], "sb", "rc", ["stop"], [None, 8, 8, 2]),
     "cut in a thought, and the temperature refused": ("gpt-x", [(200, [delta(reasoning="so")], CUT), (400, COLD), (200, reply("gpt-x"))], "sbb", "rc", ["stop"], [None, 8, 8, 2]),
     "a blocked prompt": ("gemini-x", [(200, [{"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": {"promptTokenCount": 5}}])], "s", "", ["content_filter"], [5, 0, 0, 1]),
     "a thought gemini counts and does not show": ("gemini-x", [(200, [{"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}], "usageMetadata": {"promptTokenCount": 5, "thoughtsTokenCount": 400}}])],
                                                   "s", "", ["length"], [5, 400, 400, 1]),
     # Three times busy, and then another thing to put right, for as long as it is asked.
-    "busy": ("gpt-y", None, "sbbbbsb", "", ["error", "stop"], [0, 0, 0, 0]),
+    "busy": ("gpt-y", None, "sbbbbsb", "", ["error"], [0, 0, 0, 0]),
 }
 
 
@@ -2134,7 +2139,7 @@ def run_ends(binary):
                 now = [a - b for a, b in zip(charged(), before)]
                 check(now[1:] == want[1:] and (0 < now[0] < 100 if want[0] is None else now[0] == want[0]), f"{what}: charged {want} ({now})")
                 used = [(d["usage"]["prompt_tokens"], d["usage"]["completion_tokens"]) for d in docs if d.get("usage")]
-                right = [(want[0], want[1])] if asks == "s" and len(ends) == 1 and want[1] else []
+                right = [(want[0], want[1])] if asks == "s" and ends != ["error"] and want[1] else []
                 right = [(1000, 20) if model == "claude-x" else (7, 8)] if asks != "s" and ends == ["stop"] else right
                 check(used == right, f"{what}: the client is told {right or 'no count'} ({used})")
             gw.log.flush()
@@ -2887,11 +2892,11 @@ def responses_over(gw, how):
         use = next((d["usage"] for d in reversed([strict(e) for e in sse_events(raw)] if stream else [strict(raw)]) if d and d.get("usage")), {})
         check((use.get("prompt_tokens"), use.get("completion_tokens"), use.get("prompt_tokens_details", {}).get("cached_tokens")) == (1000, 50, 400), f"{kind}: the usage ({use})")
         st, msg, fin, raw, p = ask("gpt-5.3-codex", "fail", stream)
-        check(b'The \\"model\\" fell over.' in raw and (st == 502 if not stream else ends(raw) == ["error", "stop"]), f"{kind}: a reply that failed says why ({st}, {ends(raw)})")
+        check(b'The \\"model\\" fell over.' in raw and (st == 502 if not stream else ends(raw) == ["error"]), f"{kind}: a reply that failed says why ({st}, {ends(raw)})")
     for text, want in (("cut", None), ("error", b"it went away")):
         st, msg, fin, raw, p = ask("gpt-5.3-codex", text, True)
         errs = [d["error"] for d in map(strict, sse_events(raw)) if d and "error" in d]
-        check(ends(raw) == ["error", "stop"] and len(errs) == 1 and (want is None or want in raw), f"{how}, streamed: {text}: the client is told ({errs}, {ends(raw)})")
+        check(ends(raw) == ["error"] and len(errs) == 1 and (want is None or want in raw), f"{how}, streamed: {text}: the client is told ({errs}, {ends(raw)})")
     ts, bad = [], []
 
     def one(i):
@@ -2939,6 +2944,150 @@ def run_reasons(binary):
         # A tool loop on an Anthropic-shaped route, by a client that returns what it was given.
         for how, stub, tls in (("https", far, pem), ("http", near, None)):
             thinking_loop(binary, how, shape_route("anthropic", stub.server_address[1], tls))
+    finally:
+        near.shutdown()
+        far.shutdown()
+        folder.cleanup()
+
+
+# What a provider answers with 200 when it breaks a reply off (2.14.2), and what the client is told: None for a reply that
+# is whole. Each is (route, the choice's finish_reason, more in the choice, more in the body, told).
+HALF = "half an ans"
+BROKE = {"code": 502, "message": "Provider disconnected mid-stream", "metadata": {"error_type": "provider_unavailable"}}
+BEHIND_BROKE = {"code": 502, "message": "Provider disconnected unexpectedly", "metadata": {"provider_name": "DeepSeek", "raw": "upstream connect error"}}
+NO_REASON = "the provider ended the reply with an error and gave no reason"
+BROKEN = {
+    "an error in the choice": ("or", "error", {"error": BROKE}, {}, BROKE["message"]),
+    "an error in the choice, and another word": ("or", "stop", {"error": BROKE}, {}, BROKE["message"]),
+    "an error in the choice, and no word": ("or", None, {"error": BROKE}, {}, BROKE["message"]),
+    "an error in the choice, from behind": ("or", "error", {"error": BEHIND_BROKE}, {}, "Provider disconnected unexpectedly (DeepSeek): upstream connect error"),
+    "an error beside the choice": ("or", "error", {}, {"error": BEHIND_BROKE}, "Provider disconnected unexpectedly (DeepSeek): upstream connect error"),
+    "an error with no message": ("or", "error", {}, {"error": {"code": 503, "type": "overloaded"}}, '{"code": 503, "type": "overloaded"}'),
+    "error": ("or", "error", {}, {}, NO_REASON),
+    "error beside an empty one": ("or", "error", {"error": {}}, {"error": {"message": "", "code": 0}}, NO_REASON),
+    "insufficient_system_resource": ("or", "insufficient_system_resource", {}, {}, "the provider broke off the reply: insufficient_system_resource"),
+    "aborted": ("or", "aborted", {}, {}, "the provider broke off the reply: aborted"),
+    "abort": ("or", "abort", {}, {}, "the provider broke off the reply: abort"),
+    "Ollama's error": ("ol", None, {}, {"error": "model runner has unexpectedly stopped"}, "model runner has unexpectedly stopped"),
+    "Ollama's word": ("ol", "error", {}, {}, NO_REASON),
+    "whole, beside {}": ("or", "stop", {}, {"error": {}}, None),
+    "whole, beside a text": ("or", "stop", {"error": ""}, {"error": ""}, None),
+    "whole, beside an empty message": ("or", "stop", {}, {"error": {"message": "", "code": 0}}, None),
+    "whole, beside null": ("or", "stop", {"error": None}, {"error": None}, None),
+    "whole, and no word": ("or", None, {}, {}, None),
+    "whole, by Ollama": ("ol", "stop", {}, {"error": ""}, None),
+}
+BROKEN_CALL = {"id": "c1", "type": "function", "function": {"name": "create_file", "arguments": '{"path": "a'}}
+
+
+class BrokenStub(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    asked = []                                 # s a stream, b a buffered reply
+    mended = False                             # the second reply is whole
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        BrokenStub.asked.append("s" if doc.get("stream") else "b")
+        route, word, choice, top, _ = BROKEN[doc["messages"][-1]["content"]]
+        if self.mended and len(self.asked) > 1:
+            word, choice, top = "stop", {}, {}
+        call = [BROKEN_CALL] if doc.get("tools") else None
+        msg = {"role": "assistant", "content": HALF, **({"tool_calls": call} if call else {})}
+        if self.path == "/api/chat":
+            if call:
+                msg["tool_calls"] = [{"function": {"name": n, "arguments": {"path": "a"}}} for n in ("create_file", "tool0")]
+            end = {"done": True, **({"done_reason": word} if word else {}), **top}
+            out = [{"model": "m", "message": msg, **end}]
+            if doc.get("stream"):
+                out = [{"model": "m", "message": msg, "done": False}, {"model": "m", "message": {"role": "assistant", "content": ""}, **end}]
+            raw, kind = "".join(json.dumps(d) + "\n" for d in out), "application/x-ndjson"
+        elif doc.get("stream"):
+            if call:
+                names = ("create_file", "tool0") if route == "ol" else ("create_file",)
+                msg["tool_calls"] = [{"index": i, **BROKEN_CALL, "id": f"call_{i}", "function": {"name": n, "arguments": "{"}} for i, n in enumerate(names)]
+            if route == "ol" and "error" in top:                # its /v1 gives an error of its own shape
+                top = {"error": {"message": top["error"], "type": "api_error"} if top["error"] else None}
+            evs = [{"choices": [{"index": 0, "delta": msg, "finish_reason": None}]},
+                   {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": word, **choice}], **top}]
+            raw, kind = "".join(f"data: {json.dumps(e)}\n\n" for e in evs) + "data: [DONE]\n\n", "text/event-stream"
+        else:
+            raw, kind = json.dumps({"id": "gen-1", "choices": [{"index": 0, "message": msg, "finish_reason": word, **choice}],
+                                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}, **top}), "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(raw.encode())))
+        self.end_headers()
+        try:
+            self.wfile.write(raw.encode())
+        except OSError:                        # hoosh reads no further than an error
+            pass
+
+
+def run_broken(binary):
+    print("broken")
+    folder = tempfile.TemporaryDirectory()
+    pem = self_signed(folder.name)
+    near, far = serve(BrokenStub), serve(BrokenStub, pem)
+
+    def routes(stub, tls, retries):
+        port = stub.server_address[1]
+        return (shape_route("openrouter", port, tls, '"or"') + shape_route("ollama", port, tls, '"ol"')
+                + f"[[retry]]\nmax_retries = {retries}\nbase_delay_ms = 1\nmax_delay_ms = 1\n")
+    try:
+        for how, stub, tls in (("http", near, None), ("https", far, pem)):
+            gw = Gateway(binary, routes(stub, tls, 0))
+            try:
+                for what, (route, _, _, _, want) in BROKEN.items():
+                    for tools in (False, True):
+                        ask = {"model": route, "messages": [{"role": "user", "content": what}], **({"tools": TOOLS} if tools else {})}
+                        name = f"{how}, {what}{', with a call' if tools else ''}"
+                        st, raw = gw.req("/v1/chat/completions", ask)
+                        doc = strict(raw) or {}
+                        if want:
+                            msg = doc.get("error", {}).get("message", "")
+                            right = msg.startswith("upstream provider returned HTTP ") and msg.endswith(": " + want)
+                            check(st == 502 and right and HALF not in raw.decode(), f"{name}, buffered: {want} ({st}, {raw[:300]})")
+                        else:
+                            ch = doc.get("choices", [{}])[0]
+                            check((st, ch.get("message", {}).get("content"), ch.get("finish_reason")) == (200, HALF, "tool_calls" if tools else "stop"),
+                                  f"{name}, buffered: the reply ({st}, {raw[:300]})")
+                        BrokenStub.asked = []
+                        st, raw = gw.req("/v1/chat/completions", dict(ask, stream=True))
+                        docs = [d for d in map(strict, sse_events(raw)) if d]
+                        told = [d["error"]["message"] for d in docs if "error" in d]
+                        ends = [d["choices"][0]["finish_reason"] for d in docs if d.get("choices") and d["choices"][0].get("finish_reason")]
+                        text = gathered(raw)[0]["content"]
+                        say = want                         # an error with no message: the body has it whole
+                        if want and want[0] == "{":
+                            say = "the provider reported an error mid-stream but gave no message"
+                        good = (([say], ["error"]) if want else ([], ["tool_calls" if tools else "stop"])) + (HALF, ["s"])
+                        check((told, ends, text, BrokenStub.asked) == good and raw.endswith(b"data: [DONE]\n\n"),
+                              f"{name}, streamed: {want or 'the reply'} ({told}, {ends}, {text!r}, asked {BrokenStub.asked})")
+                        if route == "ol" and tools:
+                            ids = [(c["id"], c["function"]["name"]) for c in gathered(raw)[0]["tool_calls"]]
+                            check(ids == [("call_0", "create_file"), ("call_1", "tool0")], f"{name}, streamed: two calls, told apart ({ids})")
+                with open(gw.log.name, "rb") as f:
+                    log = f.read().decode("utf-8", "replace")
+                check(all(w in log for w in (NO_REASON, BROKE["message"], "aborted", "model runner has unexpectedly stopped")), f"{how}: the log has each")
+                check(HALF not in log, f"{how}: and none of the model's words")
+                check(log.count("no finish_reason") == 1, f"{how}: a reply with no word of its end is in the log, once ({log.count('no finish_reason')})")
+                check(gw.proc.poll() is None, f"{how}: the gateway stayed up")
+            finally:
+                gw.stop()
+            # Asked again, as after any 502; one that does not get better is given up.
+            gw = Gateway(binary, routes(stub, tls, 2))
+            try:
+                for what in ("an error in the choice", "error", "Ollama's word"):
+                    for mended, asked, status in ((False, 3, 502), (True, 2, 200)):       # a reply is cached, and an error is not
+                        BrokenStub.asked, BrokenStub.mended = [], mended
+                        st, raw = gw.req("/v1/chat/completions", {"model": BROKEN[what][0], "messages": [{"role": "user", "content": what}]})
+                        check((st, len(BrokenStub.asked)) == (status, asked), f"{how}, {what}: asked {asked} times, {status} ({st}, {BrokenStub.asked})")
+            finally:
+                BrokenStub.mended = False
+                gw.stop()
     finally:
         near.shutdown()
         far.shutdown()
@@ -3527,6 +3676,7 @@ if __name__ == "__main__":
     run_gemini(bin_path)
     run_replay(bin_path)
     run_reasons(bin_path)
+    run_broken(bin_path)
     run_responses(bin_path)
     run_vision(bin_path)
     run_client(bin_path)

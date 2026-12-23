@@ -1,11 +1,14 @@
-# The reason of a 200 that is an error is the whole body, the model's words included — open
+# The reason of a 200 that is an error is the whole body, the model's words included — RESOLVED
 
-**Status:** 🟡 **OPEN**. Seen on 2026-12-22 against hoosh 2.13.4, 2.14.0 and the unreleased 2.14.1 tree with stand-in providers. **Not seen on
-a real provider.**
-**Placement:** unpinned.
+**Status:** ✅ **RESOLVED** in hoosh 2.14.2 ([CHANGELOG](../../../../CHANGELOG.md), *Fixed — a reply that its provider broke off*).
+The reason is read from the error, and only the error's own bytes are looked at, so the model's words cannot be in it. An error with no
+message is given as it is, without the rest of the body. Both small things at the end are in as well: an error that says nothing is none, in
+a body and in a stream. `scripts/wire-smoke.py`'s `broken` run has each shape. **Not seen on a real provider.** thoth needs no change.
+**Seen** on 2026-12-22 against hoosh 2.13.4, 2.14.0 and the unreleased 2.14.1 tree with stand-in providers.
+**Placement:** 2.14.2.
 **Discovered:** 2026-12-22, checking thoth 0.63.1 against 2.13.4.
 **Severity:** Medium. The reason may be missing, and a client that acts on a reason can act on what the model wrote.
-**Affects:** hoosh 2.13.4 and 2.14.0. Before 2.13.4 such a reply passed for a whole one.
+**Affects:** hoosh 2.13.4 to 2.14.1. Before 2.13.4 such a reply passed for a whole one.
 
 ## Summary
 

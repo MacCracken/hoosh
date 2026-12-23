@@ -5,6 +5,56 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.14.2] — 2026-12-23
+
+**A reply that its provider broke off is an error to the client, wherever the provider says so, and the reason is the provider's own
+words.** Half an answer read as a whole one when the error was inside the choice, or was only a word, and a tool call in it was
+run.
+
+**4194 assertions** in 267 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(690/1267, 54%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1247 checks, 1069 in
+2.14.1). The x86_64, aarch64 and AGNOS builds compile. The new tests were tried on 24 deliberate faults, and each was caught.
+
+⚠ **Not seen on a real provider.** The stubs answer as OpenRouter, DeepSeek, Mistral and vLLM document it. The aarch64 and AGNOS builds
+were not run.
+
+⚠ **What changes for a client.**
+- **A stream that ends in an error has one `finish_reason`, `"error"`.** After it came a chunk with `"stop"`, or with `"tool_calls"` when
+  there had been a call, and a client that goes by the last one it reads took the reply for a whole one. The usage chunk and `[DONE]`
+  come as before.
+- **More replies are errors:** a 502 that is retried, as any 502 is, or an error in the stream. They were a 200 with `"stop"`.
+
+### Fixed — a reply that its provider broke off
+
+Both reported by thoth: [an error inside a choice](docs/development/issues/archived/2026-12-22-thoth-an-error-inside-a-choice-ends-as-a-whole-answer.md)
+and [the reason of a 200](docs/development/issues/archived/2026-12-22-thoth-the-reason-of-a-200-is-the-models-own-words.md).
+
+- **An error in the choice is read** as one beside it is, in a body and in a stream. OpenRouter puts it there beside what there was of
+  the answer.
+- **So is a word for one with no error beside it:** `error` (OpenRouter, Mistral, vLLM), `insufficient_system_resource` and `aborted`
+  (DeepSeek), `abort` (vLLM). The client is told "the provider ended the reply with an error and gave no reason", or the word.
+- **The reason comes from the error alone.** Beside half an answer it was the start of the provider's body, with the model's words in it.
+  An Ollama refusal is its text now, not the JSON around it.
+- **An error that says nothing is none,** as `{}`, `""` or `{"message":"","code":0}` beside a whole answer. The first two ended a stream, and
+  the last was a 502 too.
+- **A reply with no finish reason at all** is passed on as whole, as before, since some servers never give one. The log says so, once
+  for each model.
+- **A `finish_reason` inside a tool call's arguments** is not the reply's.
+- Mistral's `model_length` is `length`. It was `stop`.
+
+### Fixed — found on the way
+
+- **A tool call streamed from Ollama had no `index`,** which OpenAI's format requires and by which a client tells the calls of one message
+  apart. Calls that came on lines of their own, with no id, were all `call_0`. Only plain `http://` routes were affected.
+- **A refused request kept memory for good:** 0.5 to 3.3 KB for each that a provider refused, and 0.4 KB for a 405 and most of hoosh's own
+  400s. They keep nothing now.
+
+### Benchmarks
+
+64 rows, none new. Against 2.14.1's, built again, the median of the rows is unchanged. The two were run in turn twice as these
+were recorded and five times more. Two rows were over 5% slower in both: `batch_split_4` takes 467 ns (405) and `cache_get_hit` 56
+(52). Neither's code changed, and what moved them was not looked for.
+
 ## [2.14.1] — 2026-12-22
 
 **An agent on a current OpenAI model has its tools and its reasoning together. hoosh asks for such a request on OpenAI's Responses

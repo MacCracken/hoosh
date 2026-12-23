@@ -209,24 +209,22 @@ fn http_not_found(cfd) {
 # 2.10.2: the three writers of hoosh's error envelope (these two and _resp_err) escape `msg`. They pasted it between
 # quotes, and for an upstream failure it holds a provider's bytes: a `"` in it ended the JSON string early, so the
 # client could not read the answer, and a provider could write keys into hoosh's `error` object. A batch answer embeds
-# each item's body as it stands, so one such item spoiled the items around it.
+# each item's body as it stands, so one such item spoiled the items around it. 2.14.2: they are written in the request
+# arena, as is the 405 below: on the heap, every refused request kept its answer.
 fn http_bad_request(cfd, msg) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 96 + strlen(msg) * 2);
     str_builder_add_cstr(sb, "{\"error\":{\"message\":\"");
     sb_add_json_escaped(sb, msg);
     str_builder_add_cstr(sb, "\",\"type\":\"invalid_request_error\"}}");
-    var body = str_builder_build(sb);
-    var bd = to_cstr(body);
-    return http_respond(cfd, "400", "Bad Request", bd, str_len(body));
+    return http_respond(cfd, "400", "Bad Request", sb_cstr(sb), sb_len(sb));
 }
 
 fn http_method_not_allowed(cfd, allow) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 128 + strlen(allow));
     str_builder_add_cstr(sb, "{\"error\":{\"message\":\"method not allowed, use ");
     str_builder_add_cstr(sb, allow);
     str_builder_add_cstr(sb, "\",\"type\":\"invalid_request_error\"}}");
-    var body = str_builder_build(sb);
-    return http_respond(cfd, "405", "Method Not Allowed", to_cstr(body), str_len(body));
+    return http_respond(cfd, "405", "Method Not Allowed", sb_cstr(sb), sb_len(sb));
 }
 
 # ── how large a request's body may be (2.13.2) ──
@@ -279,13 +277,11 @@ fn http_refused_drain(cfd, left, buf, cap) {
 }
 
 fn http_error(cfd, status, status_text, msg) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 96 + strlen(msg) * 2);
     str_builder_add_cstr(sb, "{\"error\":{\"message\":\"");
     sb_add_json_escaped(sb, msg);
     str_builder_add_cstr(sb, "\",\"type\":\"server_error\"}}");
-    var body = str_builder_build(sb);
-    var bd = to_cstr(body);
-    return http_respond(cfd, status, status_text, bd, str_len(body));
+    return http_respond(cfd, status, status_text, sb_cstr(sb), sb_len(sb));
 }
 
 # ── Deferred response descriptor ──────────────

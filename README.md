@@ -16,10 +16,10 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~26,300 lines / 59 files (+ 3 vendored distlib bundles) |
+| **Source** | ~26,500 lines / 59 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4107 assertions, 261 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 4194 assertions, 267 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 64 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -188,7 +188,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "2.14.1"
+tag = "2.14.2"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -325,7 +325,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (4107 assertions across 261 groups, and 74 for the client bundle)
+# Run tests (4194 assertions across 267 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

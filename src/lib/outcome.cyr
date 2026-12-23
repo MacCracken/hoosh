@@ -20,12 +20,14 @@ enum OutcomeFinish {
     FIN_LENGTH         = 1;
     FIN_TOOL_CALLS     = 2;
     FIN_CONTENT_FILTER = 3;
+    FIN_ERROR          = 4;         # the provider broke the reply off (2.14.2)
 }
 
 fn outcome_finish_name(f) {
     if (f == FIN_LENGTH) { return "length"; }
     if (f == FIN_TOOL_CALLS) { return "tool_calls"; }
     if (f == FIN_CONTENT_FILTER) { return "content_filter"; }
+    if (f == FIN_ERROR) { return "error"; }
     return "stop";
 }
 
@@ -80,22 +82,52 @@ fn outcome_gemini_finish(data, dlen) {
     return outcome_finish_gemini(_json_extract_str_in(data, dlen, "finishReason", 12, &fw, 64));
 }
 
-# OpenAI-compatible finish_reason, and Ollama's done_reason, which uses the same words.
+# OpenAI-compatible finish_reason, and Ollama's done_reason, which uses the same words. 2.14.2: and those by which a
+# provider says that it broke the reply off, where half an answer read as a whole one: `error` (OpenRouter, Mistral,
+# vLLM), `insufficient_system_resource` and `aborted` (DeepSeek), `abort` (vLLM). Mistral's `model_length` is the
+# context's length.
 fn outcome_finish_openai(raw) {
-    if (_oc_is(raw, "length") == 1) { return FIN_LENGTH; }
+    if (_oc_is(raw, "length") == 1 || _oc_is(raw, "model_length") == 1) { return FIN_LENGTH; }
     if (_oc_is(raw, "tool_calls") == 1) { return FIN_TOOL_CALLS; }
     if (_oc_is(raw, "function_call") == 1) { return FIN_TOOL_CALLS; }
     if (_oc_is(raw, "content_filter") == 1) { return FIN_CONTENT_FILTER; }
+    if (_oc_is(raw, "error") == 1 || _oc_is(raw, "insufficient_system_resource") == 1) { return FIN_ERROR; }
+    if (_oc_is(raw, "aborted") == 1 || _oc_is(raw, "abort") == 1) { return FIN_ERROR; }
     if (raw == 0) { return FIN_NONE; }
     if (strlen(raw) == 0) { return FIN_NONE; }
     return FIN_STOP;
 }
 
+# The word an OpenAI-shaped reply or chunk ends with, its first choice's own, or Ollama's (`ollama` = 1), as a cstr in
+# the 64 bytes at `buf`; 0 when there is none. 2.14.2: it was the first of that name at any depth, which can be an
+# argument of a tool call.
+fn outcome_finish_word(p, len, ollama, buf) {
+    var i = 0 - 1;
+    if (ollama == 1) { i = _json_own_value(p, len, _json_ws(p, len, 0), "done_reason", 11); }
+    else { i = _json_own_value(p, len, _oc_first_choice(p, len), "finish_reason", 13); }
+    var s[16];
+    if (i < 0 || _oc_str_at(p, len, i, &s) == 0) { return 0; }
+    var n = load64(&s + 8);
+    if (n > 63) { n = 63; }
+    memcpy(buf, load64(&s), n);
+    store8(buf + n, 0);
+    return buf;
+}
+
+# What a client is told of a reply that ended with `word` (FIN_ERROR) and no error beside it, in `a`.
+fn outcome_broke_text(a, word) {
+    if (streq(word, "error") == 1) { return "the provider ended the reply with an error and gave no reason"; }
+    var sb = sb_room_a(a, 128);
+    str_builder_add_cstr(sb, "the provider broke off the reply: ");
+    str_builder_add_cstr(sb, word);
+    return sb_cstr(sb);
+}
+
 # The finish to report for a completion that `tools` = 1 called tools in: OpenAI's contract is "tool_calls"
-# whenever the reply carries calls, whatever the provider's own word was; a length or a filter still wins,
+# whenever the reply carries calls, whatever the provider's own word was; a length, a filter or an error still wins,
 # because a cut-off or declined reply must not read as a clean request for tools.
 fn outcome_finish_final(f, tools) {
-    if (f == FIN_LENGTH || f == FIN_CONTENT_FILTER) { return f; }
+    if (f == FIN_LENGTH || f == FIN_CONTENT_FILTER || f == FIN_ERROR) { return f; }
     if (tools == 1) { return FIN_TOOL_CALLS; }
     if (f == FIN_NONE) { return FIN_STOP; }
     return f;
@@ -343,7 +375,7 @@ fn outcome_feed_anthropic(st, data, dlen) {
 # the request carried stream_options.include_usage, or always by some providers).
 fn outcome_feed_openai(st, data, dlen) {
     var fw[64];
-    var f = outcome_finish_openai(_json_extract_str_in(data, dlen, "finish_reason", 13, &fw, 64));
+    var f = outcome_finish_openai(outcome_finish_word(data, dlen, 0, &fw));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     if (_json_value_pos(data, dlen, "usage", 5) >= 0) {
         _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "prompt_tokens", 13));
@@ -377,7 +409,7 @@ fn outcome_feed_ollama(st, line, len) {
     _oc_set_if(st, OC_PTOK, _oc_int(line, len, "prompt_eval_count", 17));
     _oc_set_if(st, OC_CTOK, _oc_int(line, len, "eval_count", 10));
     var fw[64];
-    var f = outcome_finish_openai(_json_extract_str_in(line, len, "done_reason", 11, &fw, 64));
+    var f = outcome_finish_openai(outcome_finish_word(line, len, 1, &fw));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     return 1;
 }
@@ -468,18 +500,22 @@ fn _oc_spans_clear(think, text) {
     return 0;
 }
 
+# The index of the first of an OpenAI-shaped reply's or chunk's `choices`, or -1.
+fn _oc_first_choice(p, len) {
+    var i = _json_own_value(p, len, _json_ws(p, len, 0), "choices", 7);
+    if (i < 0 || load8(p + i) != 91) { return 0 - 1; }
+    return _json_ws(p, len, i + 1);
+}
+
 # An OpenAI-shaped chunk: choices[0].delta. DeepSeek, llama.cpp and most local servers call the thinking
 # `reasoning_content`; OpenRouter, vLLM and Ollama's /v1 call it `reasoning`, and some send the same text under both,
 # so it is taken once. A chunk with no delta object is read as before 2.13.1: the first "content" in it. `a` is for a
 # content in more than one part (_oc_piece); nothing else here allocates.
 fn stream_text_openai(a, data, dlen, think, text) {
     _oc_spans_clear(think, text);
-    var i = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "choices", 7);
-    if (i >= 0 && load8(data + i) == 91) {
-        i = _json_own_value(data, dlen, _json_ws(data, dlen, i + 1), "delta", 5);
-        if (i >= 0 && load8(data + i) == 123) {
-            return _oc_message(a, data, dlen, i, "reasoning_content", "reasoning", think, text);
-        }
+    var i = _json_own_value(data, dlen, _oc_first_choice(data, dlen), "delta", 5);
+    if (i >= 0 && load8(data + i) == 123) {
+        return _oc_message(a, data, dlen, i, "reasoning_content", "reasoning", think, text);
     }
     return _oc_first_content(data, dlen, text);
 }
@@ -513,12 +549,9 @@ fn reply_read(a, p, len, is_anthropic, think, text) {
         if (i >= 0 && load8(p + i) == 91) { _oc_parts(a, p, len, i, think, text); }
         return 0;
     }
-    i = _json_own_value(p, len, top, "choices", 7);
-    if (i >= 0 && load8(p + i) == 91) {
-        i = _json_own_value(p, len, _json_ws(p, len, i + 1), "message", 7);
-        if (i >= 0 && load8(p + i) == 123) {
-            return _oc_message(a, p, len, i, "reasoning_content", "reasoning", think, text);
-        }
+    i = _json_own_value(p, len, _oc_first_choice(p, len), "message", 7);
+    if (i >= 0 && load8(p + i) == 123) {
+        return _oc_message(a, p, len, i, "reasoning_content", "reasoning", think, text);
     }
     i = _json_own_value(p, len, top, "message", 7);
     if (i >= 0 && load8(p + i) == 123) { return _oc_message(a, p, len, i, "thinking", 0, think, text); }

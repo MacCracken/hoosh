@@ -1578,8 +1578,10 @@ fn _json_arr_span_in(p, len, key, keylen, out) {
 
 # Emit one OpenAI tool_call object into sb from (id, name, args-object span).
 # 2.11.2: each field appended in place (a str_new copy of each on the heap through 2.11.1).
-fn _emit_tool_call(sb, id_p, id_l, nm_p, nm_l, args_p, args_l) {
-    str_builder_add_cstr(sb, "{\"id\":\"");
+# `at` is the call's `index` in a stream, and -1 in a whole reply, which has none (2.14.2).
+fn _emit_tool_call(sb, at, id_p, id_l, nm_p, nm_l, args_p, args_l) {
+    _emit_tool_index(sb, at);
+    str_builder_add_cstr(sb, "\"id\":\"");
     sb_add_bytes(sb, id_p, id_l);
     str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
     sb_add_bytes(sb, nm_p, nm_l);
@@ -1593,14 +1595,25 @@ fn _emit_tool_call(sb, id_p, id_l, nm_p, nm_l, args_p, args_l) {
 # JSON string value (i.e. its `"` and `\` are escaped in the source bytes). Emitted verbatim —
 # running it through _json_esc_span would escape the escapes and double-encode the arguments.
 # 2.6.1: used by _ollama_tool_calls for builds that already send the OpenAI string form.
-fn _emit_tool_call_encoded(sb, id_p, id_l, nm_p, nm_l, args_p, args_l) {
-    str_builder_add_cstr(sb, "{\"id\":\"");
+fn _emit_tool_call_encoded(sb, at, id_p, id_l, nm_p, nm_l, args_p, args_l) {
+    _emit_tool_index(sb, at);
+    str_builder_add_cstr(sb, "\"id\":\"");
     sb_add_bytes(sb, id_p, id_l);
     str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
     sb_add_bytes(sb, nm_p, nm_l);
     str_builder_add_cstr(sb, "\",\"arguments\":\"");
     if (args_l > 0) { sb_add_bytes(sb, args_p, args_l); } else { str_builder_add_cstr(sb, "{}"); }
     str_builder_add_cstr(sb, "\"}}");
+    return 0;
+}
+
+# A call's opening brace, and its `index` when it has one.
+fn _emit_tool_index(sb, at) {
+    str_builder_putc(sb, '{');
+    if (at < 0) { return 0; }
+    str_builder_add_cstr(sb, "\"index\":");
+    str_builder_add_int(sb, at);
+    str_builder_putc(sb, ',');
     return 0;
 }
 
@@ -1635,7 +1648,7 @@ fn _anthropic_tool_calls(rb, rbl) {
                         var ap = 0;
                         var al = 0;
                         if (inf != 0) { ap = load64(inf); al = load64(inf + 8); }
-                        _emit_tool_call(sb, load64(idf), load64(idf + 8),
+                        _emit_tool_call(sb, 0 - 1, load64(idf), load64(idf + 8),
                           load64(nmf), load64(nmf + 8), ap, al);
                         first = 0;
                     }
@@ -1667,7 +1680,11 @@ fn _anthropic_tool_calls(rb, rbl) {
 # Tolerant on input: `arguments` is taken as an object span when it is one, and as an
 # already-encoded string when it is one (some builds/proxies do send the OpenAI form) — the
 # string case is emitted verbatim, since re-escaping an escaped string double-encodes it.
-fn _ollama_tool_calls(rb, rbl) {
+#
+# 2.14.2: `seq` is 0 for a reply, and for a stream the calls sent so far, as for _gemini_tool_calls. A streamed call had
+# no `index`, by which a client tells the calls of one message apart, and those that came each on its own line with no
+# id were all "call_0".
+fn _ollama_tool_calls(rb, rbl, seq) {
     var spb[16];
     var span = _json_arr_span_in(rb, rbl, "tool_calls", 10, &spb);
     if (span == 0) { return 0; }
@@ -1679,6 +1696,7 @@ fn _ollama_tool_calls(rb, rbl) {
     str_builder_putc(sb, '[');
     var first = 1;
     var idx = 0;
+    if (seq != 0) { idx = load64(seq); }
     var i = 1;
     while (i < cl) {
         var ch = load8(cp + i);
@@ -1707,21 +1725,24 @@ fn _ollama_tool_calls(rb, rbl) {
                         idl = sb_len(idb);
                     }
                     if (first == 0) { str_builder_putc(sb, ','); }
+                    var at = 0 - 1;
+                    if (seq != 0) { at = idx; }
                     var argo = _json_obj_obj_span(fp, fl, "arguments", 9);
                     if (argo != 0) {
-                        _emit_tool_call(sb, idp, idl, load64(nmf), load64(nmf + 8),
+                        _emit_tool_call(sb, at, idp, idl, load64(nmf), load64(nmf + 8),
                           load64(argo), load64(argo + 8));
                     } else {
                         var args = _json_obj_str_field(fp, fl, "arguments", 9);
                         if (args != 0) {
-                            _emit_tool_call_encoded(sb, idp, idl, load64(nmf), load64(nmf + 8),
+                            _emit_tool_call_encoded(sb, at, idp, idl, load64(nmf), load64(nmf + 8),
                               load64(args), load64(args + 8));
                         } else {
-                            _emit_tool_call(sb, idp, idl, load64(nmf), load64(nmf + 8), 0, 0);
+                            _emit_tool_call(sb, at, idp, idl, load64(nmf), load64(nmf + 8), 0, 0);
                         }
                     }
                     first = 0;
                     idx = idx + 1;
+                    if (seq != 0) { store64(seq, idx); }
                 }
             }
             i = oe;
@@ -1804,6 +1825,15 @@ fn _forward_refused(route, model, gen, tools, st, body, len) {
     if (openai_refusal_fix(route, model, gen, tools) == 1) { return FWD_AGAIN; }
     hlog_warn(provider_err_log_line());
     return FWD_PERMANENT;
+}
+
+# A reply in OpenAI's shape, or a stream at its [DONE], with no word of its end (2.14.2): it is passed on as a whole
+# one, as it was, for a server may leave the word out of every reply. The log says so once for each model. An older
+# Ollama does leave it out.
+fn reply_end_unsaid(prov, model, finish) {
+    if (finish != FIN_NONE || prov == PROV_OLLAMA) { return 0; }
+    _sampling_note(model, "gave a reply with no finish_reason, which is taken for a whole one");
+    return 1;
 }
 
 fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw, tools_len, gen) {
@@ -1904,10 +1934,26 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         rb = http_body(resp);
         rbl = http_body_len(resp);
     }
-    # 2.13.4: a refusal that came as a 200
+    # 2.13.4: a refusal that came as a 200. 2.14.2: its reason is looked for in the error alone, for the rest of the
+    # body is the model's words, and those went to the client when the error had no `message`.
     var est = body_error_status(rb, rbl);
     if (est != 0) {
-        return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), est, rb, rbl);
+        var ea = _own_error(rb, rbl);
+        return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), est, rb + ea,
+          _json_value_end(rb, rbl, ea) - ea);
+    }
+    # 2.14.2: or a reply that ends with a word for one, and no more
+    var finish = FIN_NONE;
+    var fw[64];
+    if (is_responses + is_anthropic + is_google == 0) {
+        var word = outcome_finish_word(rb, rbl, route_provider(route) == PROV_OLLAMA, &fw);
+        finish = outcome_finish_openai(word);
+        if (finish == FIN_ERROR) {
+            var broke = outcome_broke_text(a, word);
+            provider_err_set(502, broke, strlen(broke));
+            return 0;
+        }
+        reply_end_unsaid(route_provider(route), model, finish);
     }
 
     # 2.11.2 (ADR 013): the reply text in the request arena, as the record that carries it; the completion body copies
@@ -1969,7 +2015,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
             # tool_calls were forwarded raw, handing clients an OBJECT `arguments` where the
             # OpenAI contract promises a JSON-encoded string.
             if (route_provider(route) == PROV_OLLAMA) {
-                tool_calls = _ollama_tool_calls(rb, rbl);
+                tool_calls = _ollama_tool_calls(rb, rbl, 0);
             } else {
                 tool_calls = _extract_openai_tool_calls(rb, rbl);
             }
@@ -1978,20 +2024,14 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
 
     # 2.8.0: how the provider says the reply ended (outcome.cyr) — a reply cut at max_tokens and a classifier
     # refusal no longer read as a clean stop. Ollama's native shape says done_reason, in OpenAI's words.
-    # 2.11.2: the word is read on the stack (ADR 013).
-    var finish = FIN_NONE;
-    var fw[64];
+    # 2.11.2: the word is read on the stack (ADR 013). 2.14.2: OpenAI's shape and Ollama's have been read by then.
     if (is_responses == 1) {
         finish = responses_finish(rb, rbl, _json_ws(rb, rbl, 0));
     } elif (is_anthropic == 1) {
         finish = outcome_finish_anthropic(_json_extract_str_in(rb, rbl, "stop_reason", 11, &fw, 64));
-    } else { if (is_google == 1) {
-            finish = outcome_gemini_finish(rb, rbl);
-        } else { if (route_provider(route) == PROV_OLLAMA) {
-                finish = outcome_finish_openai(_json_extract_str_in(rb, rbl, "done_reason", 11, &fw, 64));
-            } else {
-                finish = outcome_finish_openai(_json_extract_str_in(rb, rbl, "finish_reason", 13, &fw, 64));
-            } } }
+    } elif (is_google == 1) {
+        finish = outcome_gemini_finish(rb, rbl);
+    }
 
     # Result: text(0) thinking(8, 0 for none; 2.13.2) ptok(16) ctok(24) tool_calls(32) finish(40) cache_read(48)
     # cache_write(56) 1-hour writes(64), FWD_RESULT bytes: 2.8.0 grew it by the finish slot, 2.13.0 by the cached part

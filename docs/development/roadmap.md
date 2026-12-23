@@ -8,7 +8,7 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.14.1 (cyrius 6.7.24). A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
+**Current**: v2.14.2 (cyrius 6.7.24). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
 A client's `reasoning_effort` reaches Ollama as the model takes it
 ([ADR 012](../decisions/012-live-model-catalog.md#addendum-2140-what-an-ollama-models-thinking-takes)), and a tentib route applies
