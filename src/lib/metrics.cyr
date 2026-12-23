@@ -153,7 +153,7 @@ fn metrics_emit_latency(sb) {
 # handlers.cyr's handle_metrics writes it out; through 2.9.20 it was built there, and the tests had a copy of
 # the token block.
 fn metrics_render() {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 8192);
     str_builder_add_cstr(sb, "# HELP hoosh_requests_total Total inference requests\n");
     str_builder_add_cstr(sb, "# TYPE hoosh_requests_total counter\n");
     str_builder_add_cstr(sb, "hoosh_requests_total ");
@@ -195,5 +195,5 @@ fn metrics_render() {
     str_builder_add_cstr(sb, "hoosh_events_published_total ");
     str_builder_add_int(sb, events_total_published());
     str_builder_add_cstr(sb, "\n");
-    return str_builder_build(sb);
+    return str_builder_build_a(req_arena(), sb);
 }

@@ -16,10 +16,10 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~27,000 lines / 60 files (+ 3 vendored distlib bundles) |
+| **Source** | ~27,000 lines / 61 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4484 assertions, 277 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 4554 assertions, 282 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 69 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -296,7 +296,8 @@ tokens = "your-secret-token"
 
 # In-process speech (2.12.2): POST /v1/audio/speech through shabda and svara, with no socket.
 # Voices male, female and child; wav or pcm at 24 kHz. It serves no chat, even with no `models`.
-# A request keeps about 1 KB per input byte inside shabda and svara (filed upstream): rate-limit it.
+# Requests render at once, each on a core of its own while it renders (2.15.2), and keep 5.4 KB each inside svara:
+# rate-limit it.
 # [[providers]]
 # type = "svara"
 # models = ["tts-1", "svara"]
@@ -319,31 +320,32 @@ tokens = "your-secret-token"
 `hoosh-<version>-data.tar.gz` beside the binary: extract it, for example into
 `/opt/hoosh`, and set `[hardware] data_dir = "/opt/hoosh"` or
 `AI_HWACCEL_DATA_DIR=/opt/hoosh`. A source checkout run from the repo root needs
-neither. `hoosh serve` logs a warning when either file is missing.
+neither. `hoosh serve` logs a warning when either file is missing. They are read once: after replacing or
+adding one, reload (`POST /v1/admin/reload`).
 
 ---
 
 ## Testing
 
 ```bash
-# Run tests (4484 assertions across 277 groups, and 74 for the client bundle)
+# Run tests (4554 assertions across 282 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
-# Run benchmarks (54 operations)
+# Run benchmarks (70 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 
-`tests/hoosh.tcyr` includes 49 of the 55 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
+`tests/hoosh.tcyr` includes 53 of the 59 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
 `scripts/coverage.sh` lists them). `scripts/wire-smoke.py` runs a real gateway at stub providers and reads it as a
 strict client does. The suite covers: error/HTTP mapping, routing (4 strategies), token budgets,
 cache + cost, queue priority, health FSM, rate limiting, metrics, audit chain
 (HMAC-SHA256), config (TOML), JSON, token counting, DLP, cosine similarity, auth,
 tool-call conversion + pruning, the check on client JSON spliced into a provider's body (2.12.4), MCP dispatch and szál's tool groups, batch parsing + lane pool, and
 observability (latency buckets, the trace context and its child span, a request's spans in both of OTLP's forms), the request arena and
-what crosses out of it, the keepers that recycle what they drop (the cache, the audit chain, the OTLP ring; 2.11.2),
-in-process ternary inference (models trained and served through tentib), and speech (the streamed crossfade and the
-plan checked against svara's own code, sample for sample; 2.12.2).
+what crosses out of it, the keepers that recycle what they drop (the cache, the audit chain, the OTLP ring; 2.11.2; batches, 2.15.2),
+in-process ternary inference (models trained and served through tentib), and speech (the plan and the render
+checked against svara's own code, sample for sample, on four threads at once too; 2.12.2, 2.15.2).
 
 ---
 

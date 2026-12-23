@@ -47,12 +47,16 @@ long (default 60) and different from the last, so shabda converts and svara rend
 of arguments come in one piece. 1100 go first, so that hoosh's memory of calls (1024 of them) is full. Use it with
 --cache-max. --tool-args N has the fake of --provider anthropic stream a call with N bytes of arguments in one piece.
 
+2.15.2: --sweep asks every endpoint in turn, 100 times each on one gateway, and prints what each request kept by
+alloc_used(), so it needs a probe build. --get PATH --post BODY sends BODY to PATH instead, a JSON text in which every @ is the request's number.
+
 2.15.1: --semantic N turns on the semantic cache, whose lookup embeds each chat; the fake answers with N numbers that are
 unlike any before. With --cache-max it measures a full index.
 
 Usage: scripts/memory-growth.py [build/hoosh] [requests]   (defaults: build/hoosh, 3000)
        scripts/memory-growth.py build/hoosh-probe 500 --stream-only --chunks 100
        scripts/memory-growth.py build/hoosh 3000 --get /v1/models/catalog --tags 200 --shape claude
+       scripts/memory-growth.py build/hoosh-probe 500 --get /v1/tokens/check --post '{"pool": "default", "tokens": 1}'
        scripts/memory-growth.py build/hoosh-probe 2000 --cache-max 100
        scripts/memory-growth.py build/hoosh-probe 2000 --hits
        scripts/memory-growth.py build/hoosh-probe 500 --speech --input-bytes 400
@@ -63,6 +67,7 @@ import argparse
 import http.server
 import json
 import os
+import pathlib
 import random
 import socketserver
 import subprocess
@@ -235,6 +240,58 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
                    newline=bool(req.get("stream")))
 
 
+# --sweep: every endpoint but the ones that stop or change the gateway: (path, the JSON to POST or None).
+CHAT = '{"model": "llama3", "messages": [{"role": "user", "content": "sweep @"}]}'
+SWEEP = [
+    ("/v1/health", None), ("/v1/health/providers", None), ("/v1/health/heartbeat", None), ("/v1/models", None),
+    ("/v1/models/catalog", None), ("/api/tags", None), ("/v1/costs", None), ("/v1/audit", None), ("/v1/cache/stats", None),
+    ("/v1/tools/list", None), ("/v1/events/recent", None), ("/v1/tokens/pools", None), ("/v1/queue/status", None),
+    ("/v1/hardware", None), ("/v1/hardware/models", None), ("/v1/hardware/compatible-models", None),
+    ("/v1/hardware/telemetry", None), ("/metrics", None), ("/", None), ("/nowhere/@", None),
+    ("/v1/tokens/check", '{"pool": "default", "tokens": 1}'), ("/v1/tokens/check", '{"pool": "none @", "tokens": 1}'),
+    ("/v1/tokens/check", '{"pool"'), ("/v1/tokens/reserve", '{"pool": "default", "tokens": 1}'),
+    ("/v1/tokens/report", '{"pool": "default", "reserved": 1, "actual": 0}'),
+    ("/v1/hardware/models", '{"model": "Llama"}'), ("/v1/hardware/models", '{"quantization": "int4"}'),
+    ("/v1/hardware/placement", '{"model": "llama-7b"}'), ("/v1/hardware/placement", '{"model": "llama-70b"}'),
+    ("/v1/hardware/cost", '{"model": "70b"}'),
+    ("/v1/hardware/training-estimate", '{"model": "7b", "method": "lora"}'),
+    ("/v1/hardware/model-format", "GGUF\x03\0\0\0\x01\0\0\0\0\0\0\0" + "\0" * 16),
+    ("/v1/hardware/requirement-match", '{"requirement": "gpu"}'),
+    ("/v1/hardware/simulate", '{"model_params": 7000000000, "add_devices": [{"memory_bytes": 24000000000}]}'),
+    ("/v1/cost/estimate", '{"model": "gpt-4o", "input_tokens": 1000, "output_tokens": @}'),
+    ("/v1/cost/recommend", '{"input_tokens": 1000, "max_output_tokens": @}'),
+    ("/v1/embeddings", '{"model": "llama3", "input": "sweep @"}'), ("/v1/embeddings", '{"model": "none", "input": "x"}'),
+    ("/v1/models/pull", '{"model": "llama3"}'), ("/v1/models/delete", '{"model": "llama3"}'),
+    ("/v1/training/status", '{"job_id": "j@", "status": "running"}'),
+    ("/v1/tools/call", '{"name": "none", "arguments": {}}'),
+    ("/v1/chat/completions", CHAT), ("/v1/chat/completions", CHAT.replace("sweep @", "sweep @ s").replace("{", '{"stream": true, ', 1)),
+    ("/v1/chat/completions", '{"model": "none", "messages": [{"role": "user", "content": "x"}]}'),
+    ("/v1/chat/completions", '{"model"'),
+    ("/v1/batch", '{"requests": [' + CHAT.replace("sweep @", "batch @ a") + ", " + CHAT.replace("sweep @", "batch @ b") + "]}"),
+    ("/v1/batch", '{"requests": []}'), ("/v1/batch/none", None), ("/v1/batch/none/cancel", "{}"),
+    ("/v1/batch", '{"async": true, "requests": [' + CHAT.replace("sweep @", "async @ a") + ", " + CHAT.replace("sweep @", "async @ b") + "]}"),
+]
+
+
+def sweep(url, used):
+    """What each endpoint's requests keep: 100 of them after 80 that warm it up."""
+    for path, body in SWEEP:
+        def ask(i):
+            data = body.replace("@", str(i)).encode() if body else None
+            try:
+                with urllib.request.urlopen(url + path.replace("@", str(i)), data=data, timeout=20) as r:
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.read()
+                return e.code
+        for i in range(80):                      # past the 64 async batches the gateway keeps
+            ask(1000 + i)
+        was = used()
+        codes = {ask(2000 + i) for i in range(100)}
+        print(f"{(used() - was) / 100:10.0f} bytes  {'POST' if body else 'GET '} {path} {ascii(body or '')[1:-1][:60]}  -> {', '.join(map(str, sorted(codes)))}")
+
+
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
@@ -275,7 +332,9 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
            f'priority = 1\nmodels = ["{pattern}"]\n' + ('responses = true\n' if FakeOllama.sealed else ""))
     if cache_max > 0:
         cfg += f'\n[cache]\nmax_entries = {cache_max}\n'
-    if FakeOllama.semantic > 0:
+    if args.sweep:                                # ai-hwaccel's data files, for the hardware endpoints
+        cfg += f'\n[hardware]\ndata_dir = "{pathlib.Path(__file__).resolve().parent.parent}"\n'
+    if FakeOllama.semantic > 0 and not args.sweep:
         cfg += '\n[semantic_cache]\nenabled = true\nembedding_model = "llama-embed"\n'
     if audit > 0:
         cfg += f'\n[audit]\nenabled = true\nmax_entries = {audit}\n'
@@ -323,7 +382,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 return urllib.request.urlopen(req, timeout=10).read()
 
             def fetch(i):
-                return urllib.request.urlopen(url + get, timeout=10).read()
+                data = args.post.replace("@", str(i)).encode() if args.post else None
+                return urllib.request.urlopen(url + get, data=data, timeout=10).read()
 
             def speak(i):
                 body = {"model": "tts-1", "input": speech_text(i, speech)}
@@ -337,6 +397,11 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 except (OSError, ValueError):
                     return None
 
+            if args.sweep:
+                if alloc_used() is None:
+                    raise SystemExit("--sweep needs a build with -D HOOSH_ALLOC_PROBE")
+                sweep(url, alloc_used)
+                return
             once = speak if speech > 0 else (fetch if get else chat)
             if args.recommend:
                 once = recommend
@@ -403,6 +468,8 @@ if __name__ == "__main__":
     ap.add_argument("binary", nargs="?", default="build/hoosh")
     ap.add_argument("requests", nargs="?", type=int, default=3000)
     ap.add_argument("--get", help="send this GET instead of chats")
+    ap.add_argument("--sweep", action="store_true", help="what a request to each endpoint keeps (2.15.2; a probe build)")
+    ap.add_argument("--post", metavar="BODY", help="POST this JSON to --get's path, each @ the request's number (2.15.2)")
     ap.add_argument("--tags", type=int, default=1, help="models the fake backend lists")
     ap.add_argument("--shape", choices=("ollama", "claude"), default="ollama")
     ap.add_argument("--chunks", type=int, default=1, help="tokens in a streamed reply (2.10.3)")
@@ -430,7 +497,10 @@ if __name__ == "__main__":
     FakeOllama.provider = args.provider
     FakeOllama.tags = args.tags
     FakeOllama.chunks = args.chunks
-    if args.speech:
+    if args.sweep:
+        FakeOllama.semantic = 8                  # numbers in what /v1/embeddings answers
+        run(args.binary, 0, False, cache_max=20, audit=20)
+    elif args.speech:
         run(args.binary, args.requests, False, speech=max(args.input_bytes, 1))
     elif args.get:
         run(args.binary, args.requests, False, args.get, args.shape, args.prefill, args.cache_max, audit=args.audit,

@@ -18,102 +18,16 @@
 #
 # Bounds: at most BATCH_MAX_ITEMS items per request, and as many at once as the
 # pool has workers. Ports rust-old/src/inference/batch.rs.
-
-# Max items per request.
-var BATCH_MAX_ITEMS = 64;
+#
+# What a batch holds, and the registry of the async ones, is batchstate.cyr's (2.15.2).
 
 # Atomic add — bumps a batch's completion/failure counters from the pool workers
 # (job_process in pool.cyr) and the runner. Each batch's completion counter is
-# per-batch (sync: a local; async: BS_COMPLETED), so concurrent batches never
-# share a barrier. See [ADR 011].
+# its own (BS_COMPLETED), so concurrent batches never share a barrier. See [ADR 011].
 fn _batch_atomic_add(ptr, delta) {
     var old = load64(ptr);
     while (atomic_cas(ptr, old, old + delta) == 0) { old = load64(ptr); }
     return 0;
-}
-
-# ── Async batch state (POST /v1/batch async + GET /v1/batch/{id}) ──────
-#
-# Status values (stored atomically at BS_STATUS): BATCH_QUEUED .. BATCH_FAILED live in reqparse.cyr since
-# 2.9.17, beside _batch_status_name, which names them.
-
-# BatchState layout (72 bytes). completed/failed/status/cancel are written by
-# the background runner + read by the accept thread serving GET — accessed
-# atomically. results slots are write-once per item (runner writes, GET reads).
-var BS_ID        = 0;    # cstr — batch id
-var BS_TOTAL     = 8;    # i64  — item count
-var BS_COMPLETED = 16;   # atomic i64
-var BS_FAILED    = 24;   # atomic i64
-var BS_STATUS    = 32;   # atomic i64 (BATCH_*)
-var BS_CANCEL    = 40;   # atomic i64 (0/1)
-var BS_RESULTS   = 48;   # alloc(total*8) — per-item response descriptor or 0
-var BS_REQS      = 56;   # alloc(total*16) — per-item [owned_body_ptr, len]
-var BS_TRACE     = 64;   # 2.10.3: the submitter's inbound traceparent (owned copy), or 0
-
-# id → BatchState. Now touched by multiple pool workers (POST insert on one,
-# GET/cancel on another), so registry mutation + lookup are guarded by
-# _batch_reg_lock. The runner holds its BatchState pointer directly and never
-# touches the registry.
-var _batch_registry = 0;
-var _batch_id_counter = 0;
-# Insertion-ordered ids, for evicting the oldest TERMINAL batch when the tracked
-# count exceeds the cap. Bounds the registry map (not heap — hoosh's bump
-# allocator never frees; an evicted batch's memory is not reclaimed, same as
-# every other allocation). Evicted ids 404 on subsequent polls.
-var _batch_ids = 0;
-var BATCH_MAX_TRACKED = 64;
-
-# Registry lock — the registry map + id list are now touched by multiple pool
-# workers concurrently (POST submit on one worker, GET/cancel on another), so map
-# mutation + iteration must be serialized.
-var _batch_reg_lock = 0;
-
-fn batch_registry_init() {
-    if (_batch_registry == 0) { _batch_registry = map_new(); }
-    if (_batch_ids == 0) { _batch_ids = vec_new(); }
-    if (_batch_reg_lock == 0) { _batch_reg_lock = mutex_new(); }
-    return 0;
-}
-
-# Generate a unique batch id ("batch-<n>").
-#
-# Caller MUST hold _batch_reg_lock. The "accept-thread only" contract this
-# carried was stale as of the v2.4.0 worker pool: batch_submit runs on a pool
-# worker, and the read-modify-write here plus the re-read below straddled a
-# str_builder_new() allocation, so two workers could format the SAME id even
-# without a torn increment. map_set is last-write-wins, so the loser's client
-# polled the winner's results and could cancel the winner's batch.
-fn _batch_next_id() {
-    _batch_id_counter = _batch_id_counter + 1;
-    var n = _batch_id_counter;
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "batch-");
-    str_builder_add_int(sb, n);
-    return str_data(str_builder_build(sb));
-}
-
-# Build a BatchState for `total` items (results/reqs arrays zeroed).
-fn batch_state_new(id, total) {
-    var bs = alloc(72);
-    store64(bs + BS_ID, id);
-    store64(bs + BS_TOTAL, total);
-    store64(bs + BS_COMPLETED, 0);
-    store64(bs + BS_FAILED, 0);
-    store64(bs + BS_STATUS, BATCH_QUEUED);
-    store64(bs + BS_CANCEL, 0);
-    var results = alloc(total * 8);
-    var reqs = alloc(total * 16);
-    var i = 0;
-    while (i < total) {
-        store64(results + i * 8, 0);
-        store64(reqs + i * 16, 0);
-        store64(reqs + i * 16 + 8, 0);
-        i = i + 1;
-    }
-    store64(bs + BS_RESULTS, results);
-    store64(bs + BS_REQS, reqs);
-    store64(bs + BS_TRACE, 0);
-    return bs;
 }
 
 # Background runner thread (arg = BatchState). Enqueues one job per item into the
@@ -123,21 +37,16 @@ fn batch_state_new(id, total) {
 fn _async_batch_run(bs) {
     store64(bs + BS_STATUS, BATCH_RUNNING);
     var total = load64(bs + BS_TOTAL);
-    var reqs = load64(bs + BS_REQS);
-    var results = load64(bs + BS_RESULTS);
     var launched = 0;
-    var idx = 0;
-    while (idx < total) {
-        if (load64(bs + BS_CANCEL) == 1) { idx = total; } else {
-            wq_push(job_batch_item(load64(reqs + idx * 16), load64(reqs + idx * 16 + 8),
-                results + idx * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE), 0 - 1));
-            launched = launched + 1;
-            idx = idx + 1;
-        }
+    while (launched < total && load64(bs + BS_CANCEL) == 0) {
+        wq_push(batch_job(bs, launched, 0 - 1));
+        launched = launched + 1;
     }
     # This coordinator thread just waits — the pool workers
     # process the enqueued items. Sleep, don't busy-spin.
     while (load64(bs + BS_COMPLETED) < launched) { sleep_ms(1); }
+    batch_text_free(bs);
+    # The status is the last thing written here: a batch that has ended may be dropped, and its memory used again.
     if (load64(bs + BS_CANCEL) == 1) {
         store64(bs + BS_STATUS, BATCH_CANCELLED);
     } else {
@@ -146,38 +55,13 @@ fn _async_batch_run(bs) {
     return 0;
 }
 
-# Submit an async batch: copy request bodies (the accept buffer is reused once
-# the POST returns), register a BatchState, and spawn the runner. Returns the
-# BatchState (accept thread reads its id for the response), or 0 on bad input.
+# Take in an async batch and start its runner. The caller still reads the batch, for the id it answers with, and then
+# lets go of it (batch_unpin). 0 when there is no memory for it.
 fn batch_submit(items) {
-    var total = vec_len(items);
-    if (total == 0) { return 0; }
-    batch_registry_init();
+    var bs = batch_new(items);
+    if (bs == 0) { return 0; }
     crypto_tls_main_init();
-    mutex_lock(_batch_reg_lock);
-    var id = _batch_next_id();
-    mutex_unlock(_batch_reg_lock);
-    var bs = batch_state_new(id, total);
-    # 2.10.3: the items run after this request has ended, so they take a copy of its inbound context.
-    store64(bs + BS_TRACE, trace_inbound_copy());
-    var reqs = load64(bs + BS_REQS);
-    var i = 0;
-    while (i < total) {
-        var it = vec_get(items, i);
-        var src = load64(it);
-        var len = load64(it + 8);
-        var copy = alloc(len + 1);
-        memcpy(copy, src, len);
-        store8(copy + len, 0);
-        store64(reqs + i * 16, copy);
-        store64(reqs + i * 16 + 8, len);
-        i = i + 1;
-    }
-    mutex_lock(_batch_reg_lock);
-    map_set(_batch_registry, id, bs);
-    vec_push(_batch_ids, id);
-    _batch_evict_terminal();
-    mutex_unlock(_batch_reg_lock);
+    batch_register(bs);
     # Detached, and checked. thread_create leaves the stack and TLS mapped
     # until join, and nothing joins these, so the process walked toward
     # vm.max_map_count; past it thread_create returns 0, BS_STATUS stayed
@@ -189,96 +73,40 @@ fn batch_submit(items) {
     return bs;
 }
 
-# When tracked batches exceed the cap, drop the oldest TERMINAL (completed or
-# cancelled) batch from the registry + id list. Running/queued batches are kept.
-# Accept-thread-only (called from batch_submit), so no lock. Note: the bump
-# allocator never reclaims the evicted batch's memory — this only bounds the map.
-fn _batch_evict_terminal() {
-    if (vec_len(_batch_ids) <= BATCH_MAX_TRACKED) { return 0; }
-    var i = 0;
-    while (i < vec_len(_batch_ids)) {
-        var oid = vec_get(_batch_ids, i);
-        var obs = map_get(_batch_registry, oid);
-        if (obs != 0) {
-            var st = load64(obs + BS_STATUS);
-            if (st == BATCH_COMPLETED || st == BATCH_CANCELLED || st == BATCH_FAILED) {
-                map_delete(_batch_registry, oid);
-                vec_remove(_batch_ids, i);
-                return 0;
-            }
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
-# GET /v1/batch/{id} — progress snapshot. Reads BatchState atomics + write-once
-# result slots (a pending item shows status:null,body:null).
+# GET /v1/batch/{id} — progress snapshot. 2.15.2: read under the registry's lock, since a batch that has ended is
+# dropped by a later submit and its memory used again.
 fn handle_batch_get(cfd, id) {
-    if (_batch_registry == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
+    var sb = sb_room_a(req_arena(), 4096);
     mutex_lock(_batch_reg_lock);
-    var bs = map_get(_batch_registry, id);
+    var bs = batch_find(id);
+    if (bs != 0) { batch_progress_json(sb, bs); }
     mutex_unlock(_batch_reg_lock);
     if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
-    var total = load64(bs + BS_TOTAL);
-    var results = load64(bs + BS_RESULTS);
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{\"id\":\"");
-    str_builder_add_cstr(sb, load64(bs + BS_ID));
-    str_builder_add_cstr(sb, "\",\"status\":\"");
-    str_builder_add_cstr(sb, _batch_status_name(load64(bs + BS_STATUS)));
-    str_builder_add_cstr(sb, "\",\"total\":");
-    str_builder_add_int(sb, total);
-    str_builder_add_cstr(sb, ",\"completed\":");
-    str_builder_add_int(sb, load64(bs + BS_COMPLETED));
-    str_builder_add_cstr(sb, ",\"failed\":");
-    str_builder_add_int(sb, load64(bs + BS_FAILED));
-    str_builder_add_cstr(sb, ",\"results\":[");
-    var i = 0;
-    while (i < total) {
-        if (i > 0) { str_builder_add_cstr(sb, ","); }
-        var d = load64(results + i * 8);
-        str_builder_add_cstr(sb, "{\"index\":");
-        str_builder_add_int(sb, i);
-        if (d == 0) {
-            str_builder_add_cstr(sb, ",\"status\":null,\"body\":null}");
-        } else {
-            str_builder_add_cstr(sb, ",\"status\":");
-            str_builder_add_int(sb, atoi(load64(d)));
-            str_builder_add_cstr(sb, ",\"body\":");
-            str_builder_add_cstr(sb, load64(d + 16));
-            str_builder_add_cstr(sb, "}");
-        }
-        i = i + 1;
-    }
-    str_builder_add_cstr(sb, "]}");
-    var body = str_builder_build(sb);
-    return http_ok(cfd, to_cstr(body), str_len(body));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/batch/{id}/cancel — request cancellation (in-flight items finish; no
 # further waves launch).
 fn handle_batch_cancel(cfd, id) {
-    if (_batch_registry == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
     mutex_lock(_batch_reg_lock);
-    var bs = map_get(_batch_registry, id);
+    var bs = batch_find(id);
+    if (bs != 0) { store64(bs + BS_CANCEL, 1); }
     mutex_unlock(_batch_reg_lock);
     if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
-    store64(bs + BS_CANCEL, 1);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 64 + strlen(id));
     str_builder_add_cstr(sb, "{\"id\":\"");
-    str_builder_add_cstr(sb, load64(bs + BS_ID));
+    str_builder_add_cstr(sb, id);
     str_builder_add_cstr(sb, "\",\"status\":\"cancelling\"}");
-    var body = str_builder_build(sb);
-    return http_ok(cfd, to_cstr(body), str_len(body));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/batch — run a batch of chat requests concurrently.
 fn handle_batch(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var arr = _batch_extract_requests(body_ptr, body_len);
+    var a = req_arena();
+    var arr = _batch_extract_requests_a(a, body_ptr, body_len);
     if (arr == 0) { return http_bad_request(cfd, "missing 'requests' array"); }
-    var items = _batch_split(load64(arr), load64(arr + 8));
+    var items = _batch_split_a(a, load64(arr), load64(arr + 8));
     var n = vec_len(items);
     if (n == 0) { return http_bad_request(cfd, "empty batch"); }
     if (n > BATCH_MAX_ITEMS) { return http_bad_request(cfd, "batch too large (max 64)"); }
@@ -286,17 +114,18 @@ fn handle_batch(cfd, body_ptr, body_len) {
     # Async mode: register a BatchState, kick off a background runner, and return
     # the id immediately. The client polls GET /v1/batch/{id}.
     if (_batch_is_async(body_ptr, body_len) == 1) {
-        var bs = batch_submit(items);
-        var asb = str_builder_new();
+        var abs = batch_submit(items);
+        if (abs == 0) { return http_error(cfd, "503", "Service Unavailable", "no memory for the batch"); }
+        var asb = sb_room_a(a, 128);
         str_builder_add_cstr(asb, "{\"id\":\"");
-        str_builder_add_cstr(asb, load64(bs + BS_ID));
+        str_builder_add_cstr(asb, load64(abs + BS_ID));
         str_builder_add_cstr(asb, "\",\"status\":\"");
-        str_builder_add_cstr(asb, _batch_status_name(load64(bs + BS_STATUS)));
+        str_builder_add_cstr(asb, _batch_status_name(load64(abs + BS_STATUS)));
         str_builder_add_cstr(asb, "\",\"total\":");
-        str_builder_add_int(asb, load64(bs + BS_TOTAL));
+        str_builder_add_int(asb, load64(abs + BS_TOTAL));
         str_builder_add_cstr(asb, "}");
-        var asbody = str_builder_build(asb);
-        return http_ok(cfd, to_cstr(asbody), str_len(asbody));
+        batch_unpin(abs);
+        return http_json_sb(cfd, asb);
     }
 
     # Synchronous mode (default): enqueue each item as a job into the unified
@@ -316,35 +145,21 @@ fn handle_batch(cfd, body_ptr, body_len) {
         return http_error(cfd, "503", "Service Unavailable",
           "work queue saturated, retry shortly");
     }
-    var completed = alloc(8); store64(completed, 0);
-    var failed = alloc(8); store64(failed, 0);
-    var slots = alloc(n * 8);
-    # 2.10.3: each item is a span of its own under the caller's. A copy, as for the bodies: the barrier below
-    # runs other jobs on this thread, and each begins its own context in the thread's block.
-    var tin = trace_inbound_copy();
+    # The batch has copies of the items: these are slices of the thread-local request buffer, and the work-stealing
+    # barrier below re-enters _handle_conn on THIS thread, whose sock_recv overwrites that buffer with the next
+    # client's request. The request arena goes the same way, so nothing from above is read past the barrier.
+    var bs = batch_new(items);
+    if (bs == 0) { return http_error(cfd, "503", "Service Unavailable", "no memory for the batch"); }
     var k = 0;
     while (k < n) {
-        var it = vec_get(items, k);
-        var slot = alloc(8);
-        store64(slot, 0);
-        store64(slots + k * 8, slot);
-        # Deep-copy the body, exactly as batch_submit does for the async path.
-        # These pointers are slices of the thread-local request buffer, and the
-        # work-stealing barrier below re-enters _handle_conn on THIS thread,
-        # whose sock_recv overwrites that buffer with the next client's request
-        # — so a queued item would be processed against another caller's bytes.
-        var ilen = load64(it + 8);
-        var icopy = alloc(ilen + 1);
-        memcpy(icopy, load64(it), ilen);
-        store8(icopy + ilen, 0);
-        wq_push(job_batch_item(icopy, ilen, slot, completed, failed, tin, cfd));
+        wq_push(batch_job(bs, k, cfd));
         k = k + 1;
     }
     # Barrier with work-stealing — process queued jobs until this batch is done.
     # wq_done() is required: wq_pop counts the job as in-flight, and the
     # shutdown drain (2.5.8) waits on that count. Stealing without clearing it
     # would leak the counter upward and make every later drain hit its timeout.
-    while (load64(completed) < n) {
+    while (load64(bs + BS_COMPLETED) < n) {
         var job = wq_pop();
         if (job == 0) {
             sleep_ms(1);
@@ -354,27 +169,9 @@ fn handle_batch(cfd, body_ptr, body_len) {
         }
     }
 
-    # Assemble {"results":[{"index":i,"status":<n>,"body":<raw>}, ...]}.
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{\"results\":[");
-    var i = 0;
-    while (i < n) {
-        if (i > 0) { str_builder_add_cstr(sb, ","); }
-        var d = load64(load64(slots + i * 8));
-        str_builder_add_cstr(sb, "{\"index\":");
-        str_builder_add_int(sb, i);
-        str_builder_add_cstr(sb, ",\"status\":");
-        if (d == 0) {
-            str_builder_add_cstr(sb, "500,\"body\":{\"error\":{\"message\":\"worker produced no result\"}}}");
-        } else {
-            str_builder_add_int(sb, atoi(load64(d)));
-            str_builder_add_cstr(sb, ",\"body\":");
-            str_builder_add_cstr(sb, load64(d + 16));
-            str_builder_add_cstr(sb, "}");
-        }
-        i = i + 1;
-    }
-    str_builder_add_cstr(sb, "]}");
-    var body = str_builder_build(sb);
-    return http_ok(cfd, to_cstr(body), str_len(body));
+    var sb = sb_room_a(req_arena(), 1024 * n);
+    batch_results_json(sb, bs);
+    http_json_sb(cfd, sb);
+    batch_free(bs);
+    return 0;
 }

@@ -254,6 +254,13 @@ fn _warming_body(model, prompt) {
     return str_builder_build(sb);
 }
 
+# A request's body as bayan's flat pairs, in the request arena (2.15.2; the JSON endpoints other than chat parsed theirs
+# on the heap, which kept it). 0 when it is not JSON.
+fn req_json(body, len) {
+    var a = req_arena();
+    return bayan_json_parse_a(a, str_new_a(a, body, len));
+}
+
 # Map a requirement string to the ai-hwaccel REQ_* enum, or -1 if unknown.
 fn _hoosh_req_from_str(s) {
     if (streq(s, "none") == 1) { return REQ_NONE; }
@@ -325,11 +332,11 @@ fn _hw_json_whole(s, cap) {
 }
 
 # POST /v1/hardware/simulate's add_devices sizes: every `"memory_bytes":` value in the body, in order, pushed onto
-# `out`. A raw scan, because json_parse is flat and cannot reach into the nested objects (the constraint the
-# sampling params hit in 2.5.2). 2.6.13: each size is the whole-number token after the key, bounded by
-# SIM_MAX_DEVICE_BYTES (hardware.cyr). The old digit loop had no bound, so 18446744073709551615 wrapped to a -1
-# byte card, and sizes that fit in i64 still wrapped the totals once summed. It also stopped at the first
-# non-digit, so 1.5e9 was a 1 byte card. Moved from handle_hw_simulate in 2.9.22 (the tests had a copy of the
+# `out`, a vec of the request arena's (2.15.2). A raw scan, because json_parse is flat and cannot reach into the
+# nested objects (the constraint the sampling params hit in 2.5.2). 2.6.13: each size is the whole-number token after
+# the key, bounded by SIM_MAX_DEVICE_BYTES (hardware.cyr). The old digit loop had no bound, so 18446744073709551615
+# wrapped to a -1 byte card, and sizes that fit in i64 still wrapped the totals once summed. It also stopped at the
+# first non-digit, so 1.5e9 was a 1 byte card. Moved from handle_hw_simulate in 2.9.22 (the tests had a copy of the
 # token loop). Returns the number of sizes, or -1 (a size that is not a positive whole number), -2 (one above
 # SIM_MAX_DEVICE_BYTES), -3 (a 0-byte device) or -4 (more than SIM_MAX_DEVICES), at the first bad one.
 fn _hw_add_devices(body_ptr, body_len, out) {
@@ -345,7 +352,7 @@ fn _hw_add_devices(body_ptr, body_len, out) {
             if (v < 0) { return v; }
             if (v == 0) { return 0 - 3; }
             if (vec_len(out) >= SIM_MAX_DEVICES) { return 0 - 4; }
-            vec_push(out, v);
+            vec_push_a(req_arena(), out, v);
             i = k;
         }
         i = i + 1;
@@ -380,6 +387,11 @@ fn _batch_status_name(s) {
 # 2.9.17: the top-level "requests" through _top_key_value. The raw scan needed the exact bytes `"requests":` (a
 # space before the colon failed) and took the first match anywhere in the body.
 fn _batch_extract_requests(body_ptr, body_len) {
+    return _batch_extract_requests_a(default_alloc(), body_ptr, body_len);
+}
+
+# 2.15.2: in `a`, the handler's request arena.
+fn _batch_extract_requests_a(a, body_ptr, body_len) {
     var i = _top_key_value(body_ptr, body_len, "\"requests\"", 10);
     if (i < 0) { return 0; }
     if (i < body_len && load8(body_ptr + i) == 91) {
@@ -401,7 +413,7 @@ fn _batch_extract_requests(body_ptr, body_len) {
             }
             i = i + 1;
         }
-        var out = alloc(16);
+        var out = alloc_via(a, 16);
         store64(out, body_ptr + start);
         store64(out + 8, i - start);
         return out;
@@ -411,8 +423,10 @@ fn _batch_extract_requests(body_ptr, body_len) {
 
 # Split the raw array (incl. surrounding [ ]) into top-level object slices.
 # Returns a vec of alloc(16) [ptr, len]. String-escape and nesting aware.
-fn _batch_split(arr_ptr, arr_len) {
-    var items = vec_new();
+fn _batch_split(arr_ptr, arr_len) { return _batch_split_a(default_alloc(), arr_ptr, arr_len); }
+
+fn _batch_split_a(a, arr_ptr, arr_len) {
+    var items = vec_new_a(a);
     var i = 0;
     while (i < arr_len && load8(arr_ptr + i) != 91) { i = i + 1; }
     if (i >= arr_len) { return items; }
@@ -442,10 +456,10 @@ fn _batch_split(arr_ptr, arr_len) {
                     i = i + 1;
                     if (depth < 0) { break; }
                     if (depth == 0 && start >= 0) {
-                        var slc = alloc(16);
+                        var slc = alloc_via(a, 16);
                         store64(slc, arr_ptr + start);
                         store64(slc + 8, i - start);
-                        vec_push(items, slc);
+                        vec_push_a(a, items, slc);
                         start = 0 - 1;
                     }
                 } else {

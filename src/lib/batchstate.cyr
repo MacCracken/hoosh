@@ -1,0 +1,247 @@
+# batchstate.cyr — what a batch holds, and the registry of the async ones (2.15.2, split from batch.cyr so that the
+# tests run it).
+#
+# A batch is one block from a keep pool (keep.cyr): its counters, its id, its caller's trace context, and per item the
+# answer's slot, the job and the request's place in the text. The items' text is a block of its own, given back as
+# soon as every item has run, and so is each answer. Through 2.15.1 all of it came from the heap that never frees: 5.3
+# KB for a batch of two short chats, and an async batch dropped from the registry kept its requests and answers.
+#
+# WHO MAY READ A BATCH. A sync batch belongs to the worker that serves it, which gives it back once the answer is
+# written. An async batch is the registry's: it is dropped only when it has ended (BS_STATUS, the runner's last write)
+# and its submitter is done with it (BS_PIN), and under _batch_reg_lock, which every other reader holds while it reads.
+# A pool worker's last touch of a batch is the count of its item (BS_COMPLETED).
+#
+# Requires: keep.cyr, reqmem.cyr, http_server.cyr (_resp_keep), trace.cyr (trace_inbound), reqparse.cyr (BATCH_*).
+
+# Max items per request.
+var BATCH_MAX_ITEMS = 64;
+
+const BS_ID        = 0;    # cstr, in the block
+const BS_TOTAL     = 8;    # items
+const BS_COMPLETED = 16;   # atomic: items that have run
+const BS_FAILED    = 24;   # atomic: of them, those not answered 200
+const BS_STATUS    = 32;   # atomic: BATCH_*
+const BS_CANCEL    = 40;   # atomic: 1 = start no more items
+const BS_RESULTS   = 48;   # i64[total]: each item's answer (_resp_keep), or 0 until it has run
+const BS_REQS      = 56;   # [text, length] * total
+const BS_TRACE     = 64;   # the submitter's inbound traceparent, in the block, or 0 (2.10.3)
+const BS_JOBS      = 72;   # a job record (wq.cyr) per item
+const BS_TEXT      = 80;   # the items' text, or 0 once given back
+const BS_PIN       = 88;   # 1 while the submitter still reads it
+const BS_IDBUF     = 96;   # the id's bytes: "batch-" and up to 19 digits
+const BS_TRACEBUF  = 128;  # the traceparent's (TRACE_LEN + 1 = 56)
+const BS_SIZE      = 184;
+
+# The pool the blocks are from, under _batch_mem_lock: the pool's workers store answers while others are given back.
+var _batch_pool = 0;
+var _batch_mem_lock = 0;
+
+# id → batch, and the ids in the order they came, for dropping the oldest that has ended once more than
+# BATCH_MAX_TRACKED are held. A dropped id is a 404.
+var _batch_registry = 0;
+var _batch_id_counter = 0;
+var _batch_ids = 0;
+var BATCH_MAX_TRACKED = 64;
+var _batch_reg_lock = 0;
+
+# Created before the first worker starts (main.cyr), so no two threads make it twice.
+fn batch_registry_init() {
+    if (_batch_pool == 0) { _batch_pool = keep_pool_new(); }
+    if (_batch_mem_lock == 0) { _batch_mem_lock = mutex_new(); }
+    if (_batch_registry == 0) { _batch_registry = map_new(); }
+    if (_batch_ids == 0) { _batch_ids = vec_new(); }
+    if (_batch_reg_lock == 0) { _batch_reg_lock = mutex_new(); }
+    return 0;
+}
+
+# A batch of `items` (_batch_split_a's vec of [text, length]), with a copy of their text, each NUL-terminated: the
+# items run after the request buffer is another client's. 0 when there is no memory for it.
+fn batch_new(items) {
+    var total = vec_len(items);
+    var bytes = 0;
+    var i = 0;
+    while (i < total) {
+        bytes = bytes + load64(vec_get(items, i) + 8) + 1;
+        i = i + 1;
+    }
+    mutex_lock(_batch_mem_lock);
+    var bs = keep_alloc(_batch_pool, BS_SIZE + total * (8 + 16 + JOB_BATCH_SIZE));
+    var text = keep_alloc(_batch_pool, bytes);
+    if (bs == 0 || text == 0) {
+        keep_free(_batch_pool, bs);
+        keep_free(_batch_pool, text);
+        mutex_unlock(_batch_mem_lock);
+        return 0;
+    }
+    mutex_unlock(_batch_mem_lock);
+    memset(bs, 0, BS_SIZE + total * 8);
+    var reqs = bs + BS_SIZE + total * 8;
+    store64(bs + BS_ID, bs + BS_IDBUF);
+    store64(bs + BS_TOTAL, total);
+    store64(bs + BS_STATUS, BATCH_QUEUED);
+    store64(bs + BS_RESULTS, bs + BS_SIZE);
+    store64(bs + BS_REQS, reqs);
+    store64(bs + BS_JOBS, reqs + total * 16);
+    store64(bs + BS_TEXT, text);
+    # 2.10.3: each item is a span of its own under the caller's. A copy: this thread's context moves on.
+    var tin = trace_inbound();
+    if (tin != 0) {
+        memcpy(bs + BS_TRACEBUF, tin, TRACE_LEN + 1);
+        store64(bs + BS_TRACE, bs + BS_TRACEBUF);
+    }
+    i = 0;
+    while (i < total) {
+        var it = vec_get(items, i);
+        var len = load64(it + 8);
+        mem_copy_words(text, load64(it), len);
+        store8(text + len, 0);
+        store64(reqs + i * 16, text);
+        store64(reqs + i * 16 + 8, len);
+        text = text + len + 1;
+        i = i + 1;
+    }
+    return bs;
+}
+
+# Item i's job for the worker pool. `client` is the descriptor of who waits for the answer, or -1.
+fn batch_job(bs, i, client) {
+    var req = load64(bs + BS_REQS) + i * 16;
+    return job_batch_item_at(load64(bs + BS_JOBS) + i * JOB_BATCH_SIZE, load64(req), load64(req + 8),
+      load64(bs + BS_RESULTS) + i * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE), client);
+}
+
+# An item's answer in memory of the batch's own, for its slot: the worker's request arena goes with its next job.
+fn batch_answer_keep(r) {
+    mutex_lock(_batch_mem_lock);
+    var k = _resp_keep(_batch_pool, r);
+    mutex_unlock(_batch_mem_lock);
+    return k;
+}
+
+# Every item has run: nothing reads the requests any more.
+fn batch_text_free(bs) {
+    mutex_lock(_batch_mem_lock);
+    keep_free(_batch_pool, load64(bs + BS_TEXT));
+    store64(bs + BS_TEXT, 0);
+    mutex_unlock(_batch_mem_lock);
+    return 0;
+}
+
+# Give a batch back, its answers with it. Nothing may read it after.
+fn batch_free(bs) {
+    var total = load64(bs + BS_TOTAL);
+    var results = load64(bs + BS_RESULTS);
+    mutex_lock(_batch_mem_lock);
+    var i = 0;
+    while (i < total) {
+        keep_free(_batch_pool, load64(results + i * 8));
+        i = i + 1;
+    }
+    keep_free(_batch_pool, load64(bs + BS_TEXT));
+    keep_free(_batch_pool, bs);
+    mutex_unlock(_batch_mem_lock);
+    return 0;
+}
+
+# The next id ("batch-<n>") into the batch's block. Under _batch_reg_lock: two workers must not take the same number.
+fn _batch_id_give(bs) {
+    _batch_id_counter = _batch_id_counter + 1;
+    var hdr[SB_HDR];
+    var sb = sb_on(&hdr, bs + BS_IDBUF, BS_TRACEBUF - BS_IDBUF);
+    str_builder_add_cstr(sb, "batch-");
+    str_builder_add_int(sb, _batch_id_counter);
+    sb_cstr(sb);
+    return 0;
+}
+
+# Take an async batch into the registry, pinned until its submitter lets go (batch_unpin).
+fn batch_register(bs) {
+    store64(bs + BS_PIN, 1);
+    mutex_lock(_batch_reg_lock);
+    _batch_id_give(bs);
+    map_set(_batch_registry, load64(bs + BS_ID), bs);
+    vec_push(_batch_ids, load64(bs + BS_ID));
+    _batch_drop_ended();
+    mutex_unlock(_batch_reg_lock);
+    return 0;
+}
+
+fn batch_unpin(bs) {
+    mutex_lock(_batch_reg_lock);
+    store64(bs + BS_PIN, 0);
+    mutex_unlock(_batch_reg_lock);
+    return 0;
+}
+
+# The batch of an id, or 0. Under _batch_reg_lock, held for as long as the batch is read.
+fn batch_find(id) { return map_get(_batch_registry, id); }
+
+# Drop the oldest batches that have ended while more than BATCH_MAX_TRACKED are held. One that is queued or running
+# stays. Under _batch_reg_lock.
+fn _batch_drop_ended() {
+    var i = 0;
+    while (i < vec_len(_batch_ids) && vec_len(_batch_ids) > BATCH_MAX_TRACKED) {
+        var bs = map_get(_batch_registry, vec_get(_batch_ids, i));
+        var st = load64(bs + BS_STATUS);
+        if (load64(bs + BS_PIN) == 0 && (st == BATCH_COMPLETED || st == BATCH_CANCELLED || st == BATCH_FAILED)) {
+            map_delete(_batch_registry, load64(bs + BS_ID));
+            vec_remove(_batch_ids, i);
+            batch_free(bs);              # its id is in the block, so after the two that hold it
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# Item i of an answer: {"index":i,"status":<n>,"body":<raw>}, or `none` after the index when it has no answer.
+fn batch_item_json(sb, bs, i, none) {
+    if (i > 0) { str_builder_add_cstr(sb, ","); }
+    str_builder_add_cstr(sb, "{\"index\":");
+    str_builder_add_int(sb, i);
+    var d = load64(load64(bs + BS_RESULTS) + i * 8);
+    if (d == 0) {
+        str_builder_add_cstr(sb, none);
+        return 0;
+    }
+    str_builder_add_cstr(sb, ",\"status\":");
+    str_builder_add_int(sb, atoi(load64(d)));
+    str_builder_add_cstr(sb, ",\"body\":");
+    str_builder_add_cstr(sb, load64(d + 16));
+    str_builder_add_cstr(sb, "}");
+    return 0;
+}
+
+# {"results":[...]}: a sync batch's answer.
+fn batch_results_json(sb, bs) {
+    str_builder_add_cstr(sb, "{\"results\":[");
+    var i = 0;
+    while (i < load64(bs + BS_TOTAL)) {
+        batch_item_json(sb, bs, i, ",\"status\":500,\"body\":{\"error\":{\"message\":\"worker produced no result\"}}}");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "]}");
+    return 0;
+}
+
+# How far an async batch is, with the answers it has: an item that has not run is null.
+fn batch_progress_json(sb, bs) {
+    str_builder_add_cstr(sb, "{\"id\":\"");
+    str_builder_add_cstr(sb, load64(bs + BS_ID));
+    str_builder_add_cstr(sb, "\",\"status\":\"");
+    str_builder_add_cstr(sb, _batch_status_name(load64(bs + BS_STATUS)));
+    str_builder_add_cstr(sb, "\",\"total\":");
+    str_builder_add_int(sb, load64(bs + BS_TOTAL));
+    str_builder_add_cstr(sb, ",\"completed\":");
+    str_builder_add_int(sb, load64(bs + BS_COMPLETED));
+    str_builder_add_cstr(sb, ",\"failed\":");
+    str_builder_add_int(sb, load64(bs + BS_FAILED));
+    str_builder_add_cstr(sb, ",\"results\":[");
+    var i = 0;
+    while (i < load64(bs + BS_TOTAL)) {
+        batch_item_json(sb, bs, i, ",\"status\":null,\"body\":null}");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "]}");
+    return 0;
+}

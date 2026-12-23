@@ -98,6 +98,7 @@ include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
 include "src/lib/cfgparse.cyr"
 include "src/lib/wq.cyr"
+include "src/lib/batchstate.cyr"
 include "src/lib/cli.cyr"
 include "src/lib/keyindex.cyr"
 include "src/lib/pricing.cyr"
@@ -1270,6 +1271,22 @@ fn main() {
     }
     bench_batch_stop(b, 10000);
     bench_report(b);
+    # 2.15.2: a lookup among 1000 entries, none of them alike. It runs under _chat_lock.
+    var se_other = alloc(768 * 8);
+    i = 0;
+    while (i < 1000) {
+        var se_j = 0;
+        while (se_j < 768) { store64(se_other + se_j * 8, (i * 7919 + se_j * 104729) % 1000 - 500); se_j = se_j + 1; }
+        semantic_insert_model(se_key, se_other, 768, se_scope);
+        i = i + 1;
+    }
+    b = bench_new("semantic_find_1000x768");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 50) { semantic_find_model(se_vec, 768, se_scope); i = i + 1; }
+    bench_batch_stop(b, 50);
+    bench_report(b);
+    semantic_clear();
     semantic_configure(0, 850, 0, 0);
 
     # ── 2.12.2: speech (svara_local.cyr) ──────────────────────────

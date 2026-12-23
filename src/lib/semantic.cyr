@@ -70,27 +70,36 @@ fn _isqrt(n) {
 # zero-magnitude vectors. In [-1000, 1000] (modulo integer-sqrt rounding).
 fn cosine_x1000(a, b, n) {
     if (n <= 0) { return 0; }
-    var dot = 0;
-    var ma = 0;
-    var mb = 0;
-    var i = 0;
-    while (i < n) {
-        var av = load64(a + i * 8);
-        var bv = load64(b + i * 8);
-        dot = dot + av * bv;
-        ma = ma + av * av;
-        mb = mb + bv * bv;
-        i = i + 1;
-    }
-    if (ma == 0 || mb == 0) { return 0; }
-    var denom = _isqrt(ma) * _isqrt(mb);
+    var denom = _sem_mag(a, n) * _sem_mag(b, n);
     if (denom == 0) { return 0; }
-    return dot * 1000 / denom;
+    return _sem_dot(a, b, n) * 1000 / denom;
 }
 
-# Store an embedding under a cache key. entry: key(0) vec_ptr(8) n(16) model(24), and since 2.15.1 the vector and the
-# model's text after them, in the same block. The key alone is the caller's: the cache's own copy, which outlives the
-# entry (cache.cyr _cache_remove drops the entry first).
+# The dot product of two int vectors, four numbers a turn (2.15.2: it is most of what a lookup does under _chat_lock).
+fn _sem_dot(a, b, n) {
+    var sum = 0;
+    var end = a + n * 8;
+    while (a + 32 <= end) {
+        sum = sum + load64(a) * load64(b) + load64(a + 8) * load64(b + 8)
+        + load64(a + 16) * load64(b + 16) + load64(a + 24) * load64(b + 24);
+        a = a + 32;
+        b = b + 32;
+    }
+    while (a < end) {
+        sum = sum + load64(a) * load64(b);
+        a = a + 8;
+        b = b + 8;
+    }
+    return sum;
+}
+
+# A vector's magnitude, rounded down.
+fn _sem_mag(v, n) { return _isqrt(_sem_dot(v, v, n)); }
+
+# Store an embedding under a cache key. entry: key(0) vec_ptr(8) n(16) model(24) magnitude(32), and since 2.15.1 the
+# vector and the model's text after them, in the same block. The magnitude is the vector's (2.15.2): through 2.15.1 a
+# lookup worked it out again for every entry, and its own as often. The key alone is the caller's: the cache's own copy,
+# which outlives the entry (cache.cyr _cache_remove drops the entry first).
 #
 # The model is part of the entry as of 2.6.8. The exact cache key hashes
 # model+body, but the semantic index stored neither — semantic_find matched on
@@ -98,7 +107,7 @@ fn cosine_x1000(a, b, n) {
 # their "model" field are near-identical strings that score far above the
 # shipped 0.85 threshold. A claude-opus-4-1 request was therefore served the
 # gpt-4o-mini answer, labelled X-Hoosh-Cache: SEMANTIC.
-const SEM_ENTRY = 32;
+const SEM_ENTRY = 40;
 fn semantic_insert_model(key, vec_ptr, n, model) {
     if (_sem_enabled == 0) { return 0; }
     if (_sem_entries == 0) { _sem_entries = vec_new(); }
@@ -112,6 +121,7 @@ fn semantic_insert_model(key, vec_ptr, n, model) {
     store64(e + 8, e + SEM_ENTRY);
     store64(e + 16, n);
     store64(e + 24, 0);
+    store64(e + 32, _sem_mag(vec_ptr, n));
     mem_copy_words(e + SEM_ENTRY, vec_ptr, n * 8);
     if (model != 0) {
         store64(e + 24, e + SEM_ENTRY + n * 8);
@@ -174,6 +184,7 @@ fn semantic_find_model(query_vec, n, model) {
     var count = vec_len(_sem_entries);
     var best_key = 0;
     var best_score = _sem_threshold;
+    var mag = _sem_mag(query_vec, n);
     var i = 0;
     while (i < count) {
         if (_sem_max_search > 0 && i >= _sem_max_search) {
@@ -187,7 +198,9 @@ fn semantic_find_model(query_vec, n, model) {
                 if (streq(em, model) == 1) { model_ok = 1; }
             }
             if (model_ok == 1 && load64(e + 16) == n) {
-                var score = cosine_x1000(query_vec, load64(e + 8), n);
+                var score = 0;                    # cosine_x1000, with the magnitudes known
+                var denom = mag * load64(e + 32);
+                if (denom != 0) { score = _sem_dot(query_vec, load64(e + 8), n) * 1000 / denom; }
                 if (score > best_score) {
                     best_score = score;
                     best_key = load64(e);

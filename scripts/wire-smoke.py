@@ -36,7 +36,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself. Over
             plain HTTP and over TLS, where a stream stays one (2.13.1), and a temperature refused once is not sent again.
   semantic  (2.15.1) the semantic cache, from a stub whose embeddings say what a prompt is about: one like another is
-            answered with the other's reply, from a full cache too and with many clients at once, and after a reload.
+            answered with the other's reply, from a full cache too and with many clients at once, and after a reload; and
+            nobody waits for another's embedding (2.15.2).
+  batches   (2.15.2) many batches at once, polled and waited for, each with its own answers, while the memory of those that
+            ended is used again; which are still held; a cancel.
   cache     (2.13.0) a provider's prompt cache, from a stub that keeps one by Anthropic's rules: a client that asks is
             read from it from the second request on, is told the whole prompt and what of it was cached, and is billed
             for that. One that does not ask is sent as it was. OpenAI's own caching is counted, buffered and streamed.
@@ -731,7 +734,24 @@ def run_speech(binary):
         for t in ts:
             t.join()
         check(len(got) == 4 and all(g == (200, wav) for g in got),
-              "speech: four at once answer the bytes one alone did (one lock, a context per request)")
+              "speech: four at once answer the bytes one alone did (a context per request)")
+        # 2.15.2: no lock around shabda and svara. Eight that differ, rendered at once, are each what it is alone.
+        kinds = [dict(body, voice=v, speed=s, input=f"{v} says {n} things, then {text}")
+                 for n, (v, s) in enumerate((v, s) for v in ("male", "female", "child", "male") for s in (1.0, 1.5))]
+        alone = [gw.req("/v1/audio/speech", k) for k in kinds]
+        wrong = []
+
+        def again(k):
+            for _ in range(4):
+                if gw.req("/v1/audio/speech", kinds[k]) != alone[k]:
+                    wrong.append(k)
+        ts = [threading.Thread(target=again, args=(k,)) for k in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(not wrong and all(st == 200 for st, _ in alone) and len({raw for _, raw in alone}) == 8,
+              f"speech: eight different ones at once, four times, are each what it is alone ({wrong})")
         st, fast = gw.req("/v1/audio/speech", dict(body, speed=2.0))
         fi = wav_frames(fast) if st == 200 else None
         check(fi is not None and info is not None and abs(fi[3] * 2 - info[3]) <= info[3] // 100,
@@ -1760,6 +1780,8 @@ class MeaningStub(http.server.BaseHTTPRequestHandler):
             vec = [0.0] * self.DIMS
             vec[(int(topic) + (1 if doc["model"] == "vec-b" else 0)) % self.DIMS] = 0.98
             vec[-1 - sum(rest.encode()) % 8] += 0.1
+            if rest.startswith("late"):                 # the embedding itself is slow
+                time.sleep(0.6)
             body = {"model": doc["model"], "embeddings": [vec], "prompt_eval_count": 3}
         else:
             topic = doc["messages"][-1]["content"].split()[0]
@@ -1847,6 +1869,133 @@ def run_semantic(binary):
         check(ask(4, "two") == ("SEMANTIC", four), "and finds what the new one made")
         how, six = ask(6, "one")
         check(how == "MISS" and six.startswith("about 6 "), f"nor with those of a chat that was waiting for its answer meanwhile ({how}, {six})")
+        # 2.15.2: nobody waits for another's embedding. The reload comes while 9's is made, under vec-b: its numbers are then
+        # neither compared nor kept, where they would stand for what vec-a says of 10.
+        nine = []
+        late = threading.Thread(target=lambda: nine.extend(ask(9, "late")))
+        late.start()
+        time.sleep(0.2)
+        check(reload(config(model="vec-a")), "a reload while an embedding is made")
+        how, ten = ask(10, "one")
+        check(how == "MISS" and ten.startswith("about 10 "), f"has nothing of the old model's either ({how}, {ten})")
+        late.join()
+        check(nine[0] == "MISS" and nine[1].startswith("about 9 "), f"and the one that waited for it gets its own answer ({nine})")
+        check(ask(10, "two") == ("SEMANTIC", ten), "and the new one's are kept")
+        ts = [threading.Thread(target=ask, args=(20 + k, f"late{k}")) for k in range(8)]
+        t0 = time.time()
+        for t in ts:
+            t.start()
+        time.sleep(0.2)
+        t1 = time.time()
+        gw.req("/v1/cache/stats")                         # wants the lock that a chat's bookkeeping is under
+        beside = time.time() - t1
+        for t in ts:
+            t.join()
+        took = time.time() - t0
+        check(beside < 0.3, f"a request beside eight slow embeddings does not wait for them ({beside:.2f}s)")
+        check(took < 2.4, f"nor do the eight for each other ({took:.2f}s, 4.8 one after another)")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+class SaidStub(http.server.BaseHTTPRequestHandler):
+    """Ollama, for prompts "<words> <n>": the reply is the words and n bytes more. "slow" takes a while."""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        said = doc["messages"][-1]["content"]
+        if said.startswith("slow"):
+            time.sleep(0.3)
+        raw = json.dumps({"model": doc["model"], "message": {"role": "assistant", "content": echo_of(said)}, "done": True,
+                          "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def echo_of(said):
+    return f"re {said} " + "x" * int(said.split()[-1])
+
+
+def run_batches(binary):
+    print("batches")
+    stub = serve(SaidStub)
+    gw = Gateway(binary, f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\n'
+                         'models = ["*"]\n\n[cache]\nenabled = false\n')
+
+    def submit(said, **more):
+        st, raw = gw.req("/v1/batch", {"requests": [{"model": "m", "messages": [{"role": "user", "content": s}]} for s in said], **more})
+        return st, strict(raw)
+
+    def mine(results, said, partly=False):
+        """Each item its own answer, in order; or, while the batch runs, none yet."""
+        return len(results) == len(said) and all(
+            r["index"] == i and ((partly and r["status"] is None and r["body"] is None)
+                                 or (r["status"] == 200 and r["body"]["choices"][0]["message"]["content"] == echo_of(said[i])))
+            for i, r in enumerate(results))
+    try:
+        said = [f"item {i} {i * 97 % 5000}" for i in range(64)]
+        st, doc = submit(said)
+        check(st == 200 and mine(doc["results"], said), f"a batch of 64: each item its own answer, in order ({st})")
+        check(submit(said + ["one more 1"])[0] == 400 and submit([])[0] == 400, "65 are refused, and none")
+        # Batches come and go from six clients, their memory used again by the next: four poll theirs, two wait.
+        wrong, ids = [], []
+
+        def polls(k):
+            for r in range(25):
+                said = [f"poll {k} {r} {i} {(r * 613 + i * 7919 + k) % 9000}" for i in range(1 + (r + k) % 4)]
+                st, doc = submit(said, **{"async": True})
+                bid = doc["id"]
+                for _ in range(400):
+                    st, raw = gw.req("/v1/batch/" + bid)
+                    doc = strict(raw)
+                    if st != 200 or doc["id"] != bid or doc["total"] != len(said) or not mine(doc["results"], said, doc["status"] != "completed"):
+                        wrong.append((k, r, st, str(doc)[:200]))
+                        break
+                    if doc["status"] == "completed":
+                        ids.append((bid, said))
+                        break
+                    time.sleep(0.002)
+
+        def waits(k):
+            for r in range(25):
+                said = [f"wait {k} {r} {i} {(r * 1009 + i * 31) % 20000}" for i in range(1 + r % 6)]
+                st, doc = submit(said)
+                if st != 200 or not mine(doc["results"], said):
+                    wrong.append((k, r, st, str(doc)[:200]))
+        ts = [threading.Thread(target=f, args=(k,)) for f, n in ((polls, 4), (waits, 2)) for k in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(not wrong and len(ids) == 100, f"a hundred polled and fifty waited for, at once: each its own answers ({len(ids)}, {wrong[:2]})")
+        check(len({bid for bid, _ in ids}) == 100, "under a hundred ids")
+        held = [(bid, said) for bid, said in ids if gw.req("/v1/batch/" + bid)[0] == 200]
+        check(len(held) == 64, f"the last 64 that ended are held ({len(held)})")
+        check(all(mine(strict(gw.req("/v1/batch/" + bid)[1])["results"], said) for bid, said in held), "with their own answers still")
+        # Cancelled: what runs is finished, what has not started stays null.
+        said = [f"slow {i} 5" for i in range(60)]
+        st, doc = submit(said, **{"async": True})
+        bid = doc["id"]
+        st, raw = gw.req("/v1/batch/" + bid + "/cancel", {})
+        check(st == 200 and strict(raw) == {"id": bid, "status": "cancelling"}, f"a cancel says so ({raw})")
+        for _ in range(100):
+            doc = strict(gw.req("/v1/batch/" + bid)[1])
+            if doc["status"] == "cancelled":
+                break
+            time.sleep(0.05)
+        check(doc["status"] == "cancelled" and mine(doc["results"], said, True), f"and the batch ends ({doc['status']}, {doc['completed']} run)")
+        check(gw.req("/v1/batch/batch-0")[0] == 404 and gw.req("/v1/batch/batch-0/cancel", {})[0] == 404, "an id nobody has is a 404")
         check(gw.proc.poll() is None, "the gateway stayed up")
     finally:
         gw.stop()
@@ -4055,6 +4204,7 @@ if __name__ == "__main__":
     run_openai(bin_path)
     run_cache(bin_path)
     run_semantic(bin_path)
+    run_batches(bin_path)
     run_thinking(bin_path)
     run_ends(bin_path)
     run_sampling(bin_path)

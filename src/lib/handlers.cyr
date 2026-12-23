@@ -15,7 +15,7 @@ fn handle_health(cfd) {
     var healthy = health_verdict(rt);
     var body = health_body(healthy, HOOSH_VERSION, load64(rt + ROUTER_COUNT));
     if (healthy == 1) { return http_json_ok(cfd, body); }
-    return http_respond(cfd, "503", "Service Unavailable", to_cstr(body), str_len(body));
+    return http_respond(cfd, "503", "Service Unavailable", str_data(body), str_len(body));
 }
 
 # ── POST /v1/embeddings (2.7.0) ──
@@ -325,14 +325,13 @@ fn handle_ollama_tags(cfd) {
 # Build a {"name":"<model>"} body cstr for Ollama pull/delete. Returns a
 # 16-byte (ptr,len) struct.
 fn _build_name_body(model_cstr) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"name\":\"");
     str_builder_add_cstr(sb, model_cstr);
     str_builder_add_cstr(sb, "\"}");
-    var s = str_builder_build(sb);
-    var r = alloc(16);
-    store64(r, to_cstr(s));
-    store64(r + 8, str_len(s));
+    var r = alloc_via(req_arena(), 16);
+    store64(r, sb_cstr(sb));
+    store64(r + 8, sb_len(sb));
     return r;
 }
 
@@ -354,11 +353,11 @@ fn _lifecycle_reply(cfd, resp, what) {
 # POST /v1/models/pull {"model":"..."} — Ollama pull_model.
 fn handle_model_pull(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr(model);
+    var model_cstr = to_cstr_a(req_arena(), model);
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
@@ -373,11 +372,11 @@ fn handle_model_pull(cfd, body_ptr, body_len) {
 # POST /v1/models/delete {"model":"..."} — Ollama delete_model.
 fn handle_model_delete(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr(model);
+    var model_cstr = to_cstr_a(req_arena(), model);
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
@@ -392,11 +391,11 @@ fn handle_model_delete(cfd, body_ptr, body_len) {
 # POST /v1/training/status {"job_id":"..."} — Synapse training_status.
 fn handle_synapse_training(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var job = bayan_json_get_by_cstr(pairs, "job_id");
     if (job == 0) { return http_bad_request(cfd, "missing job_id"); }
-    var job_cstr = to_cstr(job);
+    var job_cstr = to_cstr_a(req_arena(), job);
     var job_n = strlen(job_cstr);
     if (job_n == 0) { return http_bad_request(cfd, "empty job_id"); }
     # job_id is concatenated into an outbound request path. Bounding the length
@@ -419,10 +418,10 @@ fn handle_synapse_training(cfd, body_ptr, body_len) {
     if (route == 0) {
         return http_error(cfd, "404", "Not Found", "no synapse provider configured");
     }
-    var psb = str_builder_new();
+    var psb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(psb, "/v1/training/");
     str_builder_add_cstr(psb, job_cstr);
-    var path = to_cstr(str_builder_build(psb));
+    var path = sb_cstr(psb);
     var resp = http_req_route(route, "GET", path, 0, 0);
     return _lifecycle_reply(cfd, resp, "synapse training status failed");
 }
@@ -515,7 +514,7 @@ fn handle_cache_stats(cfd) {
     var enabled = cache_enabled(_cache);
     var ttl_ms = cache_ttl_ms(_cache);
     mutex_unlock(_chat_lock);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"entries\":");
     str_builder_add_int(sb, entries);
     str_builder_add_cstr(sb, ",\"max_entries\":");
@@ -542,39 +541,18 @@ fn handle_cache_stats(cfd) {
         str_builder_add_cstr(sb, "false");
     }
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/tokens/pools
 fn handle_token_pools(cfd) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{\"pools\":[");
-    # _chat_lock: map_keys/map_get over _budget races a concurrent reload's
-    # budget_add_pool (map_set → rehash) and pool-field writes from chat/token
-    # reserve/commit on the pool workers (v2.4.0). Hold it for the snapshot.
+    var sb = sb_room_a(req_arena(), 1024);
+    # _chat_lock: the walk over _budget races a concurrent reload's budget_add_pool (map_set → rehash) and pool-field
+    # writes from chat/token reserve/commit on the pool workers (v2.4.0). Hold it for the snapshot.
     mutex_lock(_chat_lock);
-    var keys = map_keys(_budget);
-    var first = 1;
-    var i = 0;
-    while (i < vec_len(keys)) {
-        var name = vec_get(keys, i);
-        var p = map_get(_budget, name);
-        if (first == 0) { str_builder_add_cstr(sb, ","); }
-        str_builder_add_cstr(sb, "{\"name\":\"");
-        str_builder_add_cstr(sb, name);
-        str_builder_add_cstr(sb, "\",\"capacity\":");
-        str_builder_add_int(sb, load64(p + POOL_CAPACITY));
-        str_builder_add_cstr(sb, ",\"used\":");
-        str_builder_add_int(sb, load64(p + POOL_USED));
-        str_builder_add_cstr(sb, ",\"available\":");
-        str_builder_add_int(sb, pool_available(p));
-        str_builder_add_cstr(sb, "}");
-        first = 0;
-        i = i + 1;
-    }
+    budget_pools_json(sb, _budget);
     mutex_unlock(_chat_lock);
-    str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/costs
@@ -592,7 +570,7 @@ fn handle_costs(cfd) {
     mutex_lock(_chat_lock);
     var n = cost_record_count();
     var total_micro = cost_total_micro();
-    var snap = alloc(n * 8 + 8);
+    var snap = alloc_via(req_arena(), n * 8 + 8);
     var si = 0;
     while (si < n) {
         store64(snap + si * 8, cost_record_at(si));
@@ -600,7 +578,7 @@ fn handle_costs(cfd) {
     }
     mutex_unlock(_chat_lock);
 
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 2048);
     str_builder_add_cstr(sb, "{\"total_requests\":");
     str_builder_add_int(sb, _met_requests);
     str_builder_add_cstr(sb, ",\"total_prompt_tokens\":");
@@ -651,17 +629,17 @@ fn handle_costs(cfd) {
         ci = ci + 1;
     }
     str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/cost/estimate {model, input_tokens, output_tokens} — per-token cost.
 fn handle_cost_estimate(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr(model);
+    var model_cstr = to_cstr_a(req_arena(), model);
     var in_tok = 0;
     var it = bayan_json_get_by_cstr(pairs, "input_tokens");
     if (it != 0) { in_tok = str_to_int(it); }
@@ -675,7 +653,7 @@ fn handle_cost_estimate(cfd, body_ptr, body_len) {
     var route = router_select(_router, model_cstr);
     if (route != 0) { prov = route_provider(route); }
     var micro = estimate_cost_micro(model_cstr, prov, in_tok, out_tok);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"model\":\"");
     str_builder_add_cstr(sb, model_cstr);
     str_builder_add_cstr(sb, "\",\"input_tokens\":");
@@ -687,7 +665,7 @@ fn handle_cost_estimate(cfd, body_ptr, body_len) {
     str_builder_add_cstr(sb, ",\"estimated_cost_usd\":\"");
     pricing_append_usd(sb, micro);
     str_builder_add_cstr(sb, "\"}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/cost/recommend — the cheapest capable model for {input_tokens, max_output_tokens, uses_tools, has_vision,
@@ -712,7 +690,7 @@ fn handle_cost_recommend(cfd, body_ptr, body_len) {
 # nothing but this handler ever read it. Disabled routes are listed too, with
 # status "disabled" (rust-old's ProviderHealth.enabled).
 fn handle_health_providers(cfd) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 4096);
     str_builder_add_cstr(sb, "{\"providers\":[");
     var routes = load64(_router + ROUTER_ROUTES);
     var rcount = load64(_router + ROUTER_COUNT);
@@ -762,7 +740,7 @@ fn handle_health_providers(cfd) {
     str_builder_add_cstr(sb, "],\"check_interval_secs\":");
     str_builder_add_int(sb, health_interval());
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # 2.8.0: the route's last catalog answer. A remote route's `healthy` is a TCP connect (health.cyr) and cannot see
@@ -794,12 +772,12 @@ fn _health_add_catalog(sb, r) {
 # POST /v1/tokens/check
 fn handle_tokens_check(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
     var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr(pool_name);
+    var pname = to_cstr_a(req_arena(), pool_name);
     var tokens = 0;
     if (tokens_str != 0) { tokens = str_to_int(tokens_str); }
     # _chat_lock guards the shared budget — concurrent with chat reserve/commit
@@ -812,25 +790,25 @@ fn handle_tokens_check(cfd, body_ptr, body_len) {
     if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
     var allowed = 0;
     if (avail >= tokens) { allowed = 1; }
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"allowed\":");
     if (allowed == 1) { str_builder_add_cstr(sb, "true"); }
     else { str_builder_add_cstr(sb, "false"); }
     str_builder_add_cstr(sb, ",\"available\":");
     str_builder_add_int(sb, avail);
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/tokens/reserve
 fn handle_tokens_reserve(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
     var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr(pool_name);
+    var pname = to_cstr_a(req_arena(), pool_name);
     var tokens = 0;
     if (tokens_str != 0) { tokens = str_to_int(tokens_str); }
     mutex_lock(_chat_lock);
@@ -840,26 +818,26 @@ fn handle_tokens_reserve(cfd, body_ptr, body_len) {
     if (p != 0) { avail = pool_available(p); }
     mutex_unlock(_chat_lock);
     if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"reserved\":");
     if (reserved == 1) { str_builder_add_cstr(sb, "true"); }
     else { str_builder_add_cstr(sb, "false"); }
     str_builder_add_cstr(sb, ",\"available\":");
     str_builder_add_int(sb, avail);
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/tokens/report
 fn handle_tokens_report(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
     var reserved_str = bayan_json_get_by_cstr(pairs, "reserved");
     var actual_str = bayan_json_get_by_cstr(pairs, "actual");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr(pool_name);
+    var pname = to_cstr_a(req_arena(), pool_name);
     var reserved = 0;
     var actual = 0;
     if (reserved_str != 0) { reserved = str_to_int(reserved_str); }
@@ -875,13 +853,13 @@ fn handle_tokens_report(cfd, body_ptr, body_len) {
     }
     mutex_unlock(_chat_lock);
     if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"used\":");
     str_builder_add_int(sb, used);
     str_builder_add_cstr(sb, ",\"available\":");
     str_builder_add_int(sb, avail);
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/audit
@@ -899,7 +877,7 @@ fn handle_audit(cfd) {
 
 # GET /v1/health/heartbeat
 fn handle_heartbeat(cfd) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 1024);
     str_builder_add_cstr(sb, "{\"nodes\":[");
     var routes = load64(_router + ROUTER_ROUTES);
     var rcount = load64(_router + ROUTER_COUNT);
@@ -919,7 +897,7 @@ fn handle_heartbeat(cfd) {
         hi = hi + 1;
     }
     str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/queue/status
@@ -930,21 +908,21 @@ fn handle_queue_status(cfd) {
 
 # GET /v1/hardware
 fn handle_hardware(cfd) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 2048);
     hw_summary_json(sb);
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # ── Whole-number inputs for the hardware planners (2.6.13): the parsers are in reqparse.cyr since 2.9.16. ──
 
 # 400 "<field> out of range (max <cap>)", worded from the cap so the two agree.
 fn _hw_out_of_range(cfd, field, cap) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 96);
     str_builder_add_cstr(sb, field);
     str_builder_add_cstr(sb, " out of range (max ");
     str_builder_add_int(sb, cap);
     str_builder_add_cstr(sb, ")");
-    return http_bad_request(cfd, to_cstr(str_builder_build(sb)));
+    return http_bad_request(cfd, sb_cstr(sb));
 }
 
 # POST /v1/hardware/placement
@@ -956,7 +934,7 @@ fn _hw_out_of_range(cfd, field, cap) {
 # the simulation quietly wrong rather than obviously rejected.
 fn handle_hw_simulate(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
 
     var mp = _hw_json_whole(bayan_json_get_by_cstr(pairs, "model_params"), HW_MAX_MODEL_PARAMS);
@@ -968,7 +946,7 @@ fn handle_hw_simulate(cfd, body_ptr, body_len) {
 
     var quant = 0;
     var q_str = bayan_json_get_by_cstr(pairs, "quantization");
-    if (q_str != 0) { quant = quant_from_str(to_cstr(q_str)); }
+    if (q_str != 0) { quant = quant_from_str(to_cstr_a(req_arena(), q_str)); }
     if (quant == 0) { quant = hw_suggest_quant(mp); }
 
     var rm = 0;
@@ -977,23 +955,23 @@ fn handle_hw_simulate(cfd, body_ptr, body_len) {
     if (rm < 0) { return http_bad_request(cfd, "remove_count must not be negative"); }
 
     # add_devices' sizes: reqparse.cyr's _hw_add_devices (2.9.22, so the tests run the scan).
-    var add_mem = vec_new();
+    var add_mem = vec_new_a(req_arena());
     var nd = _hw_add_devices(body_ptr, body_len, add_mem);
     if (nd == 0 - 2) { return _hw_out_of_range(cfd, "device memory_bytes", SIM_MAX_DEVICE_BYTES); }
     if (nd == 0 - 1) { return http_bad_request(cfd, "device memory_bytes must be a positive whole number"); }
     if (nd == 0 - 3) { return http_bad_request(cfd, "device memory_bytes must be greater than 0"); }
     if (nd == 0 - 4) { return http_bad_request(cfd, "add_devices limited to 64 entries"); }
 
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 1024);
     hw_simulate_json(sb, mp, quant, rm, add_mem);
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/hardware/telemetry (2.5.9) — live per-device utilization/memory/temp
 # plus interconnect topology. With [hardware] refresh_interval_secs set these
 # track the machine over time instead of being frozen at startup.
 fn handle_hw_telemetry(cfd) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 2048);
     str_builder_add_cstr(sb, "{\"devices\":");
     hw_telemetry_json(sb);
     str_builder_add_cstr(sb, ",\"has_fast_interconnect\":");
@@ -1014,14 +992,14 @@ fn handle_hw_telemetry(cfd) {
     str_builder_add_cstr(sb, ",\"available_vram_bytes\":");
     str_builder_add_int(sb, hw_available_vram());
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 fn handle_hw_placement(cfd, body_ptr, body_len) {
     if (body_len == 0) {
         return http_bad_request(cfd, "empty body");
     }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) {
         return http_bad_request(cfd, "invalid JSON");
     }
@@ -1037,22 +1015,22 @@ fn handle_hw_placement(cfd, body_ptr, body_len) {
     if (model_params == 0) {
         var mn = bayan_json_get_by_cstr(pairs, "model");
         if (mn != 0) {
-            model_params = _hoosh_parse_model_params(to_cstr(mn));
+            model_params = _hoosh_parse_model_params(to_cstr_a(req_arena(), mn));
         }
     }
     if (model_params == 0) { model_params = 7000000000; }
     var quant = 0;
     var q_str = bayan_json_get_by_cstr(pairs, "quantization");
     if (q_str != 0) {
-        var qs = to_cstr(q_str);
+        var qs = to_cstr_a(req_arena(), q_str);
         if (streq(qs, "fp16") == 1) { quant = QUANT_FP16; }
         if (streq(qs, "bf16") == 1) { quant = QUANT_BF16; }
         if (streq(qs, "int8") == 1) { quant = QUANT_INT8; }
         if (streq(qs, "int4") == 1) { quant = QUANT_INT4; }
     }
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 2048);
     hw_placement_json(sb, model_params, quant);
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/hardware/model-format — detect a model's container format from the
@@ -1072,18 +1050,18 @@ fn handle_hw_model_format(cfd, body_ptr, body_len) {
 # swaps in a new registry rather than editing the current one.
 fn handle_hw_requirement_match(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var req_str = bayan_json_get_by_cstr(pairs, "requirement");
     if (req_str == 0) { return http_bad_request(cfd, "missing 'requirement'"); }
-    var req = _hoosh_req_from_str(to_cstr(req_str));
+    var req = _hoosh_req_from_str(to_cstr_a(req_arena(), req_str));
     if (req < 0) { return http_bad_request(cfd, "unknown requirement"); }
     var min_chips = 1;
     var mc_str = bayan_json_get_by_cstr(pairs, "min_chips");
     if (mc_str != 0) { min_chips = str_to_int(mc_str); }
     # One load of _hw_registry: hw_requirement_find (hardware.cyr) scans the registry it is handed, never the global.
     var hit = hw_requirement_find(_hw_registry, req, min_chips);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"requirement\":\"");
     str_builder_add_cstr(sb, requirement_name(req));
     str_builder_add_cstr(sb, "\",\"min_chips\":");
@@ -1096,32 +1074,32 @@ fn handle_hw_requirement_match(cfd, body_ptr, body_len) {
         str_builder_add_cstr(sb, "\"");
     }
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/hardware/models
 fn handle_hw_models(cfd) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 1024);
     str_builder_add_cstr(sb, "{\"models\":[");
     # Check common model sizes
-    var sizes = alloc(48);
-    store64(sizes, 1000000000);
-    store64(sizes + 8, 3000000000);
-    store64(sizes + 16, 7000000000);
-    store64(sizes + 24, 13000000000);
-    store64(sizes + 32, 70000000000);
-    store64(sizes + 40, 405000000000);
-    var names = alloc(48);
-    store64(names, "1B");
-    store64(names + 8, "3B");
-    store64(names + 16, "7B");
-    store64(names + 24, "13B");
-    store64(names + 32, "70B");
-    store64(names + 40, "405B");
+    var sizes: i64[6];
+    store64(&sizes, 1000000000);
+    store64(&sizes + 8, 3000000000);
+    store64(&sizes + 16, 7000000000);
+    store64(&sizes + 24, 13000000000);
+    store64(&sizes + 32, 70000000000);
+    store64(&sizes + 40, 405000000000);
+    var names: i64[6];
+    store64(&names, "1B");
+    store64(&names + 8, "3B");
+    store64(&names + 16, "7B");
+    store64(&names + 24, "13B");
+    store64(&names + 32, "70B");
+    store64(&names + 40, "405B");
     var first = 1;
     var i = 0;
     while (i < 6) {
-        var params = load64(sizes + i * 8);
+        var params = load64(&sizes + i * 8);
         var quant = hw_suggest_quant(params);
         var needed = reg_estimate_memory(params, quant);
         var fits = 0;
@@ -1133,7 +1111,7 @@ fn handle_hw_models(cfd) {
         }
         if (first == 0) { str_builder_add_cstr(sb, ","); }
         str_builder_add_cstr(sb, "{\"size\":\"");
-        str_builder_add_cstr(sb, load64(names + i * 8));
+        str_builder_add_cstr(sb, load64(&names + i * 8));
         str_builder_add_cstr(sb, "\",\"quant\":\"");
         str_builder_add_cstr(sb, quant_name(quant));
         str_builder_add_cstr(sb, "\",\"memory_bytes\":");
@@ -1148,7 +1126,7 @@ fn handle_hw_models(cfd) {
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # One catalogue model as rust-old's CompatibleModelInfo.
@@ -1176,22 +1154,22 @@ fn handle_hw_models_post(cfd, body_ptr, body_len) {
     var name = 0;
     var quant = 0 - 1;   # unset; QUANT_NONE (fp32) is 0
     if (body_len > 0) {
-        var pairs = json_parse(str_new(body_ptr, body_len));
+        var pairs = req_json(body_ptr, body_len);
         if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
         var mn = bayan_json_get_by_cstr(pairs, "model");
-        if (mn != 0 && str_len(mn) > 0) { name = to_cstr(mn); }
+        if (mn != 0 && str_len(mn) > 0) { name = to_cstr_a(req_arena(), mn); }
         var q_str = bayan_json_get_by_cstr(pairs, "quantization");
         if (q_str != 0) {
-            quant = quant_from_str(to_cstr(q_str));
+            quant = quant_from_str(to_cstr_a(req_arena(), q_str));
             if (quant < 0) { return http_bad_request(cfd, "invalid quantization (fp32/fp16/bf16/int8/int4)"); }
         }
     }
     if (quant < 0) { quant = hw_suggest_quant(7000000000); }
     var total = hw_accel_memory();
-    var models = load_models();
-    var sb = str_builder_new();
+    var models = hw_catalogue();
+    var sb = sb_room_a(req_arena(), 4096);
     if (name != 0) {
-        var m = find_model(models, name);
+        var m = hw_catalogue_find(models, name);
         if (m == 0) { return http_error(cfd, "404", "Not Found", "model not found in catalogue"); }
         str_builder_add_cstr(sb, "{\"model\":");
         _hw_model_info(sb, m, quant, total);
@@ -1203,11 +1181,15 @@ fn handle_hw_models_post(cfd, body_ptr, body_len) {
         }
     } else {
         str_builder_add_cstr(sb, "{\"compatible\":[");
-        var compat = compatible_models(models, quant, total);
+        var first = 1;
         var i = 0;
-        while (i < vec_len(compat)) {
-            if (i > 0) { str_builder_add_cstr(sb, ","); }
-            _hw_model_info(sb, vec_get(compat, i), quant, total);
+        while (i < vec_len(models)) {
+            var cm = vec_get(models, i);
+            if (model_can_run(cm, quant, total) == 1) {
+                if (first == 0) { str_builder_add_cstr(sb, ","); }
+                _hw_model_info(sb, cm, quant, total);
+                first = 0;
+            }
             i = i + 1;
         }
         str_builder_add_cstr(sb, "]");
@@ -1217,7 +1199,7 @@ fn handle_hw_models_post(cfd, body_ptr, body_len) {
     str_builder_add_cstr(sb, "\",\"total_vram_bytes\":");
     str_builder_add_int(sb, total);
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # POST /v1/hardware/cost — cloud instance $ recommendations for a model
@@ -1225,28 +1207,28 @@ fn handle_hw_models_post(cfd, body_ptr, body_len) {
 # degrades to empty recommendations if that file is absent).
 fn handle_hw_cost(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var mn = bayan_json_get_by_cstr(pairs, "model");
     if (mn == 0) { return http_bad_request(cfd, "missing 'model' (e.g. \"70b\")"); }
     var quant = QUANT_INT8;
     var q_str = bayan_json_get_by_cstr(pairs, "quantization");
     if (q_str != 0) {
-        quant = quant_from_str(to_cstr(q_str));
+        quant = quant_from_str(to_cstr_a(req_arena(), q_str));
         if (quant < 0) { return http_bad_request(cfd, "invalid quantization (fp32/fp16/bf16/int8/int4)"); }
     }
-    return http_json_ok(cfd, cost_to_json(to_cstr(mn), quant));
+    return http_json_ok(cfd, cost_to_json(to_cstr_a(req_arena(), mn), quant));
 }
 
 # POST /v1/hardware/training-estimate — training memory breakdown for a
 # model size + method + target (ai-hwaccel training.cyr; pure compute).
 fn handle_hw_training(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = json_parse(str_new(body_ptr, body_len));
+    var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var params_m = 0;
     var mn = bayan_json_get_by_cstr(pairs, "model");
-    if (mn != 0) { params_m = _hoosh_parse_model_params(to_cstr(mn)) / 1000000; }
+    if (mn != 0) { params_m = _hoosh_parse_model_params(to_cstr_a(req_arena(), mn)) / 1000000; }
     # 2.6.13: model_params_m is bounded like model_params, in millions. 9e15 used
     # to wrap the estimate, and the response reported negative GiB figures.
     var mp = bayan_json_get_by_cstr(pairs, "model_params_m");
@@ -1262,7 +1244,7 @@ fn handle_hw_training(cfd, body_ptr, body_len) {
     var method = TRAIN_LORA;
     var meth_s = bayan_json_get_by_cstr(pairs, "method");
     if (meth_s != 0) {
-        method = training_method_from_str(to_cstr(meth_s));
+        method = training_method_from_str(to_cstr_a(req_arena(), meth_s));
         if (method < 0) {
             var emsg = "invalid 'method' (full/lora/qlora-4bit/qlora-8bit/prefix/dpo/rlhf/distillation)";
             return http_bad_request(cfd, emsg);
@@ -1272,14 +1254,14 @@ fn handle_hw_training(cfd, body_ptr, body_len) {
     var tname = "gpu";
     var tgt_s = bayan_json_get_by_cstr(pairs, "target");
     if (tgt_s != 0) {
-        var ts = to_cstr(tgt_s);
+        var ts = to_cstr_a(req_arena(), tgt_s);
         if (streq(ts, "gpu") == 1) { target = TARGET_GPU; tname = "gpu"; }
         elif (streq(ts, "tpu") == 1) { target = TARGET_TPU; tname = "tpu"; }
         elif (streq(ts, "gaudi") == 1) { target = TARGET_GAUDI; tname = "gaudi"; }
         else { return http_bad_request(cfd, "invalid target (gpu/tpu/gaudi)"); }
     }
     var e = estimate_training_memory(params_m, method, target);
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 512);
     str_builder_add_cstr(sb, "{\"model_params_millions\":");
     str_builder_add_int(sb, params_m);
     str_builder_add_cstr(sb, ",\"method\":\"");
@@ -1289,7 +1271,7 @@ fn handle_hw_training(cfd, body_ptr, body_len) {
     str_builder_add_cstr(sb, "\",\"estimate\":");
     training_to_json(sb, e);
     str_builder_add_cstr(sb, "}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /v1/hardware/compatible-models — catalogue models that fit the
@@ -1297,42 +1279,39 @@ fn handle_hw_training(cfd, body_ptr, body_len) {
 # data/models.json, degrades to empty list if that file is absent).
 fn handle_hw_compatible(cfd) {
     var quant = QUANT_INT8;
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 4096);
     str_builder_add_cstr(sb, "{\"quantization\":\"int8\",\"models\":[");
-    var models = load_models();
     if (hw_ready() == 1) {
-        if (vec_len(models) > 0) {
-            var avail = hw_accel_memory();
-            var compat = compatible_with_registry(models, _hw_registry, quant);
-            var first = 1;
-            var i = 0;
-            while (i < vec_len(compat)) {
-                var m = vec_get(compat, i);
-                if (first == 0) { str_builder_add_cstr(sb, ","); }
-                str_builder_add_cstr(sb, "{\"name\":\"");
-                str_builder_add_cstr(sb, model_name(m));
-                str_builder_add_cstr(sb, "\",\"family\":\"");
-                str_builder_add_cstr(sb, model_family(m));
-                str_builder_add_cstr(sb, "\",\"params_b\":");
-                str_builder_add_int(sb, model_params_b_x1000(m) / 1000);
-                str_builder_add_cstr(sb, ",\"headroom_pct\":");
-                str_builder_add_int(sb, model_headroom_x100(m, quant, avail) / 100);
-                str_builder_add_cstr(sb, "}");
-                first = 0;
-                i = i + 1;
-            }
+        var models = hw_catalogue();
+        var avail = hw_accel_memory();
+        var first = 1;
+        var i = 0;
+        while (i < vec_len(models)) {
+            var m = vec_get(models, i);
+            i = i + 1;
+            if (model_can_run(m, quant, avail) != 1) { continue; }
+            if (first == 0) { str_builder_add_cstr(sb, ","); }
+            str_builder_add_cstr(sb, "{\"name\":\"");
+            str_builder_add_cstr(sb, model_name(m));
+            str_builder_add_cstr(sb, "\",\"family\":\"");
+            str_builder_add_cstr(sb, model_family(m));
+            str_builder_add_cstr(sb, "\",\"params_b\":");
+            str_builder_add_int(sb, model_params_b_x1000(m) / 1000);
+            str_builder_add_cstr(sb, ",\"headroom_pct\":");
+            str_builder_add_int(sb, model_headroom_x100(m, quant, avail) / 100);
+            str_builder_add_cstr(sb, "}");
+            first = 0;
         }
     }
     str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /metrics
 fn handle_metrics(cfd) {
     var body = metrics_render();
-    var bd = to_cstr(body);
     var cr = make_crlf();
-    var hdr = str_builder_new();
+    var hdr = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(hdr, "HTTP/1.1 200 OK");
     str_builder_add_cstr(hdr, cr);
     str_builder_add_cstr(hdr, "Content-Type: text/plain; charset=utf-8");
@@ -1341,9 +1320,8 @@ fn handle_metrics(cfd) {
     str_builder_add_int(hdr, str_len(body));
     str_builder_add_cstr(hdr, cr);
     str_builder_add_cstr(hdr, cr);
-    var hdr_s = str_builder_build(hdr);
-    sys_write(cfd, to_cstr(hdr_s), str_len(hdr_s));
-    sys_write(cfd, bd, str_len(body));
+    sys_write(cfd, sb_cstr(hdr), sb_len(hdr));
+    sys_write(cfd, str_data(body), str_len(body));
     return 0;
 }
 
@@ -1698,15 +1676,20 @@ fn _sem_scope(model) {
     return sb_cstr(sb);
 }
 
-# Embed a query (the request body) via the configured embedding model's provider.
-# Returns a 16-byte (vec_ptr, n) of ×10000 fixed-point components, or 0 on any
-# failure (so the caller degrades gracefully to a normal forward).
-fn _embed_query_body(body_ptr, body_len) {
-    var model = semantic_model();
+# The route the semantic cache's embedding `model` is asked for on, or 0 when there is none.
+fn _embed_route(model) {
     if (model == 0) { return 0; }
     var route = router_select(_router, model);
     if (route == 0) { return 0; }
     if (route_provider(route) == PROV_TENTIB) { return 0; }     # 2.11.0: a tentib model embeds nothing
+    return route;
+}
+
+# Embed a query (the request body) with `model` on `route`.
+# Returns a 16-byte (vec_ptr, n) of ×10000 fixed-point components, or 0 on any
+# failure (so the caller degrades gracefully to a normal forward).
+# 2.15.2: called without _chat_lock, and reads nothing that it guards.
+fn _embed_query_body(model, route, body_ptr, body_len) {
     # 2.11.2 (ADR 013): the query, the remote answer's copy and the result record are in the request arena; 2.15.1: so
     # is the vector, which the semantic index copies when the answer is cached.
     var a = req_arena();
@@ -1723,9 +1706,8 @@ fn _embed_query_body(body_ptr, body_len) {
     if (route_is_remote(route) == 1) {
         var url = _provider_url(route_base_url(route), "/v1/embeddings");
         var hdrs = _provider_headers(route);
-        # Bounded: this call sits inside _chat_lock (see the semantic-cache
-        # note in _chat_prep), so an unbounded embedding round-trip would
-        # serialise the whole worker pool behind one hung backend.
+        # Bounded, as a forward is: a backend that hangs holds this worker
+        # for so long (and through 2.15.1, under _chat_lock, all of them).
         # 2.9.3: in this thread's scratch arena; the vector body is copied out below.
         var sresp = sandhi_http_post_opts_a(_remote_arena(), url, hdrs, body, blen, _remote_http_opts_for(route));
         if (sresp == 0) { return 0; }
@@ -1787,6 +1769,11 @@ fn _embed_query_body(body_ptr, body_len) {
 # local". Skipping the embedding costs only a semantic-cache lookup; the exact-key cache still applies.
 #
 # 2.13.2: nor is a request with images looked up by what it says: "what is this?" is the same of any picture.
+#
+# 2.15.2: _chat_lock, which the caller holds, is RELEASED while the embedding is asked for, and held again on return.
+# Through 2.15.1 every other chat waited for it, streams too, which look nothing up. Nothing of the request is reserved
+# yet, and what _chat_prep has read by then stays valid (a route is never freed). A reload may have come between: the
+# cache is read afresh, and numbers of the embedding model before it are not compared with those of the one after.
 fn _chat_cached(a, prep, model, body_ptr, body_len, digests, embed) {
     var key = _cache_key_a(a, model, body_ptr, body_len, digests);
     store64(prep + 80, key);
@@ -1797,11 +1784,19 @@ fn _chat_cached(a, prep, model, body_ptr, body_len, digests, embed) {
     var found = _cache_copy(a, key);
     if (found != 0) { how = "hit"; }
     elif (embed != 0) {
-        var emb = _embed_query_body(body_ptr, body_len);
-        if (emb != 0) {
+        var emodel = semantic_model();
+        var eroute = _embed_route(emodel);
+        var era = semantic_era();
+        var emb = 0;
+        if (eroute != 0) {
+            mutex_unlock(_chat_lock);
+            emb = _embed_query_body(emodel, eroute, body_ptr, body_len);
+            mutex_lock(_chat_lock);
+        }
+        if (emb != 0 && era == semantic_era()) {
             store64(prep + 88, load64(emb));
             store64(prep + 96, load64(emb + 8));
-            store64(prep + 120, semantic_era());
+            store64(prep + 120, era);
             found = _cache_copy(a, semantic_find_model(load64(emb), load64(emb + 8), _sem_scope(model)));
             if (found != 0) { how = "semantic"; }
         }
@@ -1831,7 +1826,8 @@ fn _cache_copy(a, key) {
 
 # ── Chat request preparation (shared by streaming + non-streaming) ─────
 # Runs validation, routing, DLP, response/semantic cache, rate limiting,
-# budget reservation, and message extraction/compression/compaction. Returns
+# budget reservation, and message extraction/compression/compaction. The caller holds _chat_lock, which is released
+# for as long as a semantic lookup waits for its embedding (_chat_cached, 2.15.2). Returns
 # a prep record (128 bytes):
 #   +0  kind   0 = terminal (a finished _resp descriptor sits at +8),
 #              1 = ready (the request should be forwarded; fields below)
@@ -2321,8 +2317,7 @@ fn _chat_finish(prep) {
 # for the network forward. Batch workers call this from their own threads; the
 # concurrency lives entirely in the unlocked forward.
 #
-# 2.10.3: the answer is read after this thread's next job has reset its request arena (the sync barrier steals jobs,
-# GET /v1/batch/{id} reads an async one later), so it is copied out: ADR 013's boundary for batch results.
+# The answer is in this thread's request arena: the job copies it for the batch (batch_answer_keep).
 fn _chat_produce(body_ptr, body_len) {
     var sp[SPAN_SIZE];
     span_begin(&sp);
@@ -2334,7 +2329,7 @@ fn _chat_produce(body_ptr, body_len) {
     mutex_unlock(_chat_lock);
     if (kind == 0) {
         _chat_cached_span_end(&sp, prep);
-        return _resp_keep(load64(prep + 8));
+        return load64(prep + 8);
     }
 
     var result = _chat_forward(prep);
@@ -2343,7 +2338,7 @@ fn _chat_produce(body_ptr, body_len) {
     mutex_lock(_chat_lock);
     var desc = _chat_assemble(prep, result);
     mutex_unlock(_chat_lock);
-    return _resp_keep(desc);
+    return desc;
 }
 
 # Accept-thread chat handler. Holds _chat_lock around the shared-state phases

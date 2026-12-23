@@ -11,21 +11,20 @@
 # is handed (handlers.cyr passes req_arena()).
 #
 # THE CONTRACT WITH SHABDA AND SVARA
-# - One lock. Through svara 3.6.4 two workers rendering at once read each other's formants, out of scratch svara kept in
-#   module globals. Since 3.6.5 two threads can render at once, each on its own context, so the lock is wider than it
-#   needs to be (the roadmap's speech item). shabda's engine is one per process. Every call into shabda or svara holds
-#   _spk_lock, for one conversion (a request's whole input) or one phoneme's render, and never across a write to the
-#   client: replies interleave phoneme by phoneme, and a client that reads slowly holds no one else up.
-# - The render is svara_sequence_render's, as a stream. The same stress pitch (x1.10 primary, x1.05 secondary), the
-#   same durations (svara_seq_durations: stress and consonant cluster), the same anticipatory nasalization
-#   (svara_detect_nasalization), the same crossfade lengths and the same sigmoid crossfade, sample for sample: the suite
-#   checks the durations and nasalizations against those svara helpers, this crossfade against svara_seq_crossfade,
-#   and a plan's length against svara_sequence_render's. One thing
-#   differs, the per-phoneme synthesis. svara_sequence_render builds a glottal source, a tract and a sample vector for
-#   each phoneme; this renders each phoneme with svara's reusable synthesis context (svara_synthctx_synthesize, the
-#   integration guide's real-time path), one per request, over a sample buffer the worker thread keeps. svara
-#   documents how its context differs: glottal and noise state carried from phoneme to phoneme (and, before svara
-#   3.14.0, the timing of its plosives and trills).
+# - No lock. shabda builds what its conversions share in shabda_g2p_new, and a conversion writes only its allocator
+#   (shabda 3.2.0: here the request arena); svara renders on any number of threads that share no context (3.6.5). Each
+#   request has both, so requests render at once, up to a core each; the suite renders on four threads and compares.
+#   Through 2.15.1 one lock was held for a conversion or a phoneme's render, from when svara kept scratch in module
+#   globals: eight replies took as long as one after another. _spk_lock is left for building the engine (spk_init).
+# - The render is svara_sequence_render's, as a stream, through svara's own per-event helpers (2.15.2; hoosh had
+#   copies): the stress pitch, the durations (stress and consonant cluster), the anticipatory nasalization, the
+#   crossfade lengths and the crossfade. One thing differs, the per-phoneme synthesis. svara_sequence_render builds a
+#   glottal source, a tract and a sample vector for each phoneme; this renders each phoneme with svara's reusable
+#   synthesis context (svara_synthctx_synthesize, the integration guide's real-time path), one per request, over a
+#   sample buffer the worker thread keeps. svara documents how its context differs: glottal and noise state carried
+#   from phoneme to phoneme (and, before svara 3.14.0, the timing of its plosives and trills).
+# - The loop over the phonemes stays hoosh's. svara_sequence_render_into is the same loop, and ignores what its sink
+#   answers: a client that left would have the rest of its reply rendered, up to minutes of it, on a worker.
 # - A request renders exactly as it would on a fresh context: the context is new for each request, so the same input
 #   gives the same bytes, whatever the thread rendered before.
 # - `speed` divides every duration, after svara's stress and cluster scaling, and the sequence's transition window
@@ -42,11 +41,11 @@
 # - Samples never reach the heap per request. They are rendered into the thread's buffer, crossfaded in its pending
 #   buffer and written out SPK_CHUNK at a time, so a reply of any length costs the same. Through svara_sequence_render
 #   a reply would keep about 88 bytes per sample: 4.5 MB for two seconds of speech.
-# - The plan is laid out in the request arena and keeps nothing.
-# - What a request still keeps is shabda's and svara's own, about 1 KB per input byte in all (9.8 KB a request at 6
-#   bytes of input, 62.6 KB at 60, 408 KB at 400). For a 378-byte input: shabda's conversion, 250,760 bytes (it has no
-#   allocator-taking forms), and svara's renders, 133,736 (a context of 1.9 KB, and up to about 1 KB for each
-#   consonant, which builds a formant filter). Both are filed upstream (the roadmap's Upstream-gated section).
+# - shabda's conversion and the plan are laid out in the request arena and keep nothing (the conversion since 2.15.2:
+#   it kept about 0.5 KB per byte of input).
+# - What a request still keeps is svara's: a context and the filters it makes on the way, 5.4 KB a request at 60 bytes
+#   of input and at 400 alike (33.8 KB and 191 KB in 2.15.1). svara has no way to use a context again as if it were
+#   new; that is in the roadmap's upstream-gated section.
 
 # ---- policy ----------------------------------------------------------------------------------------------------
 
@@ -121,15 +120,6 @@ enum SpkThreadField {
     SPK_T_PCM    = 32;   # SPK_CHUNK 16-bit samples on their way to the client
     SPK_T_VOICE  = 40;   # a scratch voice: the request's voice with an event's stress pitch
     SPK_T_SIZE   = 48;
-}
-
-# The crossfade's state (spk_xf_*): pending output not yet final, and how much was taken before it.
-enum SpkXfField {
-    SPK_X_PEND    = 0;   # f64 samples
-    SPK_X_CAP     = 8;
-    SPK_X_LEN     = 16;  # samples pending
-    SPK_X_EMITTED = 24;  # samples taken from the front so far
-    SPK_X_SIZE    = 32;
 }
 
 # Thread-local slot 13 (0-15 are the application's; reqmem.cyr lists hoosh's 1-12).
@@ -343,22 +333,17 @@ fn spk_plan_a(a, text, voice_id, speed, outp) {
     if (pl == 0) { return SPK_ERR_MEMORY; }
     store64(outp, pl);
     var slot[8];
-    mutex_lock(_spk_lock);
-    var cerr = shabda_convert(_spk_g2p, text, &slot);
+    var cerr = shabda_convert_a(a, _spk_g2p, text, &slot);
     if (shabda_is_err(cerr) == 1) {
-        mutex_unlock(_spk_lock);
         store64(pl + SPK_P_ERR, cerr);
         return SPK_ERR_INPUT;
     }
-    mutex_unlock(_spk_lock);
     var evs = load64(&slot);
     return spk_plan_events_a(a, pl, evs, speed);
 }
 
-# The rest of a plan, from shabda's events (a vec of svara PhonemeEvents): svara_sequence_render's arithmetic, in its
-# order, in `a`. svara_seq_detect_clusters, svara_seq_durations and svara_detect_nasalization would allocate four
-# vectors on the heap for it (33 KB for a 343-event input); the suite checks these against them. Nothing here holds
-# state in shabda or svara, so it runs without the lock.
+# The rest of a plan, from shabda's events (a vec of svara PhonemeEvents), in `a`: what svara_sequence_render would
+# compute, through svara's own per-event helpers, which allocate nothing (2.15.2; hoosh had copies of them).
 fn spk_plan_events_a(a, pl, evs, speed) {
     var n = vec_len(evs);
     var cap = n;
@@ -385,40 +370,13 @@ fn spk_plan_events_a(a, pl, evs, speed) {
         if (svara_phoneme_is_valid(p) == 0) { return SPK_ERR_RENDER; }
         store64(ph + i * 8, p);
         store64(stv + i * 8, SvPhonemeEvent_stress(e));
-        store64(cf + i * 8, 0);      # svara_seq_detect_clusters' flag, until the durations below read it
-        i = i + 1;
-    }
-    # Consonant clusters: a run of two or more phonemes that are not vowels, diphthongs or silence.
-    var run = 0 - 1;
-    i = 0;
-    while (i <= n) {
-        var cons = 0;
-        if (i < n) {
-            var pc = svara_phoneme_class(load64(ph + i * 8));
-            if (pc != SVARA_CLASS_VOWEL && pc != SVARA_CLASS_DIPHTHONG && pc != SVARA_CLASS_SILENCE) { cons = 1; }
-        }
-        if (cons == 1 && run < 0) {
-            run = i;
-        } elif (cons == 0 && run >= 0) {
-            if (i - run >= 2) {
-                var k = run;
-                while (k < i) { store64(cf + k * 8, 1); k = k + 1; }
-            }
-            run = 0 - 1;
-        }
         i = i + 1;
     }
     var maxlen = 0;
     i = 0;
     while (i < n) {
-        # svara_seq_durations: duration x stress scale x cluster scale.
-        var ss = 0.9;
-        var st = load64(stv + i * 8);
-        if (st == SVARA_STRESS_PRIMARY) { ss = 1.15; }
-        elif (st == SVARA_STRESS_SECONDARY) { ss = 1.05; }
-        var cs = F64_ONE;
-        if (load64(cf + i * 8) == 1) { cs = SV_SEQ_CLUSTER; }
-        var sd = f64_mul(f64_mul(SvPhonemeEvent_duration(vec_get(evs, i)), ss), cs);
+        # The event's duration under its stress and in a consonant cluster.
+        var sd = svara_seq_event_duration(vec_get(evs, i), svara_seq_in_cluster(evs, i));
         # svara_detect_nasalization: a vowel or diphthong before a nasal takes that nasal's nasalization.
         var nas = 0;
         var vc = svara_phoneme_class(load64(ph + i * 8));
@@ -442,15 +400,7 @@ fn spk_plan_events_a(a, pl, evs, speed) {
     var min_cf = svara_count_from_f64(f64_mul(f64_div(_spk_window, speed), sr));
     i = 0;
     while (i < n - 1) {
-        var rl = svara_phoneme_coarticulation_resistance(load64(ph + i * 8));
-        var rr = svara_phoneme_coarticulation_resistance(load64(ph + (i + 1) * 8));
-        var avg = f64_mul(f64_add(rl, rr), F64_HALF);
-        var frac = f64_sub(SV_SEQ_MAX_CF, f64_mul(avg, f64_sub(SV_SEQ_MAX_CF, SV_SEQ_MIN_CF)));
-        var sl = load64(ln + i * 8);
-        var sl2 = load64(ln + (i + 1) * 8);
-        if (sl2 < sl) { sl = sl2; }
-        var c = f64_to(f64_mul(frac, f64_from(sl)));
-        if (c < min_cf) { c = min_cf; }
+        var c = svara_seq_crossfade_len(evs, i, load64(ln + i * 8), load64(ln + (i + 1) * 8), min_cf);
         store64(cf + i * 8, c);
         i = i + 1;
     }
@@ -488,116 +438,6 @@ fn spk_body_len(pl, fmt) {
     var b = spk_plan_total(pl) * 2;
     if (fmt == SPK_FMT_WAV) { b = b + SPK_WAV_HEAD(); }
     return b;
-}
-
-# ---- the crossfade -----------------------------------------------------------------------------------------------
-#
-# svara_seq_crossfade, one segment at a time. The output is kept as a front that is final (taken by the caller) and a
-# pending tail that a later segment's fade-in may still add to. A fade-in reaches back at most the plan's hold, so
-# whatever is older than that is final (spk_xf_ready).
-
-fn spk_xf_init(x, pend, cap) {
-    store64(x + SPK_X_PEND, pend);
-    store64(x + SPK_X_CAP, cap);
-    store64(x + SPK_X_LEN, 0);
-    store64(x + SPK_X_EMITTED, 0);
-    return x;
-}
-
-fn _spk_xf_push(x, v) {
-    var len = load64(x + SPK_X_LEN);
-    store64(load64(x + SPK_X_PEND) + len * 8, v);
-    store64(x + SPK_X_LEN, len + 1);
-    return 0;
-}
-
-# Add segment i of n (`seg`, `len` samples) to the output. cf_prev is the crossfade before it, cf_next the one after
-# (0 for the last). Returns 0, or -1 when the pending buffer has no room for it (the caller sizes it: hold + the
-# longest segment).
-fn spk_xf_step(x, seg, len, i, n, cf_prev, cf_next) {
-    var fade_len = 0;
-    if (i > 0) {
-        fade_len = cf_prev;
-        if (fade_len > len) { fade_len = len; }
-    }
-    if (load64(x + SPK_X_LEN) + len - fade_len > load64(x + SPK_X_CAP)) { return 0 - 1; }
-    var cfn1 = cf_next;
-    if (cfn1 < 1) { cfn1 = 1; }
-    if (i == 0) {
-        if (len > cf_next) {
-            var j = 0;
-            var stop = len - cf_next;
-            while (j < stop) { _spk_xf_push(x, load64(seg + j * 8)); j = j + 1; }
-        }
-        var fs = len - cf_next;
-        if (fs < 0) { fs = 0; }
-        var k = fs;
-        var jj = 0;
-        while (k < len) {
-            var w = f64_sub(F64_ONE, svara_seq_sigmoid_fade(f64_div(f64_from(jj), f64_from(cfn1))));
-            _spk_xf_push(x, f64_mul(load64(seg + k * 8), w));
-            jj = jj + 1;
-            k = k + 1;
-        }
-        return 0;
-    }
-    var fl1 = fade_len;
-    if (fl1 < 1) { fl1 = 1; }
-    var pend = load64(x + SPK_X_PEND);
-    var emitted = load64(x + SPK_X_EMITTED);
-    var olen = emitted + load64(x + SPK_X_LEN);
-    var q = 0;
-    while (q < fade_len) {
-        var idx = olen - (fade_len - q);
-        if (idx >= 0) {
-            var at = pend + (idx - emitted) * 8;
-            var add = f64_mul(load64(seg + q * 8), svara_seq_sigmoid_fade(f64_div(f64_from(q), f64_from(fl1))));
-            store64(at, f64_add(load64(at), add));
-        }
-        q = q + 1;
-    }
-    if (len > fade_len) {
-        if (i < n - 1 && len > fade_len + cf_next) {
-            var m = fade_len;
-            var stop2 = len - cf_next;
-            while (m < stop2) { _spk_xf_push(x, load64(seg + m * 8)); m = m + 1; }
-            var kk = len - cf_next;
-            var j2 = 0;
-            while (kk < len) {
-                var w2 = f64_sub(F64_ONE, svara_seq_sigmoid_fade(f64_div(f64_from(j2), f64_from(cfn1))));
-                _spk_xf_push(x, f64_mul(load64(seg + kk * 8), w2));
-                j2 = j2 + 1;
-                kk = kk + 1;
-            }
-        } else {
-            var m2 = fade_len;
-            while (m2 < len) { _spk_xf_push(x, load64(seg + m2 * 8)); m2 = m2 + 1; }
-        }
-    }
-    return 0;
-}
-
-# How many samples at the front of the pending tail are final, with `hold` kept back (0 once the last segment is in).
-fn spk_xf_ready(x, hold) {
-    var r = load64(x + SPK_X_LEN) - hold;
-    if (r < 0) { return 0; }
-    return r;
-}
-
-fn spk_xf_pending(x) { return load64(x + SPK_X_PEND); }
-
-# Drop k samples from the front, once the caller has taken them.
-fn spk_xf_consume(x, k) {
-    var pend = load64(x + SPK_X_PEND);
-    var left = load64(x + SPK_X_LEN) - k;
-    var i = 0;
-    while (i < left) {
-        store64(pend + i * 8, load64(pend + (i + k) * 8));
-        i = i + 1;
-    }
-    store64(x + SPK_X_LEN, left);
-    store64(x + SPK_X_EMITTED, load64(x + SPK_X_EMITTED) + k);
-    return 0;
 }
 
 # ---- output ------------------------------------------------------------------------------------------------------
@@ -695,8 +535,6 @@ fn spk_render_with(st, pl, fd) {
     var hold = load64(pl + SPK_P_HOLD);
     var pend = _spk_pend_ensure(st, hold + load64(pl + SPK_P_MAXLEN) + 1);
     if (pend == 0) { return SPK_ERR_MEMORY; }
-    var x[32];
-    spk_xf_init(&x, pend, load64(st + SPK_T_PCAP));
     var voice = load64(pl + SPK_P_VOICE);
     var ev = load64(st + SPK_T_VOICE);
     var ph = load64(pl + SPK_P_PH);
@@ -709,39 +547,31 @@ fn spk_render_with(st, pl, fd) {
     var fill = 0;
     var written = 0;
     # A context of its own for each request, over the thread's buffer: the same input renders the same bytes.
-    mutex_lock(_spk_lock);
     var ctx = svara_synthctx_new(voice, f64_from(SPK_RATE()));
-    if (svara_is_err(ctx) == 0) {
-        SvSynthCtx_set_buffer(ctx, load64(st + SPK_T_BUF));
-        SvSynthCtx_set_buffer_cap(ctx, load64(st + SPK_T_BUFCAP));
-    }
-    mutex_unlock(_spk_lock);
     if (svara_is_err(ctx) == 1) { return SPK_ERR_RENDER; }
+    SvSynthCtx_set_buffer(ctx, load64(st + SPK_T_BUF));
+    SvSynthCtx_set_buffer_cap(ctx, load64(st + SPK_T_BUFCAP));
+    # The output so far is `emitted` samples that are written, then `p` in `pend` that a later fade-in may still add to:
+    # one reaches back at most `hold` samples.
+    var p = 0;
+    var emitted = 0;
     var i = 0;
     while (i < n) {
         var want = load64(ln + i * 8);
-        memcpy(ev, voice, sizeof(SvVoiceProfile));
-        var s = load64(stv + i * 8);
-        if (s == SVARA_STRESS_PRIMARY) {
-            SvVoiceProfile_set_base_f0(ev, f64_mul(SvVoiceProfile_base_f0(ev), 1.10));
-        } elif (s == SVARA_STRESS_SECONDARY) {
-            SvVoiceProfile_set_base_f0(ev, f64_mul(SvVoiceProfile_base_f0(ev), 1.05));
-        }
-        mutex_lock(_spk_lock);
+        svara_voice_copy_into(voice, ev);
+        SvVoiceProfile_set_base_f0(ev, svara_seq_stress_f0(SvVoiceProfile_base_f0(voice), load64(stv + i * 8)));
         var got = svara_synthctx_synthesize(ctx, load64(ph + i * 8), ev, load64(du + i * 8), load64(na + i * 8));
-        mutex_unlock(_spk_lock);
         # The context's buffer may have grown: the thread keeps the larger one.
         store64(st + SPK_T_BUF, SvSynthCtx_buffer(ctx));
         store64(st + SPK_T_BUFCAP, SvSynthCtx_buffer_cap(ctx));
         if (svara_is_err(got) == 1 || got != want) { return SPK_ERR_RENDER; }
         var cprev = 0;
         if (i > 0) { cprev = load64(cf + (i - 1) * 8); }
-        if (spk_xf_step(&x, SvSynthCtx_buffer(ctx), got, i, n, cprev, load64(cf + i * 8)) < 0) {
-            return SPK_ERR_MEMORY;
-        }
-        var keep = hold;
-        if (i == n - 1) { keep = 0; }
-        var r = spk_xf_ready(&x, keep);
+        if (p + got > load64(st + SPK_T_PCAP)) { return SPK_ERR_MEMORY; }     # svara's crossfade does not check
+        p = svara_seq_xf_segment(pend, p, emitted, svara_synthctx_buffer(ctx), got, i, n, cprev, load64(cf + i * 8));
+        var r = p - hold;
+        if (i == n - 1) { r = p; }
+        if (r < 0) { r = 0; }
         var k = 0;
         while (k < r) {
             _spk_put16(pcm + fill * 2, spk_pcm16(load64(pend + k * 8)));
@@ -753,7 +583,10 @@ fn spk_render_with(st, pl, fd) {
             }
             k = k + 1;
         }
-        spk_xf_consume(&x, r);
+        var m = r;
+        while (m < p) { store64(pend + (m - r) * 8, load64(pend + m * 8)); m = m + 1; }
+        p = p - r;
+        emitted = emitted + r;
         i = i + 1;
     }
     if (fill > 0) {

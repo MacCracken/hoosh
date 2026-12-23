@@ -8,7 +8,8 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.15.1 (cyrius 6.7.24). The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
+**Current**: v2.15.2 (cyrius 6.7.24). A request leaves nothing of hoosh's own behind, whatever it asks for, and a chat does not wait for
+another's embedding. The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
 ([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
 A client's `reasoning_effort` reaches Ollama as the model takes it
@@ -29,7 +30,8 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: the patches below. No minor is planned until one of the 2.x.x items is ready.
+**Next**: each patch below waits on an upstream change. What hoosh can do by itself is in 2.x.x: large text scanned outside
+`_chat_lock`. No minor is planned until one of the items there is ready.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
 - **A minor** takes one theme: it adds features or changes answers, compatibly.
@@ -42,29 +44,18 @@ The bands are a plan, not a promise. Every item was checked against the code and
 ## Patches *(any release; none gates a minor)*
 
 Fixes that change nothing a client sees. Each ships as a patch on whatever minor is current when it is ready, and no
-band waits for one. Two of them wait on an upstream fix; the first two are hoosh's own and can go at any time.
+band waits for one. All three wait on an upstream change; what was hoosh's own to do is done (2.15.2).
 
-- **The semantic cache's embedding request is made under `_chat_lock`.** With `[semantic_cache]` on, every chat waits for each embedding
-  asked for, streams too, which look nothing up. Measured at 2.15.1 with embeddings that take 150 ms: eight chats at once take 1.2 s
-  (0.06 s without the semantic cache), and a stream sent beside them 1.2 s. Ask for it between the exact lookup and the semantic one,
-  with the lock released: `_chat_prep` has to become two parts for that.
-- **ADR 013 — what is left.**
-  - **Paths not measured yet:** the hardware endpoints (ai-hwaccel allocates for each answer), the token-pool
-    endpoints and the batch handler's own bodies. Measure each with `scripts/memory-growth.py` (`--get`, or a POST
-    mode to add) before converting it.
+- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.2 (`scripts/memory-growth.py --sweep`):
+  - **ai-hwaccel:** `/v1/hardware/cost` 2,640, `placement` 1,200 to 1,576, `model-format` 208, `simulate` 184,
+    `training-estimate` 32. Its planner and its cost table allocate on the heap; it would need `_a` forms, as shabda has.
+  - **svara:** a speech request keeps 5.4 KB, whatever its length: a synthesis context and its filters. A way to use a
+    context again as if it were new would end that (`svara_synthctx_save` and `_restore` keep a voice's state, they do not
+    clear it).
   - **An MCP tool's own allocations.** Since 2.12.1 bote's bytes for a message are on the request arena, so
     `GET /v1/tools/list` keeps nothing. A szál tool allocates on the heap: `szal_math_eval` keeps about 1.6 KB a call,
     and bote keeps its copy of a call's arguments, since a handler may keep it. Both are upstream: szál would need
     allocator-taking handlers, which bote's handler ABI (`fn(args, claims)`) does not pass.
-- **Speech on the libraries' new forms.** What hoosh asked of shabda and svara (2.12.2) shipped in the tags 2.12.4 pins,
-  and `src/lib/svara_local.cyr` does not use it yet. A speech request keeps about 0.5 KB per input byte (33.8 KB at 60
-  bytes; `scripts/memory-growth.py --speech`), so a gateway serving speech should still rate-limit its svara routes.
-  - **Convert in the request arena:** shabda 3.2.0 has `shabda_convert_a` and `shabda_convert_with_a`, and its
-    conversion is most of what a request keeps.
-  - **Narrow `_spk_lock` to shabda's engine.** Since svara 3.6.5 two threads can render at once, each on its own
-    context; hoosh still holds the lock around each phoneme. Check it with svara's own repro first.
-  - **Drop the copied crossfade and plan** (`spk_xf_*`, `spk_plan_events_a`) for svara's streaming render,
-    `svara_sequence_render_into`, if its sink fits a client that stops reading.
 - **Layout-dependent string costs: waiting on upstream.** 2.9.11 found why 2.9.10's version string moved three
   bench rows, and made the bench time aligned heap copies (CHANGELOG 2.9.11). The causes are filed upstream
   (2026-11-04):
@@ -171,6 +162,9 @@ release.
 - **cyrius — `clock_now_ms()` has no vDSO path.** It is a raw clock syscall, measured at 1.351 µs. That dominated
   every hot path until 2.5.11 worked around it with a coarse ticker. A vDSO route would let the ticker go.
   `lib/chrono.cyr` at 6.7.24 still has none.
+- **svara — a render cannot be stopped by its sink.** `svara_sequence_render_into` (3.14.0) ignores what the sink answers, so a
+  client that has left would have the rest of its reply rendered, up to minutes of it. hoosh keeps its own loop over svara's
+  per-event helpers meanwhile (`spk_render_with`). With a sink that can stop, and a way to say `speed`, the loop could go.
 
 ---
 
@@ -211,7 +205,8 @@ release.
 
 **Memory is measured, not guessed.** `scripts/memory-growth.py` against a `-D HOOSH_ALLOC_PROBE` build reports
 `alloc_used()` per request. `--chunks N` makes a stream N tokens long, `--get` measures a listing, `--cache-max`,
-`--hits`, `--audit` and `--otlp` exercise the keepers, and `--provider` each provider's shape. Run any new path or
+`--hits`, `--audit` and `--otlp` exercise the keepers, `--provider` each provider's shape, `--post` any endpoint with a body, and
+`--sweep` asks every endpoint in turn. Run any new path or
 keeper through it before and after (ADR 013).
 
 **Live verification.** `scripts/bench-live.sh` (opt-in, needs a running gateway and

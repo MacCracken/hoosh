@@ -184,7 +184,7 @@ fn health_verdict(rt) {
 # /v1/health's body. 2.7.0: `version` and `providers_configured`, as rust-old reported them (its conformance tests
 # required both); degraded keeps `providers_down`.
 fn health_body(healthy, version, count) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 128);
     if (healthy == 1) {
         str_builder_add_cstr(sb, "{\"status\":\"ok\"");
     } else {
@@ -195,5 +195,5 @@ fn health_body(healthy, version, count) {
     str_builder_add_cstr(sb, "\",\"providers_configured\":");
     str_builder_add_int(sb, count);
     str_builder_add_cstr(sb, "}");
-    return str_builder_build(sb);
+    return str_builder_build_a(req_arena(), sb);
 }

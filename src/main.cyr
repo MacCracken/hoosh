@@ -110,13 +110,14 @@ include "src/lib/hardware.cyr"
 include "src/lib/relay.cyr"        # 2.13.2: a provider's stream as the client's chunks, split from handlers.cyr
 include "src/lib/reqparse.cyr"     # 2.9.16: handlers.cyr's pure request helpers, includable by the tests
 include "src/lib/handlers.cyr"
-include "src/lib/batch.cyr"
 include "src/lib/events.cyr"
 include "src/lib/health.cyr"
 include "src/lib/span.cyr"          # 2.15.0: a request's spans (ADR 023), before otlp.cyr, which reads its constants
 include "src/lib/otlp.cyr"
 include "src/lib/otlp_export.cyr"   # 2.9.14: the I/O half, split so provider.cyr needs only the pure one
 include "src/lib/wq.cyr"           # 2.9.20: the work-queue ring + job constructors, includable by the tests
+include "src/lib/batchstate.cyr"   # 2.15.2: what a batch holds and the async registry, includable by the tests
+include "src/lib/batch.cyr"
 include "src/lib/pool.cyr"
 include "src/lib/mcp.cyr"
 include "src/lib/cli.cyr"          # 2.12.0: the command line through cmdit, a pure parse the tests drive
@@ -374,7 +375,7 @@ fn http_route(cfd, method, path, buf, buf_len) {
         if (memeq(path, "/v1/batch/", 10) == 1) {
             if (plen > 17 && memeq(path + plen - 7, "/cancel", 7) == 1) {
                 var idlen = plen - 17;
-                var bid = alloc(idlen + 1);
+                var bid = alloc_via(req_arena(), idlen + 1);
                 memcpy(bid, path + 10, idlen);
                 store8(bid + idlen, 0);
                 return handle_batch_cancel(cfd, bid);
@@ -385,13 +386,11 @@ fn http_route(cfd, method, path, buf, buf_len) {
 
     # Root
     if (streq(path, "/") == 1) {
-        var rsb = str_builder_new();
+        var rsb = sb_room_a(req_arena(), 96);
         str_builder_add_cstr(rsb, "{\"name\":\"hoosh\",\"version\":\"");
         str_builder_add_cstr(rsb, HOOSH_VERSION);
         str_builder_add_cstr(rsb, "\",\"status\":\"ok\"}");
-        var rbody = str_builder_build(rsb);
-        var rbd = to_cstr(rbody);
-        return http_ok(cfd, rbd, str_len(rbody));
+        return http_json_sb(cfd, rsb);
     }
 
     return http_not_found(cfd);

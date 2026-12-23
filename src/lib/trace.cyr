@@ -253,17 +253,6 @@ fn trace_asks_next() {
     return load64(b + 56);
 }
 
-# A copy of the inbound context in its own allocation, or 0 when there is none: for a job that runs after this
-# thread's block has moved on (a batch item).
-fn trace_inbound_copy() {
-    var tin = trace_inbound();
-    if (tin == 0) { return 0; }
-    var c = alloc(TRACE_LEN + 1);
-    if (c == 0) { return 0; }
-    memcpy(c, tin, TRACE_LEN + 1);
-    return c;
-}
-
 # Case-insensitive compare of `a[0..n)` against the lowercase pattern `pat`.
 fn _trace_ci_eq(a, pat, n) {
     var i = 0;

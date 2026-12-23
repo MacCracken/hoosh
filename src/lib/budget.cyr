@@ -50,6 +50,30 @@ fn pool_commit(p, reserved, actual) {
 # Budget: hashmap of name -> pool ptr
 fn budget_new() { return map_new(); }
 fn budget_add_pool(bgt, p) { map_set(bgt, load64(p + POOL_NAME), p); return 0; }
+
+# One pool of GET /v1/tokens/pools, for map_iter_ctx: `sb` is the answer's builder, whose list has just been opened.
+# 2.15.2: here from handlers.cyr, which took a vec of the names from the heap for each request.
+fn _budget_pool_json(sb, name, p) {
+    if (load8(load64(sb) + load64(sb + 8) - 1) != 91) { str_builder_add_cstr(sb, ","); }     # past the '['
+    str_builder_add_cstr(sb, "{\"name\":\"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\",\"capacity\":");
+    str_builder_add_int(sb, load64(p + POOL_CAPACITY));
+    str_builder_add_cstr(sb, ",\"used\":");
+    str_builder_add_int(sb, load64(p + POOL_USED));
+    str_builder_add_cstr(sb, ",\"available\":");
+    str_builder_add_int(sb, pool_available(p));
+    str_builder_add_cstr(sb, "}");
+    return 0;
+}
+
+fn budget_pools_json(sb, bgt) {
+    str_builder_add_cstr(sb, "{\"pools\":[");
+    map_iter_ctx(bgt, &_budget_pool_json, sb);
+    str_builder_add_cstr(sb, "]}");
+    return 0;
+}
+
 fn budget_get_pool(bgt, name) { return map_get(bgt, name); }
 
 fn budget_reserve(bgt, name, tokens) {

@@ -10,6 +10,14 @@
 > did not change, and the suite holds them to the new svara as it did to the old. A 60-byte request keeps 33.8 KB (62.6
 > KB in 2.12.2). hisab no longer declares sakshi, so `cyrius deps` has no warning to ignore.
 
+> **Update (2.15.2):** no lock, and no copies. shabda 3.2.0 converts on any number of threads at once, each into its own allocator, and
+> svara has rendered on as many as share no context since 3.6.5. So decision 5's lock is left for building the engine, and requests are
+> rendered at once, each on its own worker: a burst of speech can take as many cores as there are workers, where it took one.
+> The suite renders on four threads and compares every byte with the same rendered alone. The plan and the crossfade of decision 4 go
+> through svara's own per-event helpers. The loop over the phonemes is still hoosh's: `svara_sequence_render_into` ignores what its sink
+> answers, so it would render the rest of a reply for a client that has left. A request keeps 5.4 KB, whatever its length: svara's
+> context. The bytes of a reply are the ones 2.15.1 gave.
+
 ## Context
 
 OpenAI's `POST /v1/audio/speech` turns text into audio. AGNOS's speech stack is ported to Cyrius on hoosh's pin:

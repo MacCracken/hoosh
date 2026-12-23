@@ -201,6 +201,9 @@ fn http_json_ok(cfd, json_str) {
     return http_ok(cfd, data, len);
 }
 
+# A builder's text as the 200 answer, with no copy of it (2.15.2): the builder is in the request arena.
+fn http_json_sb(cfd, sb) { return http_ok(cfd, sb_cstr(sb), sb_len(sb)); }
+
 fn http_not_found(cfd) {
     var body = "{\"error\":{\"message\":\"not found\",\"type\":\"invalid_request_error\"}}";
     return http_respond(cfd, "404", "Not Found", body, strlen(body));
@@ -306,17 +309,21 @@ fn _resp_new_a(a, status, status_text, body_cstr, body_len) {
     return r;
 }
 
-# 2.10.3: a descriptor and its body in process memory, for a keeper (ADR 013's boundary): a batch item's answer is
-# read after the thread's next job has reset the request arena. Status, status text and the header are constants.
-fn _resp_keep(r) {
+# 2.10.3: a descriptor and its body in a keeper's memory (ADR 013's boundary): a batch item's answer is read after the
+# thread's next job has reset the request arena. Status, status text and the header are constants. 2.15.2: one block
+# from the keeper's `pool` (keep.cyr), under its lock, which keep_free gives back; it was two on the heap.
+fn _resp_keep(pool, r) {
     if (r == 0) { return 0; }
-    var k = alloc(40);
+    var n = load64(r + 24);
+    var k = keep_alloc(pool, 40 + n + 1);
     if (k == 0) { return 0; }
     store64(k, load64(r));
     store64(k + 8, load64(r + 8));
-    store64(k + 16, mem_keep(load64(r + 16), load64(r + 24)));
-    store64(k + 24, load64(r + 24));
+    store64(k + 16, k + 40);
+    store64(k + 24, n);
     store64(k + 32, load64(r + 32));
+    if (n > 0) { mem_copy_words(k + 40, load64(r + 16), n); }
+    store8(k + 40 + n, 0);
     return k;
 }
 

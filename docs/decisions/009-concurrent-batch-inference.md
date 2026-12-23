@@ -181,3 +181,16 @@ batching.
 
 **Still deferred:** a blocking (futex) lane semaphore instead of sleep-poll; and
 the broader multi-threaded accept loop (2.4.0).
+
+## Update (2.15.2): a batch's memory is used again
+
+The registry was bounded and the memory was not: a batch that was dropped, or waited for, kept its items' text and its answers for good.
+They are in a keep pool now ([ADR 013](013-request-memory.md), decision 3), and `src/lib/batchstate.cyr` owns them. This replaces the
+lock-free reads of 2.3.2:
+
+- `GET /v1/batch/{id}` and the cancel hold the registry's lock while they read the batch, since a later submit may drop it.
+- A batch may be dropped once it has ended and its submitter has answered with the id. Its runner writes the status last, and touches
+  nothing after.
+- A submit drops as many ended batches as it takes to be back at 64. It dropped one, so a burst of batches left the registry above its
+  bound.
+- A batch there is no memory for is refused with a 503.

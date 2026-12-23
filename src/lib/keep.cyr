@@ -5,7 +5,7 @@
 # each evicted entry's key and value, about 500 bytes a response. A KEEP POOL takes those blocks back and hands them
 # out again.
 #
-# - Size classes run from 32 bytes to 1 MiB, four per power of two (32, 40, 48, 56, 64, 80, ...), so a block wastes at
+# - Size classes run from 32 bytes to 128 MiB, four per power of two (32, 40, 48, 56, 64, 80, ...), so a block wastes at
 #   most a fifth of itself: a cached reply of about 420 bytes takes a 448-byte block. Each block has an 8-byte header
 #   before what keep_alloc returns, holding its class.
 # - A request larger than the largest class gets a block of its own, class -1, which keep_free drops: it leaks, as
@@ -16,15 +16,15 @@
 #
 # Requires: lib/alloc.cyr (alloc), lib/string.cyr (memset), reqmem.cyr (mem_copy_words).
 
-var KEEP_NCLASS = 61;    # 32 << 15 = 1 MiB is class 60
+var KEEP_NCLASS = 89;    # 32 << 22 = 128 MiB is class 88. 2.15.2: it was 1 MiB, less than a batch may hold
 var KEEP_POISON = 0;     # the tests set 1: a free fills the block with 0xA5
 
 # Pool layout: the class heads (8 each), then the counters.
-var KEEP_P_NEW = 488;      # blocks allocated from the heap, ever
-var KEEP_P_REUSED = 496;   # keep_alloc calls served from a free list
-var KEEP_P_FREED = 504;    # keep_free calls that put a block on a free list
-var KEEP_P_HELD = 512;     # bytes on the free lists now, headers included
-var KEEP_P_SIZE = 520;
+var KEEP_P_NEW = 712;      # blocks allocated from the heap, ever
+var KEEP_P_REUSED = 720;   # keep_alloc calls served from a free list
+var KEEP_P_FREED = 728;    # keep_free calls that put a block on a free list
+var KEEP_P_HELD = 736;     # bytes on the free lists now, headers included
+var KEEP_P_SIZE = 744;
 
 fn keep_pool_new() {
     var p = alloc(KEEP_P_SIZE);

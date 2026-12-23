@@ -183,6 +183,38 @@ each one it read.
 
 With the cache full, a request that looks something up keeps what any other does.
 
+## Done in 2.15.2: every other endpoint
+
+`scripts/memory-growth.py --sweep` asks each endpoint a hundred times after 80 to warm up. Bytes kept per request, probe builds of both
+releases:
+
+| | 2.15.1 | 2.15.2 |
+|---|---:|---:|
+| `POST /v1/hardware/models` | 35,900 to 37,400 | 0 |
+| `GET /v1/hardware/compatible-models` | 35,856 | 0 |
+| `POST /v1/hardware/placement` | 5,352 to 5,672 | 1,200 to 1,576 |
+| `GET /metrics` | 3,600 | 0 |
+| `POST /v1/hardware/cost` | 2,872 | 2,640 |
+| `POST /v1/hardware/simulate` | 2,184 | 184 |
+| `POST /v1/hardware/training-estimate` | 1,248 | 32 |
+| `POST /v1/hardware/model-format` | 208 | 208 |
+| the other hardware endpoints, and telemetry | 552 to 1,152 | 0 |
+| the token pools (list, check, reserve, report) | 440 to 488 | 0 |
+| health, costs, cache, queue, a local model's pull and delete, `/` | 152 to 904 | 0 |
+| `POST /v1/batch`, two items, waited for | 3,960 | 0 |
+| `POST /v1/batch`, two items, `"async": true` | 1,806 | 0 |
+| `POST /v1/audio/speech`, 60 bytes / 400 bytes of input | 33,796 / 191,202 | 5,440 / 5,440 |
+
+- **Decision 1:** each of these endpoints reads its body and builds its answer in the request arena (`req_json`, `sb_room_a`,
+  `http_json_sb`), and speech is converted there (`shabda_convert_a`).
+- **Decision 3, the batches** (`src/lib/batchstate.cyr`). A batch is one block with its counters, its slots, its jobs and its id, one
+  block for the items' text, given back once they have all run, and one for each answer. All are from one keep pool. A batch that waits
+  gives them back when it has answered, an async one when it is dropped from the 64 that are held. So its readers take the registry's
+  lock, and its submitter pins it until it has answered with the id. A batch's memory was never given back before, dropped or not.
+- **The model catalogue** (`data/models.json`) is read once per config load. Each request read the file.
+- **What is left is a library's.** The rest of the hardware rows is ai-hwaccel's own, and speech's is svara's synthesis context. The
+  roadmap has both, upstream-gated.
+
 ## Decision
 
 Treat the two kinds separately.
@@ -210,7 +242,7 @@ A request-arena pointer must never be stored where it outlives the job. The plac
 | semantic index (`semantic_insert_model`) | the key, the scope string and the embedding vector | copy (the key is the cache's copy; the rest since 2.15.1) |
 | events (`event_emit`) | the event JSON in the recent-events ring | copy |
 | audit (`audit_record`) | event, level, message, provider, model strings | copy (the model since 2.11.2; the rest are literals) |
-| async batch (`batch_submit`) | the response descriptors a later `GET /v1/batch/{id}` reads | allocate from process memory |
+| batch (`batch_new`, `batch_answer_keep`) | the items' text, the caller's trace context, and the answers a later `GET /v1/batch/{id}` reads | copy, into the batches' keep pool (2.15.2) |
 | cost records (`_cost_find`) | the route's `base_url` | already process memory (the route's) |
 | OTLP spans | span fields | copy |
 
@@ -252,5 +284,5 @@ made. It stays an option for later, behind an audit of every lazy initialization
 ## References
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
-  recycling), 2.15.1 (the semantic index), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
 - ADR 011 (the worker pool and its jobs).

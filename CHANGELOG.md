@@ -5,6 +5,76 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.2] — 2026-12-23
+
+**A chat no longer waits for another's embedding, speech is rendered as many at a time as there are workers, and no endpoint leaves
+anything of hoosh's own in memory.** The answers are the same: 222 requests to the endpoints whose code changed were asked of 2.15.1 and
+of this release, and only the version differs. Two things to know when running it:
+- **Speech can take more cores.** It took one, however many asked. Each request now takes the core its worker is on.
+- **`data/models.json` is read once.** After replacing or adding it, reload (`POST /v1/admin/reload`).
+
+**4554 assertions** in 282 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(723/1327, 54%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1512 checks, 1495 in
+2.15.1). The x86_64, aarch64 and AGNOS builds compile. The new tests were tried on 31 deliberate faults, and each was caught.
+
+⚠ **Not run against a real embedding model,** as in 2.15.1. The aarch64 and AGNOS builds were not run.
+
+### Fixed
+
+- **With `[semantic_cache]` on, every chat waited for each embedding that was asked for,** streams too, which look nothing up: it was
+  asked for under the lock that all chats share. The lock is released meanwhile. With embeddings that take 150 ms:
+
+  | | 2.15.1 | 2.15.2 |
+  |---|---:|---:|
+  | eight chats at once | 1.22 s | 0.16 s |
+  | a stream sent beside them | 1.17 s | 0.00 s |
+
+  A reload may now come while an embedding is made. If it changed the embedding model, those numbers are neither compared nor kept.
+- **Speech requests waited for each other.** One lock was held around shabda and svara, from when svara kept scratch that all threads
+  shared. Both libraries can be used from several threads at once now, so the lock is gone
+  ([ADR 016](docs/decisions/016-in-process-speech-through-svara.md)). Eight requests at once, each for 25 seconds of speech, take
+  0.23 s (1.63 s); one alone takes 0.20 s, as before. Every byte is what it was, alone or beside others.
+- **What an endpoint left in memory for good** ([ADR 013](docs/decisions/013-request-memory.md)). Bytes a request
+  (`scripts/memory-growth.py --sweep`):
+
+  | | 2.15.1 | 2.15.2 |
+  |---|---:|---:|
+  | speech, 60 bytes of input / 400 | 33,796 / 191,202 | 5,440 / 5,440 |
+  | `POST /v1/hardware/models`, `GET /v1/hardware/compatible-models` | 36,000 | 0 |
+  | `POST /v1/hardware/placement` | 5,352 to 5,672 | 1,200 to 1,576 |
+  | `POST /v1/batch`, two items, waited for / async | 3,960 / 1,806 | 0 / 0 |
+  | `GET /metrics` | 3,600 | 0 |
+  | `POST /v1/hardware/cost` | 2,872 | 2,640 |
+  | `POST /v1/hardware/simulate` | 2,184 | 184 |
+  | the token pools, health, costs, queue and the rest | 152 to 1,248 | 0 to 208 |
+
+  What is left is the libraries' own, ai-hwaccel's and svara's.
+- **More than 64 async batches could stay in the registry** after a burst, since a submit dropped one that had ended at most. It drops
+  as many as it takes.
+
+### Changed
+
+- **A batch's memory is used again** ([ADR 009](docs/decisions/009-concurrent-batch-inference.md)), in the new `src/lib/batchstate.cyr`.
+  One there is no memory for is refused with a 503.
+- **An entry of the semantic index has its vector's magnitude,** which a lookup worked out again for every entry.
+- **hoosh's copies of svara's plan and crossfade are gone,** for svara's own helpers.
+
+### Added
+
+- **`scripts/memory-growth.py --post`** for an endpoint with a body, and **`--sweep`** for every endpoint in turn. The wire smoke test
+  has a `batches` group.
+
+### Benchmarks
+
+70 rows, one of them new: **`semantic_find_1000x768`**, a lookup among a thousand entries of 768 numbers, takes 0.75 ms (2.16 with the
+magnitudes worked out each time).
+
+Against 2.15.1's, run in turn three times, the median of the other 69 is unchanged and 59 are within 3%. Four are over 5% slower:
+- **`semantic_keep_768`,** 1.9 µs (1.1): the magnitude is worked out once, when an entry is kept.
+- **`batch_split_4`,** 451 ns (411): it goes through the form that takes an allocator.
+- **`image_1mb_to_anthropic`,** 3.17 ms (2.95), and **`span_forward_off`,** 18 ns (17): their code did not change, and is at other
+  addresses.
+
 ## [2.15.1] — 2026-12-23
 
 **The semantic cache keeps only what it can answer with.** Each request that looked something up in it left some 45 KB behind for
