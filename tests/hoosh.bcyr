@@ -20,6 +20,7 @@ include "lib/hashmap.cyr"
 include "lib/fnptr.cyr"
 include "lib/bench.cyr"
 include "lib/chrono.cyr"
+include "lib/protobuf.cyr"
 include "lib/freelist.cyr"
 include "lib/bayan.cyr"
 include "lib/ct.cyr"
@@ -84,6 +85,7 @@ var _router = 0;
 include "src/lib/budget.cyr"
 include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
+include "src/lib/span.cyr"            # 2.15.0: the spans of a request
 include "src/lib/otlp.cyr"
 include "src/lib/turns.cyr"
 include "src/lib/images.cyr"
@@ -1191,6 +1193,42 @@ fn main() {
     bench_batch_stop(b, 200);
     bench_report(b);
     sys_unlink(tb_path); sys_unlink(tb_apath); sys_unlink(tb_spath);
+
+    # ── 2.15.0: a request's spans (span.cyr, otlp.cyr) ────────────
+    # One forward's span, begun and ended as retry_forward does: with telemetry off, as JSON, and as protobuf.
+    var sn_rt = route_new(PROV_OLLAMA, 1, _b_s("http://localhost:11434"));
+    var sn_model = _b_s("llama3.2:1b");
+    var sn_sp = alloc(SPAN_SIZE);
+    var sn_names: i64[3];
+    sn_names[0] = "span_forward_off";
+    sn_names[1] = "span_forward_json";
+    sn_names[2] = "span_forward_protobuf";
+    var sn_k = 0;
+    while (sn_k < 3) {
+        if (sn_k == 1) { _otlp_endpoint = _b_s("http://localhost:4318/v1/traces"); otlp_ring_init(); }
+        if (sn_k == 2) { otlp_set_protocol("http/protobuf"); }
+        # The ring's buffers are made on their first use: a round of it first, not timed.
+        i = 0;
+        while (i < OTLP_RING_MAX) {
+            req_arena_begin();
+            span_child(sn_sp);
+            forward_span_end(sn_sp, sn_rt, sn_model, 1, 0);
+            i = i + 1;
+        }
+        b = bench_new(sn_names[sn_k]);
+        bench_batch_start(b);
+        i = 0;
+        while (i < 10000) {
+            req_arena_begin();
+            span_child(sn_sp);
+            forward_span_end(sn_sp, sn_rt, sn_model, 1, 0);
+            i = i + 1;
+        }
+        bench_batch_stop(b, 10000);
+        bench_report(b);
+        sn_k = sn_k + 1;
+    }
+    _otlp_endpoint = 0;
 
     # ── 2.12.2: speech (svara_local.cyr) ──────────────────────────
     # A plan: shabda's conversion of one sentence and the layout of its reply. A render: that reply's 2.4 s of

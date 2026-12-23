@@ -113,6 +113,15 @@ fn sb_add_bytes(sb, p, n) {
     return 0;
 }
 
+# Append all of p[0..n), zero bytes too (2.15.0): sb_add_bytes is for text, and ends at one.
+fn sb_add_raw(sb, p, n) {
+    var s[16];
+    store64(&s, p);
+    store64(&s + 8, n);
+    str_builder_add(sb, &s);
+    return 0;
+}
+
 # Copy n bytes a word at a time, then the tail: the stdlib's memcpy is a byte loop. x86_64 and aarch64 both take
 # unaligned 8-byte loads and stores of normal memory. The ranges must not overlap.
 fn mem_copy_words(dst, src, n) {

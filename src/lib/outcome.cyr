@@ -146,6 +146,7 @@ fn outcome_finish_final(f, tools) {
 #   +72 relayed              bytes of thinking, text and tool arguments the stream has carried (2.13.1)
 #   +80 thinks               1 once an Anthropic stream opened a thinking block (2.13.1)
 #   +88 prompt estimate      the prompt tokens admission counted on, for a stream whose provider counts none (2.13.1)
+#   +96 why                  what the client was told of an error, a cstr of the request's, or 0 (2.15.0)
 enum OutcomeField {
     OC_PTOK    = 0;
     OC_CTOK    = 8;
@@ -159,7 +160,8 @@ enum OutcomeField {
     OC_RELAYED = 72;
     OC_THINKS  = 80;
     OC_PEST    = 88;
-    OC_SIZE    = 96;
+    OC_WHY     = 96;
+    OC_SIZE    = 104;
 }
 
 fn outcome_new() { return outcome_new_a(default_alloc()); }
@@ -186,6 +188,7 @@ fn outcome_reset(st) {
     store64(st + OC_CWRITEH, 0);
     store64(st + OC_RELAYED, 0);
     store64(st + OC_THINKS, 0);
+    store64(st + OC_WHY, 0);
     return st;
 }
 
@@ -197,6 +200,7 @@ fn outcome_orphans(st) { return load64(st + OC_ORPHANS); }
 fn outcome_cread(st) { return load64(st + OC_CREAD); }
 fn outcome_cwrite(st) { return load64(st + OC_CWRITE); }
 fn outcome_cwriteh(st) { return load64(st + OC_CWRITEH); }
+fn outcome_why(st) { return load64(st + OC_WHY); }
 fn outcome_note_tools(st) { store64(st + OC_TOOLS, 1); return 0; }
 fn outcome_note_relayed(st, n) { store64(st + OC_RELAYED, load64(st + OC_RELAYED) + n); return 0; }
 

@@ -5,6 +5,57 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.0] — 2026-12-23
+
+**A trace shows what a request waited for: the cache, each time a provider was asked, and the waits between.** Streams, embeddings and
+answers from the cache are in it too. Spans can go to a collector as protobuf, and CI builds hoosh for AGNOS.
+
+**4440 assertions** in 275 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(702/1309, 53%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1478 checks, 1247 in
+2.14.2). The x86_64, aarch64 and AGNOS builds compile. The new tests were tried on 27 deliberate faults, and each was caught.
+
+⚠ **Not seen in a real collector.** Every protobuf batch of the smoke test was read by `protoc` from OpenTelemetry's published
+definitions (v1.9.0), with no field unknown, and came back byte for byte. Spans going out over https were tested only as far as a
+certificate that is refused. The aarch64 and AGNOS builds were not run.
+
+⚠ **What changes for whoever reads the spans** (nothing does without an `otlp_endpoint`):
+- **`inference` is a SERVER span.** It was a CLIENT one, which `provider.forward` under it is now.
+- **Its `latency_ms` is the whole request's,** retries included. It was the last attempt's, and 0 for a failure.
+- **A provider's own span is under `provider.forward`,** whose id the provider is sent, and not under `inference`.
+- **There are about three times as many.**
+
+### Added
+
+- **Nested spans** ([ADR 023](docs/decisions/023-a-request-is-a-tree-of-spans.md)). Under `inference`, or `embeddings` for that
+  endpoint: `cache.lookup`, which says `hit`, `semantic` or `miss`; a `provider.forward` for each attempt, with its number and the
+  HTTP status of a refusal; and `retry.wait`, with its delay. A stream says that it is one and how it finished. A span that failed
+  has the provider's reason.
+- **OTLP as protobuf:** `[[telemetry]] otlp_protocol = "http/protobuf"`, for a collector that does not take JSON. The default is
+  `http/json`, as before.
+- **CI builds for AGNOS.** hoosh serves there since 2.10.1, and nothing here built it.
+
+### Fixed
+
+- **What the collector answers is read.** One that refused every batch, or was not there, looked like one that worked. The log says once
+  that spans are lost and why, and once that they are taken again. A local collector that takes a batch and never answers held the
+  export up for good; it is waited for 10 seconds.
+- **A reload applies `[[telemetry]]`.** Without an `otlp_endpoint` hoosh went on exporting to the old one, and one that was new did nothing
+  until a restart.
+- **A model's name that is not UTF-8** made the whole batch invalid JSON, everybody's spans with it. Such a byte is a `?` in a span.
+- **A client that left during a failed attempt** still had its worker wait for the next one, up to a second.
+- **With `[cache] enabled = false` and a semantic cache,** hoosh asked for an embedding of each request, and had no use for it.
+
+### Benchmarks
+
+67 rows, three of them new: a provider attempt's span costs 18 ns with telemetry off, 2.8 µs as JSON and 3.5 µs as protobuf. Against
+2.14.2's, run in turn five times more after these were recorded, the median of the other 64 is unchanged and 57 are within 3%. Two
+were over 5% slower:
+- **`tentib_load_same_shape`: 158 µs (142).** It is a packed model replaced by another of its shape, so some 16 µs each time a model
+  file is swapped. The code that loads it did not change. Moving the code, the heap or the static data by some bytes did not close the
+  gap, nor did leaving the new rows out. The cause was not found.
+- **`image_1mb_to_anthropic`: 3.5 ms (3.1).** This is where the code lies in the binary: with a few bytes put before it, 2.14.2 takes
+  3.0 to 3.8 ms and 2.15.0 3.1 to 3.7.
+
 ## [2.14.2] — 2026-12-23
 
 **A reply that its provider broke off is an error to the client, wherever the provider says so, and the reason is the provider's own

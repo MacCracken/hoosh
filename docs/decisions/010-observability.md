@@ -149,3 +149,9 @@ ring wraps; through 2.10.2 a slot pointed at each event's own string, which stay
 ([ADR 013](013-request-memory.md), decision 3). An event is built on the stack. The bus still gets the caller's bytes,
 and hoosh subscribes nothing to it: a subscriber would have to copy the payload before `event_emit` returns. An event's
 `model` is the request's, decoded once: through 2.10.2 a model with an escape in it was escaped twice.
+
+## Update (2.15.0): more than one span, and protobuf
+
+The span is the request's now, and what it waited for are spans under it, streams and embeddings included; a provider is sent the
+id of the attempt that asked it. They go out as OTLP/JSON or as protobuf, over cyrius's `lib/protobuf.cyr`. All of it is
+[ADR 023](023-a-request-is-a-tree-of-spans.md).

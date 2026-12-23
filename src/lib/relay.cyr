@@ -28,6 +28,7 @@ fn _sse_tool_chunk(cfd, model, tool_calls) {
 # so that nothing after it says that the reply is whole (_sse_stop).
 fn _sse_error_chunk(cfd, model, st, status, message) {
     store64(st + OC_FINISH, FIN_ERROR);
+    store64(st + OC_WHY, message);                          # 2.15.0: for the stream's spans
     var d = upstream_error_sse_body(req_arena(), model, status, message);
     return http_sse_event(cfd, d, strlen(d));
 }
@@ -448,6 +449,26 @@ fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen,
       &_remote_stream_cb, ctx, _remote_stream_opts(route));
     if (outcome_finish(load64(ctx + 32)) != FIN_NONE || sandhi_stream_stopped(sres) == 1) { return STREAM_WHOLE; }
     return _stream_unfinished(sandhi_stream_events(sres) > 0);
+}
+
+# The same under a span of its own (span.cyr, 2.15.0).
+fn _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx) {
+    var sp[SPAN_SIZE];
+    span_child(&sp);
+    var end = _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
+    stream_span_end(&sp, route, model, load64(ctx + 32), end);
+    return end;
+}
+
+# Close the span of a stream that was asked for and ended as `end`, a STREAM_*.
+fn stream_span_end(sp, route, model, st, end) {
+    if (load64(sp + SPAN_OPEN) == 0) { return 0; }
+    var why = 0;
+    if (outcome_finish(st) == FIN_ERROR) { why = outcome_why(st); }
+    elif (end == STREAM_NONE) { why = "no stream: the provider refused, or did not answer"; }
+    elif (end == STREAM_CUT) { why = "the stream was cut before the answer ended"; }
+    elif (end == STREAM_LEFT || (outcome_finish(st) == FIN_NONE && client_gone() == 1)) { why = "the client left"; }
+    return forward_span_end(sp, route, model, why == 0, why);
 }
 
 # A stream that ended with no word of its end, and with `some` of it here or none. 2.13.2: a client that left ends its

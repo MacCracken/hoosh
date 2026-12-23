@@ -16,11 +16,11 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~26,500 lines / 59 files (+ 3 vendored distlib bundles) |
+| **Source** | ~27,000 lines / 60 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4194 assertions, 267 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 64 operations |
+| **Tests** | 4440 assertions, 275 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 67 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -64,7 +64,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Data Loss Prevention** | PII/secret scanning (8 built-ins + `[[dlp_pattern]]` custom literals) with privacy-aware routing — Restricted blocked, Confidential forced local (opt-in `[dlp]`) |
 | **Cost tracking** | Per-`(provider, base_url)` accumulation with token and request counts, cached tokens at their own rate (2.13.0); `GET /v1/costs`, audited reset |
 | **Prompt caching** | A top-level `"cache_control": {"type": "ephemeral"}` asks Anthropic and OpenRouter to keep the prompt; what any provider's cache had is in `usage.prompt_tokens_details` (2.13.0, [ADR 017](docs/decisions/017-prompt-caching-is-the-clients-to-ask-for.md)) |
-| **Observability** | Prometheus `/metrics` (incl. per-provider latency histograms), majra event bus + `GET /v1/events/recent`, W3C `traceparent` propagation, opt-in OpenTelemetry OTLP/JSON span export, HMAC-SHA256 audit chain |
+| **Observability** | Prometheus `/metrics` (incl. per-provider latency histograms), majra event bus + `GET /v1/events/recent`, W3C `traceparent` propagation, opt-in OpenTelemetry spans of each request, its attempts, waits and cache lookup (OTLP, JSON or protobuf), HMAC-SHA256 audit chain |
 | **Health checks & failover** | Background prober with a 3-strike circuit breaker; `router_select` routes around unhealthy backends. `GET /v1/health/providers` reports tracked state |
 | **Response caching** | Exact-key LRU cache with TTL expiry + opt-in semantic cache (embedding cosine similarity) + startup warming |
 | **Hot-reload** | `POST /v1/admin/reload` or `SIGHUP` — re-reads the config in place |
@@ -302,9 +302,10 @@ tokens = "your-secret-token"
 # models = ["tts-1", "svara"]
 # rate_limit = 120
 
-# Opt-in: OpenTelemetry OTLP/JSON span export to a collector
+# Opt-in: OpenTelemetry spans to a collector: each request, and under it the cache lookup, each attempt and each wait
 # [[telemetry]]
 # otlp_endpoint = "http://localhost:4318/v1/traces"
+# otlp_protocol = "http/protobuf"    # for a collector that takes no JSON; "http/json" when omitted
 
 # Hardware planning data (cloud pricing + model catalogue for /v1/hardware/*):
 # the directory that CONTAINS data/. Unset: $AI_HWACCEL_DATA_DIR, then the cwd.
@@ -325,7 +326,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (4194 assertions across 267 groups, and 74 for the client bundle)
+# Run tests (4440 assertions across 275 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
@@ -339,7 +340,7 @@ strict client does. The suite covers: error/HTTP mapping, routing (4 strategies)
 cache + cost, queue priority, health FSM, rate limiting, metrics, audit chain
 (HMAC-SHA256), config (TOML), JSON, token counting, DLP, cosine similarity, auth,
 tool-call conversion + pruning, the check on client JSON spliced into a provider's body (2.12.4), MCP dispatch and szál's tool groups, batch parsing + lane pool, and
-observability (latency buckets, the trace context and its child span, OTLP spans), the request arena and
+observability (latency buckets, the trace context and its child span, a request's spans in both of OTLP's forms), the request arena and
 what crosses out of it, the keepers that recycle what they drop (the cache, the audit chain, the OTLP ring; 2.11.2),
 in-process ternary inference (models trained and served through tentib), and speech (the streamed crossfade and the
 plan checked against svara's own code, sample for sample; 2.12.2).

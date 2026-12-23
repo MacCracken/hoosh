@@ -113,6 +113,7 @@ include "src/lib/handlers.cyr"
 include "src/lib/batch.cyr"
 include "src/lib/events.cyr"
 include "src/lib/health.cyr"
+include "src/lib/span.cyr"          # 2.15.0: a request's spans (ADR 023), before otlp.cyr, which reads its constants
 include "src/lib/otlp.cyr"
 include "src/lib/otlp_export.cyr"   # 2.9.14: the I/O half, split so provider.cyr needs only the pure one
 include "src/lib/wq.cyr"           # 2.9.20: the work-queue ring + job constructors, includable by the tests
@@ -274,6 +275,7 @@ fn http_route(cfd, method, path, buf, buf_len) {
         # valid — the bump allocator never frees). See [ADR 011].
         mutex_lock(_chat_lock);
         load_config(_config_path);
+        otlp_init();                    # 2.15.0: a reload can bring an otlp_endpoint
         mutex_unlock(_chat_lock);
         # 2.9.2: load_config re-applied [hardware] data_dir and dropped ai-hwaccel's
         # cached pricing rows, so a replaced cloud_pricing.json is read on the next
@@ -972,6 +974,7 @@ fn _sig_thread(arg) {
             hlog_info("signal: SIGHUP — reloading config");
             mutex_lock(_chat_lock);
             var ok = load_config(_config_path);
+            otlp_init();                                # 2.15.0: as /v1/admin/reload does
             mutex_unlock(_chat_lock);
             if (ok == 1) {
                 hlog_info("signal: config reloaded");

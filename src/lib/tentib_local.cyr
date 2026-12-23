@@ -600,7 +600,6 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     metrics_record(plen, n);
     metrics_record_latency(PROV_TENTIB, ms);
     event_inference_completed("tentib", model, ms, plen + n);
-    otlp_enqueue_inference_span("tentib", model, ms, plen + n, 1);
     var result = alloc_via(a, FWD_RESULT);
     if (result == 0) { return 0; }
     store64(result, text);
@@ -618,8 +617,8 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
 # A streamed reply to cfd, after the caller's http_sse_begin: each character goes out as one SSE content chunk once
 # its last byte is decoded. Fills oc's token counts and finish reason. Returns 1 when it served (a client that went
 # away mid-reply counts: what it was sent is billed), 0 when no model was loaded at its start. Records what any
-# provider's stream does: its usage, through the handler's _stream_meter. (A buffered reply records its latency, a
-# completion event and an OTLP span, as provider_forward's do; a stream from any provider records none of them.)
+# provider's stream does: its usage, through the handler's _stream_meter. (A buffered reply records its latency and a
+# completion event, as provider_forward's do; a stream from any provider records neither.)
 fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     var a = req_arena();
     var plenb[8];

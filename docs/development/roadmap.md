@@ -8,7 +8,8 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.14.2 (cyrius 6.7.24). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
+**Current**: v2.15.0 (cyrius 6.7.24). A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
+([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
 A client's `reasoning_effort` reaches Ollama as the model takes it
 ([ADR 012](../decisions/012-live-model-catalog.md#addendum-2140-what-an-ollama-models-thinking-takes)), and a tentib route applies
@@ -28,28 +29,13 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: 2.15.x, observability.
+**Next**: the patches below. No minor is planned until one of the 2.x.x items is ready.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
-- **The 2.15.x minor** takes one theme: it adds features or changes answers, compatibly. Nothing below it holds it up.
+- **A minor** takes one theme: it adds features or changes answers, compatibly.
 - **Patches** fix things without changing what a client sees, and ship on whichever minor is current when ready.
 - **2.x.x** holds what waits on an upstream release or on demand, to be banded when it is ready.
 - **3.0.0** collects what would break a client or an operator's config. Nothing there ships in a 2.x.
-
----
-
-## 2.15.x — observability
-
-- **Nested OTLP spans.** Provider-forward, cache and retry child spans under the inference span, extending 2.3.5.
-  Since 2.10.3 the inference span has an id of its own and names the caller's as its parent, and `trace_begin_from`
-  starts a context under any given one, so a child span is `trace_begin_from(trace_current_or_new())` around the
-  forward, with the old context restored after. A stream exports no span yet, and an embeddings request neither.
-- **OTLP/protobuf**, the standard wire format. It is no longer upstream-gated: cyrius ships `lib/protobuf.cyr`
-  (`pb_tag`, `pb_write_varint`, …). Encode the existing OTLP/JSON document's fields as
-  `ExportTraceServiceRequest`, into the exporter's reused batch buffer (2.11.2).
-- **AGNOS in CI.** hoosh serves on AGNOS since 2.10.1, and `agnos/scripts/smoke/spine-turn-smoke.sh` runs a real
-  turn through it, but nothing here builds `--agnos`, which is how 2.10.0 and earlier could say they were serving and
-  read no request. A build lane is cheap. A boot needs the three sibling binaries the smoke stages.
 
 ---
 

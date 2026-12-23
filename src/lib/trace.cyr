@@ -22,6 +22,9 @@
 # A context lives until the same thread's next trace_begin; every reader (the header
 # builders, the provider header set, the span builder) copies it first.
 #
+# 2.15.0: a span under hoosh's own (span.cyr) interrupts the context: trace_push saves it and begins a child of it, and
+# trace_pop puts it back. The block's 8 bytes at +56 count how often the job has asked a provider.
+#
 # Slots 1, 9 and 10 are fixed slots (0-15 are fixed; thread_local_alloc, sigil's
 # lane slot included, hands out 16+).
 #
@@ -212,6 +215,42 @@ fn trace_current_or_new() {
         thread_local_set(TRACE_SLOT, tp);
     }
     return tp;
+}
+
+# Save the thread's context in `save`, TRACE_SAVED bytes, and begin a child of it (2.15.0): until trace_pop, what the
+# thread sends names the child, whose parent (trace_inbound) is what was interrupted.
+const TRACE_SAVED = 112;
+fn trace_push(save) {
+    var tin = trace_inbound();
+    memcpy(save, trace_current_or_new(), TRACE_LEN + 1);
+    if (tin == 0) { store8(save + 56, 0); }
+    else { memcpy(save + 56, tin, TRACE_LEN + 1); }
+    return trace_begin_from(save);
+}
+
+fn trace_pop(save) {
+    var b = _trace_block();
+    if (b == 0) { return trace_set(0); }
+    memcpy(b, save, TRACE_LEN + 1);
+    trace_set(b);
+    if (load8(save + 56) != 0) {
+        memcpy(b + 64, save + 56, TRACE_LEN + 1);
+        thread_local_set(TRACE_IN_SLOT, b + 64);
+    }
+    return 0;
+}
+
+# How often this job has asked a provider: from 0, and one more each time.
+fn trace_asks_reset() {
+    var b = _trace_block();
+    if (b != 0) { store64(b + 56, 0); }
+    return 0;
+}
+fn trace_asks_next() {
+    var b = _trace_block();
+    if (b == 0) { return 1; }
+    store64(b + 56, load64(b + 56) + 1);
+    return load64(b + 56);
 }
 
 # A copy of the inbound context in its own allocation, or 0 when there is none: for a job that runs after this

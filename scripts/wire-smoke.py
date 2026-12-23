@@ -19,8 +19,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   events    (2.10.3) GET /v1/events/recent read while chats fill the ring from several threads: every read parses,
             holds at most 128 events of the shapes hoosh writes, and the last read the newest. Events are copied into
             recycled slots since 2.10.3.
-  trace     (2.10.3) hoosh's span is the caller's child: the provider is sent hoosh's span id, and the exported span
-            names the caller's as its parentSpanId. A batch item is a span of its own under the request's caller.
+  trace     (2.15.0) the spans of every kind of request, read by a strict collector, as JSON and as protobuf: the whole tree
+            of a chat, a stream, embeddings, a batch, a cache hit, a retry and a refusal, under the caller's span; what each
+            says; and that a provider is sent the id of the attempt that asked it. ADR 023. (2.10.3: hoosh's span is the
+            caller's child, not the caller's own.) What a collector refuses is in the log, and a reload is heard.
             docs/development/issues/archived/2026-11-07-agnosai-inference-span-takes-the-callers-span-id.md
   speech    (2.12.2) POST /v1/audio/speech through a svara route: a WAV a strict reader opens, its length as promised,
             `pcm` the same samples, the same bytes for the same request (several at once included), `speed` scaling
@@ -106,6 +108,7 @@ import http.server
 import json
 import math
 import os
+import random
 import re
 import socket
 import socketserver
@@ -812,57 +815,135 @@ def run_events(binary):
         stub.shutdown()
 
 
-CALLER = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-
-
 class TraceStub(http.server.BaseHTTPRequestHandler):
-    """An Ollama-shaped provider that records each request's traceparent, and an OTLP collector that keeps each span."""
+    """A provider that records each request's traceparent, Ollama-shaped and OpenAI-shaped, and an OTLP collector that
+    keeps each batch. A prompt's first word says how it is answered."""
     protocol_version = "HTTP/1.0"
-    sent = []      # the traceparent of each chat request hoosh made, by prompt: (prompt, header or None)
-    spans = []     # every span the collector was sent
+    sent = []         # (prompt, traceparent or None) of each chat request hoosh made
+    embeds = []       # ... and of each embeddings request
+    batches = []      # (content type, bytes) the collector was sent
+    collector = 200   # what it answers
+    tries = collections.Counter()
 
     def log_message(self, *args):
         pass
 
-    def _send(self, obj):
-        body = json.dumps(obj).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+    def _send(self, obj, code=200, kind="application/json"):
+        body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except OSError:                    # hoosh has let go, as it should when its client leaves
+            pass
 
     def do_GET(self):
-        self._send({"models": [{"name": "stub:latest"}]})
+        self._send({"models": [{"name": "stub:latest"}], "data": []})
+
+    def _embed(self, text):
+        """The same vector for texts that are the same up to a `~`, and for others one at right angles, or nearly."""
+        TraceStub.embeds.append((text, self.headers.get("traceparent")))
+        if "refuse" in text:
+            return self._send({"error": "no embeddings today"}, 501)
+        rng = random.Random(text.split("~")[0])
+        v = [rng.choice((-0.5, 0.5)) for _ in range(64)]
+        self._send({"embeddings": [v], "data": [{"index": 0, "embedding": v}]})
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path.startswith("/v1/traces"):
-            for rs in json.loads(raw)["resourceSpans"]:
-                for ss in rs["scopeSpans"]:
-                    TraceStub.spans.extend(ss["spans"])
-            self._send({})
-            return
+            TraceStub.batches.append((self.headers.get("Content-Type"), raw))
+            return self._send(b"", TraceStub.collector)
+        doc = json.loads(raw)
+        if "embed" in self.path:
+            return self._embed(doc["input"])
         if self.path.startswith("/api/show"):
-            self._send({})
-            return
-        try:
-            prompt = json.loads(raw)["messages"][-1]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
-            prompt = None
+            return self._send({})
+        prompt = doc["messages"][-1]["content"]
         TraceStub.sent.append((prompt, self.headers.get("traceparent")))
-        if self.path.startswith("/api/chat") and b'"stream":true' in raw.replace(b" ", b""):
-            body = (json.dumps({"message": {"role": "assistant", "content": "ok"}, "done": False}) + "\n"
-                    + json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
-                                  "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1}) + "\n").encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        self._send({"model": "stub", "message": {"role": "assistant", "content": "ok"}, "done": True,
-                    "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
+        TraceStub.tries[prompt] += 1
+        how = prompt.split()[0]
+        if how == "slow":
+            time.sleep(1.5)
+        if how == "refuse":
+            return self._send({"error": 'no such "thing"'}, 400)
+        if how.startswith("busy") and TraceStub.tries[prompt] <= int(how[4:]):
+            return self._send({"error": "try later"}, 503)
+        ollama = self.path.startswith("/api/chat")
+        if doc.get("stream") and ollama:
+            end = {"error": "out of memory"} if how == "broken" else {"message": {"content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4}
+            lines = [{"message": {"role": "assistant", "content": "ok"}, "done": False}, end]
+            return self._send("".join(json.dumps(o) + "\n" for o in lines).encode(), kind="application/x-ndjson")
+        if doc.get("stream"):
+            frames = [delta(content="ok"), {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
+                      {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4}}]
+            return self._send(b"".join(b"data: " + json.dumps(o).encode() + b"\n\n" for o in frames) + b"data: [DONE]\n\n", kind="text/event-stream")
+        self._send({"model": "stub", "message": {"role": "assistant", "content": "ok"}, "done": True, "done_reason": "stop", "prompt_eval_count": 3,
+                    "eval_count": 4, "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 4}})
+
+
+def pb_fields(b):
+    """The (number, value) pairs of a protobuf message: an int, or bytes. Raises when the bytes are not one."""
+    at, out = 0, []
+
+    def varint():
+        nonlocal at
+        v = shift = 0
+        while True:
+            v |= (b[at] & 127) << shift
+            shift += 7
+            at += 1
+            if b[at - 1] < 128:
+                return v
+    while at < len(b):
+        tag = varint()
+        if tag & 7 == 0:
+            v = varint()
+            out.append((tag >> 3, v - (1 << 64) if v >> 63 else v))
+        elif tag & 7 in (1, 2):
+            n = 8 if tag & 7 == 1 else varint()
+            if at + n > len(b):
+                raise ValueError("a field runs past the end")
+            v = b[at:at + n]
+            at += n
+            out.append((tag >> 3, struct.unpack("<Q", v)[0] if tag & 7 == 1 else v))
+        else:
+            raise ValueError(f"wire type {tag & 7}")
+    return out
+
+
+def pb_message(b, **fields):
+    """A message as a dict: `name=(number, read)`, or `name=(number, read, True)` for one that repeats. A field that is
+    not named is a KeyError, as is one that comes twice and does not repeat."""
+    by = {f[0]: (name, f[1], len(f) > 2) for name, f in fields.items()}
+    out = {name: [] for name, _, many in by.values() if many}
+    for no, v in pb_fields(b):
+        name, read, many = by[no]
+        if many:
+            out[name].append(read(v))
+        elif name in out:
+            raise KeyError(f"{name} twice")
+        else:
+            out[name] = read(v)
+    return out
+
+
+def pb_attr(b):
+    # opentelemetry/proto/common/v1/common.proto: KeyValue and AnyValue
+    return pb_message(b, key=(1, bytes.decode), value=(2, lambda v: pb_message(v, stringValue=(1, bytes.decode), boolValue=(2, bool), intValue=(3, str))))
+
+
+def pb_batch(b):
+    """An ExportTraceServiceRequest as OTLP/JSON has it. opentelemetry/proto/trace/v1/trace.proto, v1.9.0."""
+    status = lambda v: pb_message(v, message=(2, bytes.decode), code=(3, int))
+    span = lambda v: pb_message(v, traceId=(1, bytes.hex), spanId=(2, bytes.hex), parentSpanId=(4, bytes.hex), name=(5, bytes.decode), kind=(6, int),
+                                startTimeUnixNano=(7, str), endTimeUnixNano=(8, str), attributes=(9, pb_attr, True), status=(15, status))
+    scope = lambda v: pb_message(v, scope=(1, lambda s: pb_message(s, name=(1, bytes.decode))), spans=(2, span, True))
+    return pb_message(b, resourceSpans=(1, lambda v: pb_message(v, resource=(1, lambda r: pb_message(r, attributes=(1, pb_attr, True))),
+                                                                scopeSpans=(2, scope, True)), True))
 
 
 def tp_parts(tp):
@@ -873,18 +954,7 @@ def tp_parts(tp):
 
 
 def sent_for(prompt):
-    return [tp for p, tp in TraceStub.sent if p == prompt]
-
-
-def spans_for(trace_id, n, wait=4.0):
-    """The spans of a trace, once the exporter has sent n of them (it batches every second)."""
-    t0 = time.time()
-    while time.time() - t0 < wait:
-        got = [sp for sp in TraceStub.spans if sp.get("traceId") == trace_id]
-        if len(got) >= n:
-            return got
-        time.sleep(0.1)
-    return [sp for sp in TraceStub.spans if sp.get("traceId") == trace_id]
+    return [tp_parts(tp) for p, tp in TraceStub.sent if p == prompt]
 
 
 def traced(gw, path, body, tp):
@@ -900,78 +970,280 @@ def traced(gw, path, body, tp):
         return e.code, e.read()
 
 
+class Spans:
+    """Every span the collector was sent, once the last batch has come."""
+    def __init__(self, protocol, service):
+        kinds, self.all, self.whole = set(), [], True
+        for kind, raw in TraceStub.batches:
+            kinds.add(kind)
+            doc = pb_batch(raw) if kind == "application/x-protobuf" else json.loads(raw)
+            rs, = doc["resourceSpans"]
+            ss, = rs["scopeSpans"]
+            self.whole &= rs["resource"]["attributes"] == [{"key": "service.name", "value": {"stringValue": service}}] and ss["scope"] == {"name": "hoosh"}
+            self.all += ss["spans"]
+        self.whole &= kinds == {"application/x-protobuf" if protocol == "http/protobuf" else "application/json"}
+
+    def of(self, trace_id):
+        return sorted((s for s in self.all if s["traceId"] == trace_id), key=lambda s: int(s["startTimeUnixNano"]))
+
+    def tree(self, trace_id, under=None):
+        """`inference(cache.lookup provider.forward)`: a span's children in brackets, in the order they began, `!` for an error."""
+        spans = self.of(trace_id)
+        ids = {s["spanId"] for s in spans}
+        here = [s for s in spans if (s.get("parentSpanId") not in ids if under is None else s.get("parentSpanId") == under)]
+
+        def one(s):
+            kids = self.tree(trace_id, s["spanId"])
+            return s["name"] + ("!" if s["status"]["code"] == 2 else "") + (f"({kids})" if kids else "")
+        return " ".join(one(s) for s in here)
+
+
+def attrs(span):
+    out = {}
+    for a in span["attributes"]:
+        (kind, v), = a["value"].items()
+        out[a["key"]] = int(v) if kind == "intValue" else v
+    return out
+
+
+# What is asked, and the tree it makes: (model, prompt, a stream), and its error, or None.
+#   `local` is an Ollama route over plain HTTP, and `far` an OpenAI-shaped one over TLS.
+TREES = {
+    "a chat": ("local", "ok first", False, "inference(cache.lookup provider.forward)", None),
+    "a stream": ("local", "ok stream", True, "inference(provider.forward)", None),
+    "a chat over TLS": ("far", "ok far", False, "inference(cache.lookup provider.forward)", None),
+    "a stream over TLS": ("far", "ok far stream", True, "inference(provider.forward)", None),
+    "one that is tried again": ("local", "busy2 b", False, "inference(cache.lookup provider.forward! retry.wait provider.forward! retry.wait provider.forward)", None),
+    "a stream that is tried again": ("local", "busy1 s", True, "inference(provider.forward! retry.wait provider.forward)", None),
+    "one that is never answered": ("local", "busy9 b", False, "inference!(cache.lookup provider.forward! retry.wait provider.forward! retry.wait provider.forward!)", "try later"),
+    "a stream that is never answered": ("local", "busy9 s", True, "inference!(provider.forward! retry.wait provider.forward! retry.wait provider.forward!)", "try later"),
+    "one that is refused": ("local", "refuse b", False, "inference!(cache.lookup provider.forward!)", 'no such "thing"'),
+    "a stream that is refused": ("local", "refuse s", True, "inference!(provider.forward!)", 'no such "thing"'),
+    "a stream over TLS that is answered as a whole reply": ("far", "busy1 far", True, "inference(provider.forward! provider.forward)", None),
+    "a stream that its provider breaks off": ("local", "broken s", True, "inference!(provider.forward!)", "out of memory"),
+}
+
+
 def run_trace(binary):
-    print("trace")
-    stub = serve(TraceStub)
-    port = stub.server_address[1]
-    gw = Gateway(binary, f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{port}"\n'
-                         'priority = 1\nmodels = ["*"]\n\n'
-                         f'[telemetry]\notlp_endpoint = "http://127.0.0.1:{port}/v1/traces"\n')
-    ctrace, cspan, _ = tp_parts(CALLER)
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for protocol in ("http/json", "http/protobuf"):
+            trace_over(binary, protocol, pem)
+        collector_says(binary, pem)
+
+
+def trace_over(binary, protocol, pem):
+    print("trace in " + protocol)
+    for seen in (TraceStub.sent, TraceStub.embeds, TraceStub.batches, TraceStub.tries):
+        seen.clear()
+    stub, far = serve(TraceStub), serve(TraceStub, pem)
+    here = f"http://127.0.0.1:{stub.server_address[1]}"
+    gw = Gateway(binary, f'[[providers]]\ntype = "ollama"\nbase_url = "{here}"\npriority = 1\nmodels = ["local", "vec"]\n\n'
+                         f'[[providers]]\ntype = "openai"\nbase_url = "https://127.0.0.1:{far.server_address[1]}"\ntls_pinned_certs = "{pem}.crt"\n'
+                         'priority = 1\nmodels = ["far"]\ncatalog = "static"\n\n'
+                         '[[retry]]\nmax_retries = 2\nbase_delay_ms = 60\nmax_delay_ms = 60\n\n'
+                         '[semantic_cache]\nenabled = true\nthreshold = 0.9\nembedding_model = "vec"\n\n'
+                         f'[telemetry]\notlp_endpoint = "{here}/v1/traces"\nservice_name = "gw \\"é\\""\notlp_protocol = "{protocol}"\n')
+    traces = {}
+
+    def ask(what, path, body, caller=True):
+        """Ask under a caller's span of its own; its trace id is `what`'s from here."""
+        traces[what] = f"{len(traces) + 0xabc:032x}"
+        return traced(gw, path, body, f"00-{traces[what]}-00f067aa0ba902b7-01" if caller else None)
+
+    def body(model, prompt, stream=False):
+        return {**chat(prompt, stream), "model": model}
     try:
-        # The issue's repro: a request that names the caller's span.
-        traced(gw, "/v1/chat/completions", chat("child-1"), CALLER)
-        up = tp_parts((sent_for("child-1") or [None])[0])
-        check(up is not None and up[0] == ctrace and up[1] != cspan and up[2] == "01",
-              f"the provider is sent the caller's trace under hoosh's own span id ({up})")
-        sp = spans_for(ctrace, 1)
-        check(len(sp) == 1 and up is not None and sp[0]["spanId"] == up[1] and sp[0].get("parentSpanId") == cspan,
-              f"the span is hoosh's, and its parent is the caller's ({sp[:1]})")
-
-        # No header: a root, and the provider's parent is still hoosh's span.
-        traced(gw, "/v1/chat/completions", chat("root-1"), None)
-        up = tp_parts((sent_for("root-1") or [None])[0])
-        sp = spans_for(up[0], 1) if up else []
-        check(up is not None and up[0] != ctrace and len(sp) == 1 and sp[0]["spanId"] == up[1]
-              and "parentSpanId" not in sp[0], f"without a header the span is a root ({sp[:1]})")
-
-        # A stream forwards hoosh's own too.
-        traced(gw, "/v1/chat/completions", chat("stream-1", stream=True), CALLER)
-        up = tp_parts((sent_for("stream-1") or [None])[0])
-        check(up is not None and up[0] == ctrace and up[1] != cspan, f"a stream is sent hoosh's own span id ({up})")
-
-        # A sync batch: each item a span of its own under the caller's.
-        btrace = "0af7651916cd43dd8448eb211c80319c"
-        bcaller = f"00-{btrace}-b7ad6b7169203331-01"
-        traced(gw, "/v1/batch", {"requests": [chat("item-a"), chat("item-b"), chat("item-c")]}, bcaller)
-        ups = [tp_parts(t) for t in sent_for("item-a") + sent_for("item-b") + sent_for("item-c")]
-        sp = spans_for(btrace, 3)
-        check(len(ups) == 3 and all(u and u[0] == btrace and u[1] != "b7ad6b7169203331" for u in ups)
-              and len({u[1] for u in ups}) == 3, f"batch: each item is sent its own span id in the caller's trace")
-        check(len(sp) == 3 and all(s.get("parentSpanId") == "b7ad6b7169203331" for s in sp)
-              and {s["spanId"] for s in sp} == {u[1] for u in ups if u},
-              f"batch: three spans, each the caller's child ({len(sp)})")
-
-        # An async batch runs after its request has ended, on any worker.
-        atrace = "11111111111111111111111111111111"
-        acaller = f"00-{atrace}-2222222222222222-01"
-        st, raw = traced(gw, "/v1/batch", {"requests": [chat("async-a"), chat("async-b")], "async": True}, acaller)
-        bid = (strict(raw) or {}).get("id")
-        for _ in range(100):
-            if len(sent_for("async-a") + sent_for("async-b")) == 2:
-                break
-            time.sleep(0.05)
-        ups = [tp_parts(t) for t in sent_for("async-a") + sent_for("async-b")]
-        sp = spans_for(atrace, 2)
-        check(bid is not None and len(ups) == 2 and all(u and u[0] == atrace for u in ups)
-              and len(sp) == 2 and all(s.get("parentSpanId") == "2222222222222222" for s in sp),
-              f"async batch: the items continue the request that submitted them ({len(sp)})")
-
-        # A worker keeps its last connection's slots: fill every worker's with the caller's, then send items with none.
-        for i in range(14):
-            traced(gw, "/v1/chat/completions", chat(f"fill-{i}"), CALLER)
-        traced(gw, "/v1/batch", {"requests": [chat(f"bare-{i}") for i in range(7)]}, None)
-        ups = [tp_parts(t) for i in range(7) for t in sent_for(f"bare-{i}")]
-        check(len(ups) == 7 and all(u and u[0] != ctrace for u in ups),
-              "batch: an item of a request without a header is not sent under another request's trace")
-
-        # Values the spec calls invalid: a root, with no zeros for a parent.
+        for what, (model, prompt, stream, _, _) in TREES.items():
+            ask(what, "/v1/chat/completions", body(model, prompt, stream))
+        chats = len(TraceStub.sent)
+        ask("the same again", "/v1/chat/completions", body("local", "ok first"))
+        check(len(TraceStub.sent) == chats, "the same again is answered from the cache")
+        ask("nearly the same", "/v1/chat/completions", body("local", "ok alike ~ one"))
+        ask("alike", "/v1/chat/completions", body("local", "ok alike ~ two"))
+        ask("embeddings", "/v1/embeddings", {"model": "vec", "input": "a text"})
+        ask("embeddings over TLS", "/v1/embeddings", {"model": "far", "input": "another"})
+        ask("embeddings that are refused", "/v1/embeddings", {"model": "vec", "input": "refuse"})
+        # What hoosh itself refuses is no span.
+        ask("no such model", "/v1/chat/completions", body("nobody", "x"))
+        ask("no such embeddings", "/v1/embeddings", {"model": "nobody", "input": "x"})
+        ask("not a request", "/v1/chat/completions", {"model": "local"})
+        # A sync batch, and an async one, which runs after its request has ended, on any worker: a span for each item.
+        ask("a batch", "/v1/batch", {"requests": [body("local", f"ok item-{i}") for i in "abc"]})
+        ask("an async batch", "/v1/batch", {"requests": [body("local", f"ok later-{i}") for i in "ab"], "async": True})
+        # Without a header hoosh's span is the root. A worker keeps its last connection's slots: fill every worker's with a
+        # caller's first, then send items that have none.
+        ask("a root", "/v1/chat/completions", body("local", "ok root"), caller=False)
+        for i in range(18):
+            ask(f"fill {i}", "/v1/chat/completions", body("local", f"ok fill-{i}"))
+        ask("bare items", "/v1/batch", {"requests": [body("local", f"ok bare-{i}") for i in range(7)]}, caller=False)
+        # Ids the specification calls invalid: a root, with no zeros for a parent.
         ztrace = "33333333333333333333333333333333"
-        traced(gw, "/v1/chat/completions", chat("zero-1"), f"00-{ztrace}-0000000000000000-01")
-        up = tp_parts((sent_for("zero-1") or [None])[0])
-        check(up is not None and up[0] != ztrace, "an all-zero parent id is not continued")
+        traced(gw, "/v1/chat/completions", body("local", "ok zero"), f"00-{ztrace}-0000000000000000-01")
+        # Clients that hang up while they wait.
+        for i, stream in enumerate((False, True)):
+            traces[f"left {i}"] = f"{0xfade + i:032x}"
+            data = json.dumps(body("local", f"slow {i}", stream)).encode()
+            s = socket.create_connection(("127.0.0.1", gw.port))
+            s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{traces[f'left {i}']}-00f067aa0ba902b7-01\r\n"
+                      f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+            time.sleep(0.3)
+            s.close()
+        t0, asked = time.time(), len(TREES) + 6 + 5 + 1 + 18 + 7 + 1 + 2
+        while time.time() - t0 < 8:
+            spans = Spans(protocol, 'gw "é"')
+            if sum(s["name"] in ("inference", "embeddings") for s in spans.all) >= asked:
+                break
+            time.sleep(0.1)
+        check(spans.whole, f"every batch is {protocol} throughout, from the service that is named, and all of it is read ({len(TraceStub.batches)} batches)")
+        check(sum(s["name"] in ("inference", "embeddings") for s in spans.all) == asked, f"a span for each request, and no more ({asked})")
+        by_id = {s["spanId"]: s for s in spans.all}
+        check(len(by_id) == len(spans.all) and all(re.fullmatch("[0-9a-f]{16}", i) for i in by_id), f"every span has an id of its own ({len(by_id)})")
+
+        def inside(s):
+            p = by_id.get(s.get("parentSpanId"), s)
+            return int(p["startTimeUnixNano"]) <= int(s["startTimeUnixNano"]) <= int(s["endTimeUnixNano"]) <= int(p["endTimeUnixNano"]) + 2_000_000
+        check(all(inside(s) for s in spans.all), "a span is inside its parent, start and end")
+        kinds = {"inference": 2, "embeddings": 2, "provider.forward": 3, "cache.lookup": 1, "retry.wait": 1}
+        check(all(s["kind"] == kinds[s["name"]] for s in spans.all), "a request is a SERVER span, asking a provider a CLIENT one, and the rest INTERNAL")
+
+        for what, (model, prompt, stream, tree, why) in TREES.items():
+            got = spans.of(traces[what])
+            check(spans.tree(traces[what]) == tree, f"{what}: {spans.tree(traces[what])}")
+            if not got:
+                continue
+            top, asks = got[0], [s for s in got if s["name"] == "provider.forward"]
+            check(top.get("parentSpanId") == "00f067aa0ba902b7", f"{what}: under the caller's span")
+            # Each time it was asked, the provider was sent that attempt's own span.
+            check(sent_for(prompt) == [(traces[what], s["spanId"], "01") for s in asks], f"{what}: a provider's parent is the attempt that asked it")
+            a = attrs(top)
+            took = (int(top["endTimeUnixNano"]) - int(top["startTimeUnixNano"])) // 10**6
+            provider = {"local": "ollama", "far": "openai"}[model]
+            want = {"provider": provider, "model": model, **({"stream": True} if stream else {})}
+            if why is None:
+                want.update(tokens=7, finish_reason="length" if stream and tree.endswith("(provider.forward)") and model == "far" else "stop")
+            elif stream:
+                want.update(finish_reason="error")
+            lat = a.pop("latency_ms", -99)
+            check(a == want and 0 <= took - lat <= 2, f"{what}: the request's attributes ({a}, {lat} ms of {took})")
+            check(top["status"] == ({"code": 1} if why is None else {"code": 2, "message": why}), f"{what}: how it ended ({top['status']})")
+            for i, s in enumerate(asks):
+                a = attrs(s)
+                refused = {"busy": 503, "refu": 400}.get(prompt[:4]) if s["status"]["code"] == 2 and not (model == "far" and stream) else None
+                check(a == {"provider": provider, "model": model, "attempt": i + 1, **({"http.status": refused} if refused else {})}, f"{what}: attempt {i + 1} ({a})")
+            check(all(55 <= attrs(s)["delay_ms"] <= 95 and int(s["endTimeUnixNano"]) - int(s["startTimeUnixNano"]) >= attrs(s)["delay_ms"] * 10**6
+                      for s in got if s["name"] == "retry.wait"), f"{what}: a wait is as long as it says")
+
+        # The cache.
+        look = {what: [attrs(s).get("cache") for s in spans.of(traces[what])] for what in ("a chat", "the same again", "nearly the same", "alike")}
+        check(look == {"a chat": [None, "miss", None], "the same again": ["hit", "hit"], "nearly the same": [None, "miss", None], "alike": ["semantic", "semantic"]},
+              f"the cache says how it answered ({look})")
+        check(spans.tree(traces["alike"]) == "inference(cache.lookup)" and set(attrs(spans.of(traces["alike"])[0])) == {"model", "cache", "latency_ms"},
+              f"an answer from the cache names no provider ({spans.tree(traces['alike'])})")
+        ups = [tp_parts(tp) for text, tp in TraceStub.embeds if "ok alike ~ two" in text]
+        check(ups == [(traces["alike"], spans.of(traces["alike"])[1]["spanId"], "01")], "the embedding a lookup asks for is under the lookup")
+
+        # Embeddings.
+        for what, text, tree in (("embeddings", "a text", "embeddings(provider.forward)"), ("embeddings over TLS", "another", "embeddings(provider.forward)"),
+                                 ("embeddings that are refused", "refuse", "embeddings!(provider.forward!)")):
+            got = spans.of(traces[what])
+            ups = [tp_parts(tp) for t, tp in TraceStub.embeds if t == text]
+            check(spans.tree(traces[what]) == tree and ups == [(traces[what], got[1]["spanId"], "01")], f"{what}: {spans.tree(traces[what])}")
+        check(got[0]["status"] == {"code": 2, "message": "no embeddings today"} and attrs(got[1])["http.status"] == 501, f"refused embeddings say why ({got[0]['status']})")
+
+        for what in ("no such model", "no such embeddings", "not a request"):
+            check(spans.of(traces[what]) == [], f"{what}: what hoosh refuses is no span")
+        # A span whose parent is not among its trace's own is a child of the caller's.
+        for what, n in (("a batch", 3), ("an async batch", 2)):
+            tops = [s for s in spans.of(traces[what]) if s["name"] == "inference"]
+            check(spans.tree(traces[what]).count("provider.forward") == n and len(tops) == n and all(s["parentSpanId"] == "00f067aa0ba902b7" for s in tops),
+                  f"{what}: each item a request of its own, under the caller's span ({len(tops)})")
+        roots = {p: spans.of(sent_for(p)[0][0]) for p in ("ok root", "ok zero")}
+        check(all(r and r[0]["name"] == "inference" and "parentSpanId" not in r[0] for r in roots.values()), "without a caller's span, or with zeros for one, hoosh's is a root")
+        check(spans.of(ztrace) == [] and spans.of("0" * 32) == [], "... in a trace of its own")
+        bare = [t for i in range(7) for t in sent_for(f"ok bare-{i}")]
+        check(len({t[0] for t in bare}) == 7 and not {t[0] for t in bare} & set(traces.values()), "an item of a batch without a header is not under another request's trace")
+        for i, tree in enumerate(("inference!(cache.lookup provider.forward!)", "inference!(provider.forward!)")):
+            got = spans.of(traces[f"left {i}"])
+            check(spans.tree(traces[f"left {i}"]) == tree and all(s["status"].get("message") == "the client left" for s in got if s["name"] != "cache.lookup"),
+                  f"a client that left: {spans.tree(traces[f'left {i}'])}, {[s['status'] for s in got]}")
         check(gw.proc.poll() is None, "the gateway stayed up")
     finally:
+        gw.stop()
+        for s in (stub, far):
+            s.shutdown()
+
+
+def collector_says(binary, pem):
+    """2.15.0: a collector that does not take what it is sent is in the log, once, and so is its getting well. `otlp_protocol`
+    is read again on a reload."""
+    print("trace: the collector")
+    stub = serve(TraceStub)
+    here = f"http://127.0.0.1:{stub.server_address[1]}"
+    route = f'[[providers]]\ntype = "ollama"\nbase_url = "{here}"\npriority = 1\nmodels = ["*"]\n\n'
+    telemetry = f'[telemetry]\notlp_endpoint = "{here}/v1/traces"\n'
+    TraceStub.batches.clear()
+    gw = Gateway(binary, route + telemetry)
+
+    def batches(kind, n=1):
+        """Ask until `n` more batches have come: whether they are all of `kind`."""
+        del TraceStub.batches[:]
+        t0 = time.time()
+        while time.time() - t0 < 8 and len(TraceStub.batches) < n:
+            gw.req("/v1/chat/completions", chat("ok"))
+            time.sleep(0.1)
+        return len(TraceStub.batches) >= n and all(k == kind for k, _ in TraceStub.batches)
+
+    def log():
+        gw.log.flush()
+        with open(gw.log.name) as f:
+            return [line for line in f if "otlp" in line or "telemetry" in line]
+    try:
+        check(batches("application/json") and log() == [], "a collector that takes the spans is not in the log")
+        TraceStub.collector = 415
+        batches("application/json", 3)
+        check(len(log()) == 1 and "the collector answers HTTP 415" in log()[0], f"one that refuses them is, once ({log()})")
+        TraceStub.collector = 200
+        batches("application/json", 2)
+        check(len(log()) == 2 and "takes the spans again" in log()[1], f"... and that it takes them again ({log()[1:]})")
+        gw.write_config(route + telemetry + 'otlp_protocol = "http/protobuf"\n')
+        gw.req("/v1/admin/reload", {})
+        batches("application/x-protobuf")
+        check(batches("application/x-protobuf", 2) and all(pb_batch(raw) for _, raw in TraceStub.batches), "a reload that says protobuf is heard")
+        gw.write_config(route + telemetry + 'otlp_protocol = "grpc"\n')
+        gw.req("/v1/admin/reload", {})
+        check(batches("application/x-protobuf") and "neither http/json nor http/protobuf" in log()[-1], f"... and one that says what hoosh has not, in the log ({log()[-1:]})")
+        gw.write_config(route + telemetry)
+        gw.req("/v1/admin/reload", {})
+        batches("application/json")
+        check(batches("application/json", 2) and all(json.loads(raw) for _, raw in TraceStub.batches), "... and one that says nothing is JSON again")
+        gw.write_config(route)
+        gw.req("/v1/admin/reload", {})
+        time.sleep(1.1)
+        del TraceStub.batches[:]
+        gw.req("/v1/chat/completions", chat("ok off"))
+        time.sleep(1.2)
+        check(TraceStub.batches == [] and sent_for("ok off") != [None], "without an endpoint nothing is exported, and a provider is still sent a traceparent")
+        gw.stop()
+        gw = Gateway(binary, route)
+        gw.write_config(route + telemetry)
+        gw.req("/v1/admin/reload", {})
+        check(batches("application/json", 2), "a gateway that began without an endpoint exports once a reload brings one")
+        # An https collector, through a pool worker's TLS: its certificate is one that nobody signed.
+        far = serve(TraceStub, pem)
+        far.handle_error = lambda *_: None            # hoosh hangs up on it, which is no news
+        gw.write_config(route + telemetry.replace(here, f"https://127.0.0.1:{far.server_address[1]}"))
+        gw.req("/v1/admin/reload", {})
+        time.sleep(1.1)
+        del TraceStub.batches[:]
+        for _ in range(12):
+            gw.req("/v1/chat/completions", chat("ok"))
+            time.sleep(0.2)
+        check(TraceStub.batches == [] and len(log()) == 1 and "no answer from the collector" in log()[0],
+              f"an https collector nobody vouches for is sent nothing, and the log says so once ({log()})")
+        far.shutdown()
+    finally:
+        TraceStub.collector = 200
         gw.stop()
         stub.shutdown()
 

@@ -6,45 +6,85 @@
 # pool.cyr (wq_push, job_otlp_export), provider.cyr (_remote_arena), urlparse.cyr,
 # http_client.cyr (host_addr), sandhi.
 
-# POST an OTLP/JSON body to the collector. Best-effort, ignores the response.
+# What the collector makes of the batches (2.15.0): their HTTP status, or 0 for no answer. The log says when it changes
+# for the worse, and when it is well again. Through 2.14.x the answer was ignored, so a collector that does not take
+# JSON, or a wrong path, looked like one that works.
+var _otlp_took = 1;
+fn _otlp_answered(status) {
+    var took = status >= 200 && status < 300;
+    if (took == 0) { took = 0 - 1 - status; }
+    if (took == _otlp_took) { return 0; }
+    _otlp_took = took;
+    if (took == 1) { hlog_info("otlp: the collector takes the spans again"); return 1; }
+    var hdr[SB_HDR];
+    var line[128];
+    var sb = sb_on(&hdr, &line, 128);
+    str_builder_add_cstr(sb, "otlp: spans are lost: ");
+    if (status == 0) { str_builder_add_cstr(sb, "no answer from the collector"); }
+    else {
+        str_builder_add_cstr(sb, "the collector answers HTTP ");
+        str_builder_add_int(sb, status);
+    }
+    hlog_warn(sb_cstr(sb));
+    return 1;
+}
+
+fn _otlp_content_type() {
+    if (_otlp_doc_pb == 1) { return "application/x-protobuf"; }
+    return "application/json";
+}
+
+# POST a batch to the collector. Best-effort: one that is not taken is lost.
 # https:// → sandhi (DNS + TLS); this path only ever runs on a pool worker
 # (the exporter thread routes https POSTs through the queue). Local http:// →
 # raw socket (the exporter posts these directly).
 # 2.11.2 (ADR 013): an https POST's headers are in its job's request arena, and a local one's head and the read
 # buffer are on the exporter thread's stack; through 2.11.1 each POST kept them on the heap.
-fn _otlp_post(body, blen) {
-    if (_otlp_is_https() == 1) {
+fn _otlp_post(body, blen) { return _otlp_answered(_otlp_send(body, blen)); }
+
+const OTLP_WAIT_S = 10;       # for a local collector's answer; through 2.14.x for ever, and then no span went out again
+
+fn _otlp_send(body, blen) {
+    var to = _otlp_to;
+    if (_otlp_is_https(to) == 1) {
         var a = req_arena();
         var h = sandhi_headers_new_a(a);
-        sandhi_headers_add_a(a, h, "Content-Type", "application/json");
-        # 2.9.3: in the worker's scratch arena (provider.cyr _remote_arena): the response is ignored, and
-        # through 2.9.2 each export kept its connection, TLS state and receive buffer on the heap for good.
-        sandhi_http_post_a(_remote_arena(), _otlp_endpoint, h, body, blen);
-        return 0;
+        sandhi_headers_add_a(a, h, "Content-Type", _otlp_content_type());
+        # 2.9.3: in the worker's scratch arena (provider.cyr _remote_arena): through 2.9.2 each export kept its
+        # connection, TLS state and receive buffer on the heap for good.
+        var r = sandhi_http_post_a(_remote_arena(), to, h, body, blen);
+        if (r == 0) { return 0; }
+        if (sandhi_http_err_kind(r) != SANDHI_OK) { return 0; }
+        return sandhi_http_status(r);
     }
-    var path = _otlp_path(_otlp_endpoint);
+    var path = _otlp_path(to);
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0; }
     var fd = _sr_v;
     var hbuf[256];                         # 2.11.2: the host on the stack (ADR 013), not a heap copy per export
-    var _cr_t, _cr_v = sock_connect(fd, host_addr(url_host_in(_otlp_endpoint, &hbuf, 256)), url_port(_otlp_endpoint));
+    var _cr_t, _cr_v = sock_connect(fd, host_addr(url_host_in(to, &hbuf, 256)), url_port(to));
     if (is_ok(_cr_t) == 0) { sock_close(fd); return 0; }
     var hh[SB_HDR];
     var hbuf2[512];
     var hdr = sb_on(&hh, &hbuf2, 512);
     str_builder_add_cstr(hdr, "POST ");
     str_builder_add_cstr(hdr, path);
-    str_builder_add_cstr(hdr, " HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ");
+    str_builder_add_cstr(hdr, " HTTP/1.0\r\nHost: localhost\r\nContent-Type: ");
+    str_builder_add_cstr(hdr, _otlp_content_type());
+    str_builder_add_cstr(hdr, "\r\nContent-Length: ");
     str_builder_add_int(hdr, blen);
     str_builder_add_cstr(hdr, "\r\nConnection: close\r\n\r\n");
     var hl = sb_len(hdr);
-    sys_write(fd, sb_cstr(hdr), hl);
-    sys_write(fd, body, blen);
+    sock_set_recv_timeout(fd, OTLP_WAIT_S, 0);
+    http_write_all(fd, sb_cstr(hdr), hl);
+    http_write_all(fd, body, blen);
     var rbuf[512];
-    var n = 1;
+    var n = sys_read(fd, &rbuf, 512);
+    var status = 0;
+    if (n > 0) { status = _stream_status(&rbuf, n); }
     while (n > 0) { n = sys_read(fd, &rbuf, 512); }
     sys_close(fd);
-    return 0;
+    return status;
 }
 
 # 2.11.2: one https export at a time. The exporter builds every batch into one buffer, so it waits for a worker to
@@ -52,6 +92,8 @@ fn _otlp_post(body, blen) {
 # its newest OTLP_RING_MAX. The job record is reused too (job_otlp_export's, allocated once).
 var _otlp_inflight = 0;   # 1 while a worker holds the batch buffer (atomic: set here, cleared by the worker)
 var _otlp_jrec = 0;
+var _otlp_to = 0;         # where the batch being sent goes (2.15.0), read once for it: a reload can change it meanwhile
+var _otlp_doc_pb = 0;     # ... and whether it is protobuf
 
 # A worker's JOB_OTLP_EXPORT (pool.cyr job_process): post the batch, then hand the buffer back to the exporter.
 fn otlp_export_job(job) {
@@ -69,17 +111,22 @@ fn _otlp_exporter_thread(arg) {
         sleep_ms(OTLP_BATCH_MS);
         while (atomic_load(&_otlp_inflight) == 1) { sleep_ms(10); }
         mutex_lock(_otlp_lock);
+        _otlp_to = _otlp_endpoint;
+        _otlp_doc_pb = _otlp_pb;
         var n = _otlp_count;
+        if (_otlp_to == 0) { n = 0; }              # a reload has turned the export off
+        var lost = n - OTLP_RING_MAX;
         if (n > OTLP_RING_MAX) { n = OTLP_RING_MAX; }
         if (n > 0) { _otlp_batch_into(doc, n); }
         _otlp_count = 0;
         mutex_unlock(_otlp_lock);
+        if (lost > 0) { hlog_warn("otlp: more spans than fit between two batches: the oldest are lost"); }     # 2.15.0
         if (n > 0) {
             # Route an https POST through the work queue so a worker does the TLS.
             # Through 2.9.0 that was required: TLS needed a sigil crypto bank, which
             # this exporter thread did not own. Since sigil 3.13.14 any thread can
             # (pool.cyr); the routing is unchanged. Local http is posted directly.
-            if (_otlp_is_https() == 1) {
+            if (_otlp_is_https(_otlp_to) == 1) {
                 if (_otlp_jrec == 0) {
                     _otlp_jrec = job_otlp_export(load64(doc), load64(doc + 16));
                 } else {
@@ -98,6 +145,7 @@ fn _otlp_exporter_thread(arg) {
     return 0;
 }
 
+# Start the exporter once there is an endpoint: at the start, or since 2.15.0 on the reload that brings one.
 fn otlp_init() {
     if (_otlp_endpoint == 0) { return 0; }
     if (THREADS_CONCURRENT == 0) { return 0; }   # wq.cyr: the exporter would never return, so spans are not exported

@@ -98,6 +98,14 @@ jobs:
           CYRIUS_DCE=1 cyrius build src/main.cyr build/hoosh
           echo "hoosh: $(wc -c < build/hoosh) bytes"
 
+      - name: Build for AGNOS
+        # 2.15.0: hoosh serves there since 2.10.1, and nothing here built it. A call to what AGNOS has not fails this. It is
+        # not run: a boot needs the three sibling binaries that agnos/scripts/smoke/spine-turn-smoke.sh stages.
+        run: |
+          cyrius build --agnos src/main.cyr build/hoosh-agnos
+          xxd -l 4 build/hoosh-agnos | grep -q "7f45 4c46"
+          echo "hoosh for AGNOS: $(wc -c < build/hoosh-agnos) bytes"
+
       - name: Client bundle
         # 2.13.2: dist/hoosh-client.cyr is what a consumer's `[deps.hoosh]` gets, so the committed one must be what
         # src/client makes at this VERSION. The example is built for the wire smoke's `client` run.

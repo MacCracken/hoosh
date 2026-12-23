@@ -42,6 +42,7 @@
 - [ADR-020: Gemini gets its tool calls back, signed](decisions/020-gemini-gets-its-tool-calls-back-signed.md) — calls and results as Gemini's own parts, the thought signature through the client and in hoosh's memory
 - [ADR-021: A client bundle, with the gateway's dependencies optional](decisions/021-a-client-bundle-behind-an-optional-gateway.md) — `dist/hoosh-client.cyr`, what it covers, how a consumer gets one file
 - [ADR-022: Tools beside reasoning go to OpenAI's Responses API](decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md) — which requests go to `/v1/responses`, the sealed reasoning through the client and in hoosh's memory, what is not carried
+- [ADR-023: A request is a tree of spans](decisions/023-a-request-is-a-tree-of-spans.md) — the request's span and its children, whose id a provider is sent, OTLP as JSON or protobuf
 
 ## Examples
 

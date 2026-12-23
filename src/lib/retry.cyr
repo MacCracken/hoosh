@@ -54,6 +54,18 @@ fn retry_delay_ms(cfg, attempt) {
     return delay + (ns % (spread + 1));
 }
 
+# Wait before the attempt after `attempt`, 0 once the client has left. 2.15.0: under a span of its own (span.cyr).
+fn _retry_wait(cfg, attempt) {
+    if (client_gone() == 1) { return 0; }
+    var ms = retry_delay_ms(cfg, attempt);
+    var sp[SPAN_SIZE];
+    span_child(&sp);
+    span_int(&sp, "delay_ms", ms);
+    var r = client_sleep(ms);
+    span_end(&sp, "retry.wait", SPAN_INTERNAL, 1, 0);
+    return r;
+}
+
 # Retry provider_forward with backoff.
 # Returns result pointer (same as provider_forward) or 0.
 fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen) {
@@ -75,10 +87,13 @@ fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_l
 fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen, tries) {
     var max = retry_max(cfg);
     var attempt = load64(tries);
+    var sp[SPAN_SIZE];                     # 2.15.0: each time a provider is asked is a span
     while (attempt <= max) {
         if (client_gone() == 1) { return 0; }        # 2.13.2: nothing is asked for a client that has left
+        span_child(&sp);
         var result = provider_forward(
           route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen);
+        forward_span_end(&sp, route, model, result != 0 && result != FWD_PERMANENT && result != FWD_AGAIN, 0);
         # 2.5.3: a permanent failure (4xx that is not 408/429) is returned as
         # FWD_PERMANENT and ends the loop immediately — retrying a 400/401/404
         # cannot change the answer, and the old unconditional loop spent the
@@ -86,7 +101,7 @@ fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, t
         if (result == FWD_PERMANENT) { return 0; }
         if (result != 0) { return result; }
         if (attempt >= max) { return 0; }
-        if (client_sleep(retry_delay_ms(cfg, attempt)) == 0) { return 0; }
+        if (_retry_wait(cfg, attempt) == 0) { return 0; }
         attempt = attempt + 1;
         store64(tries, attempt);
     }
@@ -94,20 +109,23 @@ fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, t
 }
 
 # Retry streaming forward with backoff.
-# Returns backend fd or -1.
+# Returns backend fd or -1. 2.15.0: `sp` is the span of the attempt that gave the fd, left open for the stream it is of
+# (relay.cyr stream_span_end).
 # 2.6.1: `tools_raw/tools_len` added and threaded to provider_forward_stream — the local
 # streaming path had no tools parameter at all (see provider_forward_stream's note).
 # 2.10.2: a permanent failure ends the loop, as in retry_forward. A local stream had no such stop, so a model the
 # backend does not have held the client and a worker for the whole backoff schedule before the same 404.
-fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
+fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, sp) {
     var max = retry_max(cfg);
     var attempt = 0;
     var again = 0;
     while (attempt <= max) {
         if (client_gone() == 1) { return 0 - 1; }     # 2.13.2: as in retry_forward_again
+        span_child(sp);
         var fd = provider_forward_stream(
           route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
         if (fd >= 0) { return fd; }
+        forward_span_end(sp, route, model, 0, 0);
         if (fd == FWD_PERMANENT) { return 0 - 1; }
         if (fd == FWD_AGAIN) {                          # 2.12.5: as in retry_forward
             again = again + 1;
@@ -115,7 +133,7 @@ fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_le
             continue;
         }
         if (attempt >= max) { return 0 - 1; }
-        if (client_sleep(retry_delay_ms(cfg, attempt)) == 0) { return 0 - 1; }
+        if (_retry_wait(cfg, attempt) == 0) { return 0 - 1; }
         attempt = attempt + 1;
     }
     return 0 - 1;

@@ -31,7 +31,8 @@ evicts). --hits sends chats that repeat one prompt instead of unique ones, so ea
 provider's shape, so each body builder and extractor is measured (an http:// route uses the local client). 2.13.4: a
 streamed chat too, for anthropic and google, which hoosh streams over http since then.
 --audit N turns on the audit chain with `max_entries = N` (a small N measures it full, evicting per request), and
---otlp exports a span per request to the fake, which also answers OTLP's POST /v1/traces.
+--otlp exports each request's spans to the fake, which also answers OTLP's POST /v1/traces; 2.15.0: as JSON, or with
+`--otlp http/protobuf`.
 
 2.13.0: --prompt-cache asks for the provider's prompt cache in every chat (use it with --provider anthropic), behind a
 system message, and the fake says some of the prompt came from it.
@@ -268,7 +269,7 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
     if speech > 0:
         cfg += '\n[[providers]]\ntype = "svara"\nmodels = ["tts-*"]\n'
     if otlp:
-        cfg += f'\n[telemetry]\notlp_endpoint = "http://127.0.0.1:{backend.server_address[1]}/v1/traces"\n'
+        cfg += f'\n[telemetry]\notlp_endpoint = "http://127.0.0.1:{backend.server_address[1]}/v1/traces"\notlp_protocol = "{otlp}"\n'
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "hoosh.cyml")
         with open(path, "w") as f:
@@ -370,7 +371,7 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
             if audit > 0:
                 what += f" (audit max {audit})"
             if otlp:
-                what += " (otlp)"
+                what += f" (otlp, {otlp})"
             line = (f"{what}: {ok}/{n} ok in {time.time() - t0:.1f}s; VmRSS {before} -> {after} KiB, "
                     f"{(after - before) * 1024 / max(ok, 1):.0f} bytes per request")
             if used0 is not None and used1 is not None:
@@ -397,7 +398,8 @@ if __name__ == "__main__":
     ap.add_argument("--provider", choices=("ollama", "openai", "anthropic", "google"), default="ollama",
                     help="the route's type, and the shape the fake answers a chat in (2.11.2)")
     ap.add_argument("--audit", type=int, default=0, help="[audit] on with this max_entries (2.11.2)")
-    ap.add_argument("--otlp", action="store_true", help="export a span per request to the fake (2.11.2)")
+    ap.add_argument("--otlp", nargs="?", const="http/json", default=False, metavar="PROTOCOL",
+                    help="export each request's spans to the fake (2.11.2), as http/json or http/protobuf (2.15.0)")
     ap.add_argument("--recommend", action="store_true", help="POST /v1/cost/recommend (2.13.3)")
     ap.add_argument("--prompt-cache", action="store_true", help="ask for the provider's prompt cache (2.13.0)")
     ap.add_argument("--speech", action="store_true", help="POST /v1/audio/speech to a svara route (2.12.2)")
@@ -419,7 +421,7 @@ if __name__ == "__main__":
     elif args.recommend:
         run(args.binary, args.requests, False)
     elif args.stream_only:
-        run(args.binary, args.requests, True, cache_max=args.cache_max, prefill=args.prefill)
+        run(args.binary, args.requests, True, cache_max=args.cache_max, otlp=args.otlp, prefill=args.prefill)
     else:
         run(args.binary, args.requests, False, cache_max=args.cache_max, hits=args.hits, audit=args.audit,
             otlp=args.otlp, prompt_cache=args.prompt_cache, prefill=args.prefill)

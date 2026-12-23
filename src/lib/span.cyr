@@ -1,0 +1,126 @@
+# span.cyr — the spans of a request (2.15.0, ADR 023).
+#
+# With [[telemetry]] otlp_endpoint set, a request that is answered from the cache or sent to a provider is one span,
+# `inference` or `embeddings`, and what it waited for are its children: `cache.lookup`, a `provider.forward` for each
+# time a provider is asked, and the `retry.wait` between two of them. Through 2.14.x it was one span with no children,
+# for the forward that succeeded, and a stream, an embeddings request and an answer from the cache had none.
+#
+# A span is made on its caller's stack, SPAN_SIZE bytes. span_begin opens the request's own, which has the span id the
+# job began with (trace.cyr). span_child opens one under it and gives the thread a context for it until span_end, so
+# what is sent meanwhile carries the child's id: a provider's own span is a child of the attempt that asked for it.
+# With telemetry off nothing is opened, and every call here is one test.
+#
+# Attributes hold pointers: a text must live until span_end, as the request arena's do.
+#
+# Requires: trace.cyr, otlp.cyr (otlp_on, otlp_put), provider_err.cyr, outcome.cyr, route.cyr (function calls only).
+
+const SPAN_OPEN  = 0;       # 1 while it is open
+const SPAN_CHILD = 8;
+const SPAN_START = 16;      # when, by the wall clock, in ns
+const SPAN_T0    = 24;      # and by the clock its length is measured on
+const SPAN_SAVED = 32;      # a child's: the context it interrupts (trace_push), TRACE_SAVED bytes
+const SPAN_N     = 144;     # its attributes: how many, and SPAN_ATTR_MAX of {key, kind, value}
+const SPAN_ATTRS = 152;
+const SPAN_ATTR_MAX = 10;
+const SPAN_SIZE  = 392;
+
+enum SpanValue {
+    SPAN_TEXT = 0;
+    SPAN_INT  = 1;
+    SPAN_BOOL = 2;
+}
+
+# OTLP's SpanKind.
+enum SpanKind {
+    SPAN_INTERNAL = 1;
+    SPAN_SERVER   = 2;
+    SPAN_CLIENT   = 3;
+}
+
+fn _span_open(sp, child) {
+    store64(sp + SPAN_OPEN, 0);
+    if (otlp_on() == 0) { return 0; }
+    store64(sp + SPAN_OPEN, 1);
+    store64(sp + SPAN_CHILD, child);
+    store64(sp + SPAN_START, clock_epoch_ns());
+    store64(sp + SPAN_T0, clock_now_ns());
+    store64(sp + SPAN_N, 0);
+    if (child == 1) { trace_push(sp + SPAN_SAVED); }
+    else {
+        trace_current_or_new();
+        trace_asks_reset();
+    }
+    return 1;
+}
+
+# Open the request's own span, or a child of the one that is open.
+fn span_begin(sp) { return _span_open(sp, 0); }
+fn span_child(sp) { return _span_open(sp, 1); }
+
+fn _span_put(sp, key, kind, v) {
+    var n = load64(sp + SPAN_N);
+    if (load64(sp + SPAN_OPEN) == 0 || n >= SPAN_ATTR_MAX) { return 0; }
+    var at = sp + SPAN_ATTRS + n * 24;
+    store64(at, key);
+    store64(at + 8, kind);
+    store64(at + 16, v);
+    store64(sp + SPAN_N, n + 1);
+    return 1;
+}
+
+fn span_text(sp, key, v) { return _span_put(sp, key, SPAN_TEXT, v); }
+fn span_int(sp, key, v) { return _span_put(sp, key, SPAN_INT, v); }
+fn span_bool(sp, key, v) { return _span_put(sp, key, SPAN_BOOL, v); }
+
+# The span's length so far, in ns.
+fn span_ns(sp) { return clock_now_ns() - load64(sp + SPAN_T0); }
+
+# Close it: `ok` = 0 is an error, and `why` its reason (0 or "": none). A child gives its thread the context back.
+fn span_end(sp, name, kind, ok, why) {
+    if (load64(sp + SPAN_OPEN) == 0) { return 0; }
+    store64(sp + SPAN_OPEN, 0);
+    otlp_put(sp, name, kind, ok, why);
+    if (load64(sp + SPAN_CHILD) == 1) { trace_pop(sp + SPAN_SAVED); }
+    return 1;
+}
+
+# What every span that has a provider says: which, and the model. `model` is as the client's JSON has it, escapes and
+# all.
+fn _span_of(sp, route, model) {
+    if (load64(sp + SPAN_OPEN) == 0) { return 0; }
+    span_text(sp, "provider", provider_name(route_provider(route)));
+    span_text(sp, "model", _json_text_a(req_arena(), model, strlen(model)));
+    return 1;
+}
+
+# Close the span of one time a provider was asked. `attempt` counts them over the whole request, a request put right and
+# sent again and a stream asked for again as a whole reply among them. `why` = 0: what the provider said, by
+# provider_err.cyr, with its HTTP status.
+fn forward_span_end(sp, route, model, ok, why) {
+    if (load64(sp + SPAN_OPEN) == 0) { return 0; }
+    _span_of(sp, route, model);
+    span_int(sp, "attempt", trace_asks_next());
+    if (ok == 0 && why == 0 && client_gone() == 1) { why = "the client left"; }
+    if (ok == 0 && why == 0) {
+        why = provider_last_error_msg();
+        var status = provider_last_error_status();
+        if (status > 0) { span_int(sp, "http.status", status); }
+        elif (strlen(why) == 0) { why = "no answer from the provider"; }
+    }
+    return span_end(sp, "provider.forward", SPAN_CLIENT, ok, why);
+}
+
+# Close the request's own span, `name`. `cache` is "hit" or "semantic" for an answer from the cache, which no provider
+# gave, else 0; `tokens` is left out when it is negative, and `finish` when it is FIN_NONE.
+fn request_span_end(sp, name, route, model, cache, tokens, finish, ok, why) {
+    if (load64(sp + SPAN_OPEN) == 0) { return 0; }
+    if (cache == 0) { _span_of(sp, route, model); }
+    else {
+        span_text(sp, "model", _json_text_a(req_arena(), model, strlen(model)));
+        span_text(sp, "cache", cache);
+    }
+    span_int(sp, "latency_ms", span_ns(sp) / 1000000);
+    if (tokens >= 0) { span_int(sp, "tokens", tokens); }
+    if (finish != FIN_NONE) { span_text(sp, "finish_reason", outcome_finish_name(finish)); }
+    return span_end(sp, name, SPAN_SERVER, ok, why);
+}

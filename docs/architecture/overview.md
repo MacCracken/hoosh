@@ -51,7 +51,7 @@ Provider forward ── provider.cyr
     │
     ▼
 Audit chain (HMAC-SHA256) │ Metrics (Prometheus) │ Events (majra) │ OTLP spans
-    ── audit.cyr            ── metrics.cyr          ── events.cyr   ── otlp.cyr + otlp_export.cyr
+    ── audit.cyr            ── metrics.cyr          ── events.cyr   ── span.cyr + otlp.cyr + otlp_export.cyr
 Cost accumulation per (provider, base_url) ── pricing.cyr
    └─ 2.5.12: cost_record returns the micro-USD it accumulated; the chat
       response reports that same value as usage.cost_micro_usd, so a client's
@@ -112,9 +112,10 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `batch.cyr` | `/v1/batch` sync + async — items enqueued as pool jobs; batch registry |
 | `mcp.cyr` | `/v1/tools/*` via the vendored bote MCP core: `bote_echo`, and since 2.12.1 szál's tool groups that `[mcp] tools` allows (the host-reaching ones only with `[[auth]]` tokens), dispatched one call at a time on the request arena |
 | `events.cyr` | Provider event bus (majra pubsub) + recent-events ring: 128 slots each event is copied into and reused as the ring wraps, events built on the stack (2.10.3) |
-| `otlp.cyr` | OpenTelemetry OTLP/JSON spans (opt-in), the pure half: settings, the span ring (slots reused as it wraps since 2.11.2), span and batch JSON |
-| `otlp_export.cyr` | The I/O half (2.9.14 split): the exporter thread and the POST — local `http` + remote `https` (worker-routed TLS) |
-| `trace.cyr` | W3C `traceparent` propagation: per job, the caller's context and hoosh's own under it, in one block per thread; ids from a keyed permutation of a counter (2.10.3, [ADR 010](../decisions/010-observability.md)'s update) |
+| `span.cyr` | The spans of a request (2.15.0, [ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)): a record on its caller's stack, the request's own (`request_span_end`), a child that has the thread's trace context while it is open (`span_child`), one attempt at a provider (`forward_span_end`) |
+| `otlp.cyr` | OpenTelemetry OTLP spans (opt-in), the pure half: settings, a span and a batch as JSON or as protobuf (2.15.0), the ring of 1024 between them (slots reused as it wraps since 2.11.2) |
+| `otlp_export.cyr` | The I/O half (2.9.14 split): the exporter thread and the POST — local `http` + remote `https` (worker-routed TLS); a collector that does not take the batches is in the log (2.15.0) |
+| `trace.cyr` | W3C `traceparent` propagation: per job, the caller's context and hoosh's own under it, in one block per thread; ids from a keyed permutation of a counter (2.10.3, [ADR 010](../decisions/010-observability.md)'s update); a child's context and the way back (`trace_push`, `trace_pop`, 2.15.0) |
 | `reqmem.cyr` | The request arena (2.10.3, [ADR 013](../decisions/013-request-memory.md)): one growable arena per thread, released when a job starts; builders with room in it; `mem_keep`, the copy a keeper stores |
 | `keep.cyr` | The keep pool (2.11.2, [ADR 013](../decisions/013-request-memory.md) decision 3): size classes, four per power of two from 32 bytes to 1 MiB, that a bounded keeper frees into and allocates from again; the response cache's keys and values and the audit chain's model copies recycle through it |
 | `metrics.cyr` | Prometheus counters + per-provider latency histograms; the `/metrics` body (`metrics_render`, 2.9.21) |

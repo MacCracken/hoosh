@@ -1,28 +1,26 @@
-# otlp.cyr — OpenTelemetry OTLP/HTTP+JSON span export (opt-in).
+# otlp.cyr — OpenTelemetry OTLP/HTTP span export (opt-in).
 #
-# Ports the intent of rust-old/src/telemetry.rs without an OTel SDK: one span per
-# inference request, exported to a collector's /v1/traces over plain HTTP using
-# the OTLP/JSON encoding (str_builder, no protobuf — a Cyrius protobuf lib is
-# proposed separately for an OTLP/protobuf path).
+# Ports the intent of rust-old/src/telemetry.rs without an OTel SDK: a request's spans (span.cyr, 2.15.0; one each
+# through 2.14.x), exported to a collector's /v1/traces as OTLP/JSON, or since 2.15.0 as protobuf (`otlp_protocol =
+# "http/protobuf"`), for a collector that takes nothing else.
 #
 # Off unless [[telemetry]] otlp_endpoint is set. Non-blocking: inference enqueues
 # a span fragment into a bounded ring; a background thread batches the ring and
 # POSTs every OTLP_BATCH_MS. Spans correlate via the 2.3.4 traceparent's trace-id
-# + span-id, and since 2.10.3 a span names the caller's span as its parentSpanId.
-# Only a localhost http:// collector is supported in this release
-# (the common sidecar); remote/https is a follow-up. #skip-lint
+# + span-id, and since 2.10.3 a span names the caller's span as its parentSpanId. #skip-lint
 #
 # 2.9.14: this file is the pure half, as catalog.cyr is for catalog_fetch.cyr: the
-# settings, the span ring, span and batch JSON. The I/O half (the POST, the exporter
+# settings, the span ring, a span and a batch in either form. The I/O half (the POST, the exporter
 # thread, otlp_init) is otlp_export.cyr. provider.cyr enqueues a span per request
 # and needed nothing else from here, but the I/O half needs pool.cyr and
 # provider.cyr's scratch arena, which made provider.cyr part of a cycle no test
-# could include. Requires: trace.cyr, bote-core (_json_emit_escaped), chrono, reqmem.cyr (sb_on, sb_add_bytes,
-# mem_slot_put; 2.11.2).
+# could include. Requires: trace.cyr, span.cyr, bote-core (_json_emit_escaped), lib/protobuf.cyr, reqmem.cyr (sb_on,
+# sb_add_bytes, sb_add_raw, mem_slot_put; 2.11.2), provider_err.cyr (_pe_utf8_seq).
 
 var _otlp_endpoint = 0;        # cstr "http://host:port/path", or 0 = disabled
 var _otlp_service = "hoosh";
-var OTLP_RING_MAX = 256;
+var _otlp_pb = 0;              # 1: protobuf (otlp_set_protocol)
+var OTLP_RING_MAX = 1024;      # 2.15.0: a request is three spans or more, not one of 256
 var OTLP_BATCH_MS = 1000;
 var _otlp_spans = 0;           # OTLP_RING_MAX slots of OTLP_SLOT bytes: {buf, cap, len} (2.11.2)
 var _otlp_head = 0;
@@ -39,12 +37,13 @@ var OTLP_SLOT_MIN = 512;
 
 # Allocate the ring's slots, empty, and its lock (otlp_init; the tests, without the exporter). 0, or -1.
 fn otlp_ring_init() {
-    _otlp_spans = alloc(OTLP_RING_MAX * OTLP_SLOT);
-    if (_otlp_spans == 0) { return 0 - 1; }
-    memset(_otlp_spans, 0, OTLP_RING_MAX * OTLP_SLOT);
+    var ring = alloc(OTLP_RING_MAX * OTLP_SLOT);
+    if (ring == 0) { return 0 - 1; }
+    memset(ring, 0, OTLP_RING_MAX * OTLP_SLOT);
     _otlp_head = 0;
     _otlp_count = 0;
     if (_otlp_lock == 0) { _otlp_lock = mutex_new(); }
+    atomic_store(&_otlp_spans, ring);      # last: when a reload turns spans on, requests are being served
     return 0;
 }
 
@@ -54,14 +53,6 @@ fn otlp_span_at(i) {
     var slot = _otlp_spans + (i % OTLP_RING_MAX) * OTLP_SLOT;
     if (load64(slot + 16) == 0) { return ""; }
     return load64(slot);
-}
-
-# Unix-epoch nanoseconds (OTLP timestamps are wall-clock, unlike clock_now_ns
-# which is CLOCK_MONOTONIC). chrono's clock_epoch_ns is the same CLOCK_REALTIME
-# read on Linux and also covers macOS, Windows and agnos; through 2.9.1 this was
-# a local raw syscall(228, ...).
-fn _otlp_epoch_ns() {
-    return clock_epoch_ns();
 }
 
 # Path component of "http://host:port/path" (the first '/' after the host:port).
@@ -74,109 +65,288 @@ fn _otlp_path(url) {
     return "/v1/traces";
 }
 
-# One OTLP attribute: {"key":"<k>","value":{"stringValue":"<v>"}} (escaped).
-fn _otlp_attr_str(sb, k, v) {
-    str_builder_add_cstr(sb, "{\"key\":\"");
-    str_builder_add_cstr(sb, k);
-    str_builder_add_cstr(sb, "\",\"value\":{\"stringValue\":\"");
-    _json_emit_escaped(sb, v);
-    str_builder_add_cstr(sb, "\"}}");
-    return 0;
-}
+# 1 when spans are made: there is a collector, and an exporter to send them to it.
+fn otlp_on() { return _otlp_endpoint != 0 && _otlp_spans != 0; }
 
-# OTLP/JSON intValue is a STRING per the JSON mapping.
-fn _otlp_attr_int(sb, k, v) {
-    str_builder_add_cstr(sb, "{\"key\":\"");
-    str_builder_add_cstr(sb, k);
-    str_builder_add_cstr(sb, "\",\"value\":{\"intValue\":\"");
-    str_builder_add_int(sb, v);
-    str_builder_add_cstr(sb, "\"}}");
-    return 0;
-}
-
-# Enqueue one inference span. ok=1 → status OK(1), else ERROR(2). No-op when
-# telemetry is disabled. Concurrent with batch workers — ring guarded by a lock.
-fn otlp_enqueue_inference_span(provider, model, latency_ms, tokens, ok) {
-    if (_otlp_endpoint == 0) { return 0; }
-    if (_otlp_spans == 0) { return 0; }
-    var tp = trace_current_or_new();
-    var end_ns = _otlp_epoch_ns();
-    var start_ns = end_ns - latency_ms * 1000000;
-    var hdr[SB_HDR];
-    var buf[1024];
-    var sb = sb_on(&hdr, &buf, 1024);
-    str_builder_add_cstr(sb, "{\"traceId\":\"");
+# A collector refuses a whole batch over one text that is not UTF-8, and a client writes the model's name. `s`, or a
+# copy in `a` with a `?` for each byte that is not part of a character.
+fn _otlp_text(a, s) {
+    var n = strlen(s);
     var i = 0;
-    while (i < 32) { str_builder_add_byte(sb, load8(tp + 3 + i)); i = i + 1; }
-    str_builder_add_cstr(sb, "\",\"spanId\":\"");
-    i = 0;
-    while (i < 16) { str_builder_add_byte(sb, load8(tp + 36 + i)); i = i + 1; }
-    # 2.10.3: the caller's span, when the request carried one (trace.cyr). A root has no parentSpanId at all.
+    while (i < n && load8(s + i) < 128) { i = i + 1; }
+    if (i == n) { return s; }
+    var t = alloc_via(a, n + 1);
+    if (t == 0) { return ""; }
+    memcpy(t, s, n + 1);
+    while (i < n) {
+        var k = 1;
+        if (load8(t + i) >= 128) {
+            k = _pe_utf8_seq(t + i, n - i);
+            if (k == 0) { store8(t + i, '?'); k = 1; }
+        }
+        i = i + k;
+    }
+    return t;
+}
+
+# ── a span as OTLP/JSON ──
+
+# One attribute, {"key":"<k>","value":{"stringValue":"<v>"}}, by its kind (span.cyr). An intValue is a text, by the JSON
+# mapping of an int64.
+fn _otlp_attr_json(sb, k, kind, v) {
+    str_builder_add_cstr(sb, "{\"key\":\"");
+    str_builder_add_cstr(sb, k);
+    if (kind == SPAN_INT) {
+        str_builder_add_cstr(sb, "\",\"value\":{\"intValue\":\"");
+        str_builder_add_int(sb, v);
+        str_builder_add_cstr(sb, "\"}}");
+    } elif (kind == SPAN_BOOL) {
+        str_builder_add_cstr(sb, "\",\"value\":{\"boolValue\":");
+        if (v == 1) { str_builder_add_cstr(sb, "true}}"); } else { str_builder_add_cstr(sb, "false}}"); }
+    } else {
+        str_builder_add_cstr(sb, "\",\"value\":{\"stringValue\":\"");
+        _json_emit_escaped(sb, v);
+        str_builder_add_cstr(sb, "\"}}");
+    }
+    return 0;
+}
+
+# The span `sp` (span.cyr), closing now. Its ids are the thread's context, and its parent is the context's.
+fn _otlp_span_json(a, sb, sp, name, kind, ok, why) {
+    var tp = trace_current_or_new();
     var tin = trace_inbound();
+    str_builder_add_cstr(sb, "{\"traceId\":\"");
+    sb_add_bytes(sb, tp + 3, 32);
+    str_builder_add_cstr(sb, "\",\"spanId\":\"");
+    sb_add_bytes(sb, tp + 36, 16);
+    # 2.10.3: a root has no parentSpanId at all.
     if (tin != 0) {
         str_builder_add_cstr(sb, "\",\"parentSpanId\":\"");
-        i = 0;
-        while (i < 16) { str_builder_add_byte(sb, load8(tin + 36 + i)); i = i + 1; }
+        sb_add_bytes(sb, tin + 36, 16);
     }
-    str_builder_add_cstr(sb, "\",\"name\":\"inference\",\"kind\":3,\"startTimeUnixNano\":\"");
-    str_builder_add_int(sb, start_ns);
+    str_builder_add_cstr(sb, "\",\"name\":\"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\",\"kind\":");
+    str_builder_add_int(sb, kind);
+    str_builder_add_cstr(sb, ",\"startTimeUnixNano\":\"");
+    str_builder_add_int(sb, load64(sp + SPAN_START));
     str_builder_add_cstr(sb, "\",\"endTimeUnixNano\":\"");
-    str_builder_add_int(sb, end_ns);
+    str_builder_add_int(sb, load64(sp + SPAN_START) + span_ns(sp));
     str_builder_add_cstr(sb, "\",\"attributes\":[");
-    _otlp_attr_str(sb, "provider", provider);
-    str_builder_add_cstr(sb, ",");
-    _otlp_attr_str(sb, "model", model);
-    str_builder_add_cstr(sb, ",");
-    _otlp_attr_int(sb, "latency_ms", latency_ms);
-    str_builder_add_cstr(sb, ",");
-    _otlp_attr_int(sb, "tokens", tokens);
-    str_builder_add_cstr(sb, "],\"status\":{\"code\":");
-    if (ok == 1) { str_builder_add_cstr(sb, "1"); } else { str_builder_add_cstr(sb, "2"); }
+    var i = 0;
+    while (i < load64(sp + SPAN_N)) {
+        var at = sp + SPAN_ATTRS + i * 24;
+        var v = load64(at + 16);
+        if (load64(at + 8) == SPAN_TEXT) { v = _otlp_text(a, v); }
+        if (i > 0) { str_builder_putc(sb, ','); }
+        _otlp_attr_json(sb, load64(at), load64(at + 8), v);
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "],\"status\":{");
+    if (ok == 0 && strlen(why) > 0) {
+        str_builder_add_cstr(sb, "\"message\":\"");
+        _json_emit_escaped(sb, _otlp_text(a, why));
+        str_builder_add_cstr(sb, "\",");
+    }
+    str_builder_add_cstr(sb, "\"code\":");
+    str_builder_add_int(sb, 2 - ok);
     str_builder_add_cstr(sb, "}}");
-    var n = sb_len(sb);
-    var frag = sb_cstr(sb);
-    mutex_lock(_otlp_lock);
-    mem_slot_put(_otlp_spans + (_otlp_head % OTLP_RING_MAX) * OTLP_SLOT, frag, n, OTLP_SLOT_MIN);
-    _otlp_head = _otlp_head + 1;
-    _otlp_count = _otlp_count + 1;
-    mutex_unlock(_otlp_lock);
     return 0;
 }
 
-# Wrap the ring's newest n spans (oldest first) in an OTLP ResourceSpans document, written into `doc`, the exporter's
-# own slot {buf, cap, len}, which is reused for every batch and grown only for a batch larger than any before it.
-# Returns the document (doc's buffer, NUL-terminated; its length is at doc + 16). Under _otlp_lock: the spans are
-# copied out of their slots before an enqueue can overwrite them. 2.11.2: through 2.11.1 every batch was a new
-# document on the heap.
-fn _otlp_batch_into(doc, n) {
-    var need = 192 + strlen(_otlp_service) * 2;
+# ── a span as protobuf (2.15.0) ──
+# opentelemetry-proto 1.x: trace/v1/trace.proto, common/v1/common.proto. Its numbers are in docs/sources.md.
+
+# An id, `n` hex digits at `hex`, as the bytes it stands for in field `no`.
+fn _otlp_id_pb(sb, no, hex, n) {
+    pb_write_varint(sb, pb_tag(no, PB_WIRE_LEN));
+    pb_write_varint(sb, n / 2);
     var i = 0;
     while (i < n) {
-        need = need + load64(_otlp_spans + ((_otlp_head - n + i) % OTLP_RING_MAX) * OTLP_SLOT + 16) + 1;
+        str_builder_putc(sb, _otlp_nibble(load8(hex + i)) * 16 + _otlp_nibble(load8(hex + i + 1)));
+        i = i + 2;
+    }
+    return 0;
+}
+
+# A context's hex digits are lowercase (trace.cyr).
+fn _otlp_nibble(c) {
+    if (c >= 'a') { return c - 'a' + 10; }
+    return c - '0';
+}
+
+# How many bytes `n` takes as a varint, and a field of `n` bytes with its tag (a field number below 16) and length.
+fn _pb_varint_len(n) {
+    var k = 1;
+    while (n > 127) { n = n >> 7; k = k + 1; }
+    return k;
+}
+fn _pb_field_len(n) { return 1 + _pb_varint_len(n) + n; }
+
+# The start of a field that is a message of `n` bytes.
+fn _pb_open(sb, no, n) {
+    pb_write_varint(sb, pb_tag(no, PB_WIRE_LEN));
+    pb_write_varint(sb, n);
+    return 0;
+}
+
+# A KeyValue, in field `no`: its key (1) and an AnyValue (2), which has a string in field 1, a bool in 2, an int in 3.
+fn _otlp_attr_pb(sb, no, k, kind, v) {
+    var kl = strlen(k);
+    var vl = 0;
+    if (kind == SPAN_TEXT) { vl = _pb_field_len(strlen(v)); }
+    elif (kind == SPAN_BOOL) { vl = 2; }
+    else {
+        vl = 11;                                           # a negative number is ten bytes
+        if (v >= 0) { vl = 1 + _pb_varint_len(v); }
+    }
+    _pb_open(sb, no, _pb_field_len(kl) + _pb_field_len(vl));
+    pb_write_bytes(sb, 1, k, kl);
+    _pb_open(sb, 2, vl);
+    if (kind == SPAN_TEXT) { return pb_write_string(sb, 1, v); }
+    if (kind == SPAN_BOOL) { return pb_write_bool(sb, 2, v); }
+    return pb_write_int(sb, 3, v);
+}
+
+# The same span as _otlp_span_json's, as a Span message.
+fn _otlp_span_pb(a, sb, sp, name, kind, ok, why) {
+    var tp = trace_current_or_new();
+    var tin = trace_inbound();
+    _otlp_id_pb(sb, 1, tp + 3, 32);
+    _otlp_id_pb(sb, 2, tp + 36, 16);
+    if (tin != 0) { _otlp_id_pb(sb, 4, tin + 36, 16); }
+    pb_write_string(sb, 5, name);
+    pb_write_int(sb, 6, kind);
+    pb_write_fixed64(sb, 7, load64(sp + SPAN_START));
+    pb_write_fixed64(sb, 8, load64(sp + SPAN_START) + span_ns(sp));
+    var i = 0;
+    while (i < load64(sp + SPAN_N)) {
+        var at = sp + SPAN_ATTRS + i * 24;
+        var v = load64(at + 16);
+        if (load64(at + 8) == SPAN_TEXT) { v = _otlp_text(a, v); }
+        _otlp_attr_pb(sb, 9, load64(at), load64(at + 8), v);
         i = i + 1;
     }
+    var said = "";
+    if (ok == 0 && why != 0) { said = _otlp_text(a, why); }
+    var n = 2;
+    if (strlen(said) > 0) { n = 2 + _pb_field_len(strlen(said)); }
+    _pb_open(sb, 15, n);                                   # Status: message (2) and code (3)
+    if (n > 2) { pb_write_string(sb, 2, said); }
+    pb_write_int(sb, 3, 2 - ok);
+    return 0;
+}
+
+# ── the ring ──
+
+# Put the span `sp` in the ring, as it closes (span_end). ok = 1 is OTLP's status OK (1), and 0 its ERROR (2), with
+# `why`. 2.15.0: built in the request arena, for either protocol, where it was on the stack; the slot has a copy, as
+# since 2.11.2. In protobuf the slot has the field it will be in a ScopeSpans, tag and length included.
+fn otlp_put(sp, name, kind, ok, why) {
+    if (otlp_on() == 0) { return 0; }
+    if (why == 0) { why = ""; }
+    var pb = _otlp_pb;
+    var a = req_arena();
+    var sb = sb_room_a(a, 1024);
+    if (pb == 1) {
+        var body = sb_room_a(a, 1024);
+        _otlp_span_pb(a, body, sp, name, kind, ok, why);
+        _pb_open(sb, 2, sb_len(body));
+        sb_add_raw(sb, load64(body), sb_len(body));
+    } else {
+        _otlp_span_json(a, sb, sp, name, kind, ok, why);
+    }
+    var n = sb_len(sb);
+    mutex_lock(_otlp_lock);
+    if (pb == _otlp_pb) {
+        mem_slot_put(_otlp_spans + (_otlp_head % OTLP_RING_MAX) * OTLP_SLOT, load64(sb), n, OTLP_SLOT_MIN);
+        _otlp_head = _otlp_head + 1;
+        _otlp_count = _otlp_count + 1;
+    }
+    mutex_unlock(_otlp_lock);
+    return 1;
+}
+
+# Which protocol the collector is sent (2.15.0), by its name in OpenTelemetry's own settings: 1, or 0 for one hoosh does
+# not have, and then nothing changes. The spans that wait are dropped with the old one: a batch is of one kind.
+fn otlp_set_protocol(name) {
+    var pb = streq(name, "http/protobuf");
+    if (pb == 0 && streq(name, "http/json") == 0) { return 0; }
+    if (pb == _otlp_pb) { return 1; }
+    if (_otlp_lock != 0) { mutex_lock(_otlp_lock); }
+    _otlp_pb = pb;
+    _otlp_count = 0;
+    if (_otlp_lock != 0) { mutex_unlock(_otlp_lock); }
+    return 1;
+}
+
+# ── a batch ──
+
+fn _otlp_newest(n, i) { return _otlp_spans + ((_otlp_head - n + i) % OTLP_RING_MAX) * OTLP_SLOT; }
+
+# The document around the ring's newest n spans, oldest first: {"resourceSpans":[{"resource":..,"scopeSpans":[..]}]}.
+fn _otlp_batch_json(sb, service, n) {
+    str_builder_add_cstr(sb, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
+    _otlp_attr_json(sb, "service.name", SPAN_TEXT, service);
+    str_builder_add_cstr(sb, "]},\"scopeSpans\":[{\"scope\":{\"name\":\"hoosh\"},\"spans\":[");
+    var k = 0;
+    var i = 0;
+    while (i < n) {
+        var slot = _otlp_newest(n, i);
+        if (load64(slot + 16) > 0) {
+            if (k > 0) { str_builder_putc(sb, ','); }
+            sb_add_raw(sb, load64(slot), load64(slot + 16));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "]}]}]}");
+    return 0;
+}
+
+# The same as an ExportTraceServiceRequest: resource_spans (1) of a resource (1) with attributes (1) and scope_spans (2)
+# of a scope (1) with a name (1) and the spans (2), `len` bytes of them. Every length goes before what it is of.
+fn _otlp_batch_pb(sb, service, n, len) {
+    var attr = _pb_field_len(12) + _pb_field_len(_pb_field_len(strlen(service)));
+    var resource = _pb_field_len(attr);
+    var scope = _pb_field_len(5);
+    var spans = _pb_field_len(scope) + len;
+    _pb_open(sb, 1, _pb_field_len(resource) + _pb_field_len(spans));
+    _pb_open(sb, 1, resource);
+    _otlp_attr_pb(sb, 1, "service.name", SPAN_TEXT, service);
+    _pb_open(sb, 2, spans);
+    _pb_open(sb, 1, scope);
+    pb_write_string(sb, 1, "hoosh");
+    var i = 0;
+    while (i < n) {
+        var slot = _otlp_newest(n, i);
+        sb_add_raw(sb, load64(slot), load64(slot + 16));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Write the ring's newest n spans (oldest first) as one document into `doc`, the exporter's own slot {buf, cap, len},
+# which is reused for every batch and grown only for a batch larger than any before it. Returns the document (doc's
+# buffer, with a NUL after it; its length is at doc + 16). Under _otlp_lock: the spans are copied out of their slots
+# before an enqueue can overwrite them. 2.11.2: through 2.11.1 every batch was a new document on the heap.
+fn _otlp_batch_into(doc, n) {
+    var len = 0;
+    var i = 0;
+    while (i < n) {
+        len = len + load64(_otlp_newest(n, i) + 16);
+        i = i + 1;
+    }
+    var service = _otlp_service;            # once: a reload can change it while its length is written
+    var need = 192 + strlen(service) * 2 + len + n;
     if (load64(doc + 8) < need) {
         var b = alloc(need * 2);
         if (b != 0) { store64(doc, b); store64(doc + 8, need * 2); }
     }
     var hdr[SB_HDR];
     var sb = sb_on(&hdr, load64(doc), load64(doc + 8));
-    str_builder_add_cstr(sb, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
-    _otlp_attr_str(sb, "service.name", _otlp_service);
-    str_builder_add_cstr(sb, "]},\"scopeSpans\":[{\"scope\":{\"name\":\"hoosh\"},\"spans\":[");
-    var k = 0;
-    i = 0;
-    while (i < n) {
-        var slot = _otlp_spans + ((_otlp_head - n + i) % OTLP_RING_MAX) * OTLP_SLOT;
-        var sl = load64(slot + 16);
-        if (sl > 0) {
-            if (k > 0) { str_builder_add_cstr(sb, ","); }
-            sb_add_bytes(sb, load64(slot), sl);
-            k = k + 1;
-        }
-        i = i + 1;
-    }
-    str_builder_add_cstr(sb, "]}]}]}");
+    if (_otlp_pb == 1) { _otlp_batch_pb(sb, service, n, len); }
+    else { _otlp_batch_json(sb, service, n); }
     var dl = sb_len(sb);
     sb_cstr(sb);
     # A builder that outgrew the buffer moved to a larger one on the heap: the slot adopts it for the next batch.
@@ -185,8 +355,8 @@ fn _otlp_batch_into(doc, n) {
     return load64(doc);
 }
 
-# True if the configured endpoint is a remote https:// collector.
-fn _otlp_is_https() {
-    if (_otlp_endpoint == 0) { return 0; }
-    return memeq(_otlp_endpoint, "https", 5);
+# True if a collector's address is a remote https:// one.
+fn _otlp_is_https(url) {
+    if (url == 0) { return 0; }
+    return memeq(url, "https", 5);
 }

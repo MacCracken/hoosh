@@ -12,6 +12,7 @@ include "lib/str.cyr"
 include "lib/io.cyr"
 include "lib/hashmap.cyr"
 include "lib/chrono.cyr"
+include "lib/protobuf.cyr"
 include "lib/freelist.cyr"
 include "lib/bayan.cyr"
 include "lib/ct.cyr"
@@ -112,6 +113,7 @@ include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
 # 2.9.14: the provider forward path's pure code and the OTLP span ring, for real. otlp.cyr was split so its I/O
 # half (otlp_export.cyr, which needs pool.cyr) no longer keeps provider.cyr out of the tests.
+include "src/lib/span.cyr"            # 2.15.0: the spans of a request
 include "src/lib/otlp.cyr"
 include "src/lib/turns.cyr"          # 2.13.2: a client's message, read once
 include "src/lib/images.cyr"
@@ -2566,12 +2568,21 @@ fn _t2103_trace_child() {
     return 0;
 }
 
+# A request's span, begun and ended here, as handlers.cyr does (2.15.0). `ms` is how long it is said to have taken.
+fn _t_span(prov, model, ms, tokens, ok) {
+    var sp[SPAN_SIZE];
+    span_begin(&sp);
+    store64(&sp + SPAN_T0, load64(&sp + SPAN_T0) - ms * 1000000);
+    return request_span_end(&sp, "inference", prov, model, 0, tokens, FIN_NONE, ok, 0);
+}
+
 # What leaves hoosh: the upstream header and the exported span.
 fn _t2103_trace_wire() {
     test_group("trace_wire");
     var req = _t2103_req(_T2103_CALLER);
     trace_begin(req, strlen(req));
     var own = _t2103_copy(trace_current_or_new());
+    var ort = route_new(PROV_OLLAMA, 1, "http://localhost:11434");
     var hb = alloc(2048);
     var hl = _build_req_header(hb, "POST", "http://127.0.0.1", "/api/chat", "127.0.0.1", 0, 2, 2048);
     assert_eq(_t_has(hb, hl, _t_cat("\r\ntraceparent: ", own)), 1, "wire: a local backend is sent hoosh's own");
@@ -2584,7 +2595,7 @@ fn _t2103_trace_wire() {
     # The span: hoosh's id, the caller's as its parent.
     _otlp_endpoint = "http://localhost:4318/v1/traces";
     otlp_ring_init();
-    otlp_enqueue_inference_span("ollama", "llama3", 5, 3, 1);
+    _t_span(ort, "llama3", 5, 3, 1);
     var sp = otlp_span_at(0);
     var want = _t_cat("{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"", own + 36);
     store8(want + strlen(want) - 3, 0);   # own + 36 runs to "-01": keep its 16 digits
@@ -2593,14 +2604,14 @@ fn _t2103_trace_wire() {
     # No header: a root span has no parentSpanId at all.
     var bare = _t2103_req(0);
     trace_begin(bare, strlen(bare));
-    otlp_enqueue_inference_span("ollama", "llama3", 5, 3, 1);
+    _t_span(ort, "llama3", 5, 3, 1);
     var sr = otlp_span_at(1);
     assert_eq(_t_has(sr, strlen(sr), "parentSpanId"), 0, "span: a root names no parent");
     assert_eq(memeq(sr + 56, trace_current_or_new() + 36, 16), 1, "span: and its id is the one sent upstream");
     # An invalid header is a root, so no zeros reach the collector as a parent.
     var zr = _t2103_req("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01");
     trace_begin(zr, strlen(zr));
-    otlp_enqueue_inference_span("ollama", "llama3", 5, 3, 1);
+    _t_span(ort, "llama3", 5, 3, 1);
     var sz = otlp_span_at(2);
     assert_eq(_t_has(sz, strlen(sz), "parentSpanId"), 0, "span: an all-zero parent is no parent");
     _otlp_endpoint = 0;
@@ -8367,6 +8378,558 @@ fn _t2142_tentib_reloaded() {
 
 # ── 2.14.2 ends ──
 
+# ── 2.15.0: the spans of a request ──
+# A span record, not open.
+fn _t_sp() {
+    var sp = alloc(SPAN_SIZE);
+    memset(sp, 0, SPAN_SIZE);
+    return sp;
+}
+
+# Spans on, in either protocol, without the exporter's thread.
+fn _t215_on(protocol) {
+    _otlp_endpoint = "http://localhost:4318/v1/traces";
+    otlp_ring_init();
+    assert_eq(otlp_set_protocol(protocol), 1, _t_cat("spans on: ", protocol));
+    req_arena_begin();
+    provider_err_reset();
+    trace_set(0);
+    return 0;
+}
+
+fn _t215_off() {
+    otlp_set_protocol("http/json");
+    _otlp_endpoint = 0;
+    _otlp_spans = 0;
+    _otlp_count = 0;
+    _otlp_head = 0;
+    trace_set(0);
+    return 0;
+}
+
+# The 16 digits of a traceparent's span id.
+fn _t_sid(tp) {
+    var r = alloc(17);
+    memcpy(r, tp + 36, 16);
+    store8(r + 16, 0);
+    return r;
+}
+
+fn _t_jid(span, key, id) { return _t_has(span, strlen(span), _t_cat(_t_cat(_t_cat("\"", key), "\":\""), id)); }
+
+# Whether a JSON span has the attribute `key` with `value`, the AnyValue as it is written.
+fn _t_jattr(span, key, value) {
+    var a = _t_cat(_t_cat("{\"key\":\"", key), "\",\"value\":{");
+    return _t_has(span, strlen(span), _t_cat(_t_cat(a, value), "}}"));
+}
+
+fn _t2150_span_tree() {
+    test_group("span_tree");
+    _t215_on("http/json");
+    var req = _t2103_req(_T2103_CALLER);
+    trace_begin(req, strlen(req));
+    var own = _t2103_copy(trace_current_or_new());
+    var sp = _t_sp();
+    var c1 = _t_sp();
+    var c2 = _t_sp();
+    assert_eq(span_begin(sp), 1, "tree: the request's span opens");
+    assert_streq(trace_current_or_new(), own, "tree: with the id the job began with");
+    assert_eq(span_child(c1), 1, "tree: a child opens");
+    var one = _t2103_copy(trace_current_or_new());
+    assert_eq(memeq(one, own, 36), 1, "tree: a child is in the same trace");
+    assert_eq(memeq(one + 36, own + 36, 16), 0, "tree: ... has an id of its own, which is what a provider is sent");
+    assert_streq(one + 52, own + 52, "tree: ... and the same flags");
+    assert_streq(trace_inbound(), own, "tree: ... and its parent is the request's span");
+    span_child(c2);
+    var two = _t2103_copy(trace_current_or_new());
+    assert_streq(trace_inbound(), one, "tree: a child's child is under the child");
+    span_end(c2, "inner", SPAN_INTERNAL, 1, 0);
+    assert_streq(trace_current_or_new(), one, "tree: closed, the thread has the child's context back");
+    assert_streq(trace_inbound(), own, "tree: ... and the child's parent");
+    span_end(c1, "outer", SPAN_CLIENT, 1, 0);
+    assert_streq(trace_current_or_new(), own, "tree: ... and then the request's");
+    assert_streq(trace_inbound(), _T2103_CALLER, "tree: ... whose parent is the caller");
+    span_child(c1);
+    var three = _t2103_copy(trace_current_or_new());
+    assert_eq(memeq(three + 36, one + 36, 16), 0, "tree: the next child has another id");
+    span_end(c1, "next", SPAN_CLIENT, 1, 0);
+    span_end(sp, "whole", SPAN_SERVER, 1, 0);
+    assert_streq(trace_current_or_new(), own, "tree: the request's own span leaves the context as it is");
+    assert_eq(_otlp_count, 4, "tree: four spans");
+    var s0 = otlp_span_at(0);
+    var s1 = otlp_span_at(1);
+    var s2 = otlp_span_at(2);
+    var s3 = otlp_span_at(3);
+    assert_eq(_t_jid(s0, "spanId", _t_sid(two)) == 1 && _t_jid(s0, "parentSpanId", _t_sid(one)) == 1, 1, "tree: inner under outer");
+    assert_eq(_t_jid(s1, "spanId", _t_sid(one)) == 1 && _t_jid(s1, "parentSpanId", _t_sid(own)) == 1, 1, "tree: outer under whole");
+    assert_eq(_t_jid(s2, "spanId", _t_sid(three)) == 1 && _t_jid(s2, "parentSpanId", _t_sid(own)) == 1, 1, "tree: next under whole");
+    assert_eq(_t_jid(s3, "spanId", _t_sid(own)) == 1 && _t_jid(s3, "parentSpanId", "00f067aa0ba902b7") == 1, 1,
+      "tree: whole under the caller's");
+    assert_eq(_t_has(s0, strlen(s0), "\"name\":\"inner\",\"kind\":1,"), 1, "tree: INTERNAL is 1");
+    assert_eq(_t_has(s1, strlen(s1), "\"name\":\"outer\",\"kind\":3,"), 1, "tree: CLIENT is 3");
+    assert_eq(_t_has(s3, strlen(s3), "\"name\":\"whole\",\"kind\":2,"), 1, "tree: SERVER is 2");
+    assert_eq(span_end(sp, "whole", SPAN_SERVER, 1, 0) == 0 && _otlp_count == 4, 1, "tree: a span that is closed is not closed again");
+    # A request with no caller: its span is a root, and a child's end leaves it one.
+    trace_begin_from(0);
+    span_begin(sp);
+    span_child(c1);
+    span_end(c1, "c", SPAN_CLIENT, 1, 0);
+    assert_eq(trace_inbound(), 0, "tree: after a root's child there is still no caller");
+    span_end(sp, "r", SPAN_SERVER, 1, 0);
+    var s5 = otlp_span_at(5);
+    assert_eq(_t_has(s5, strlen(s5), "parentSpanId"), 0, "tree: ... and the root names no parent");
+    assert_eq(_t_has(otlp_span_at(4), strlen(otlp_span_at(4)), _t_cat("\"parentSpanId\":\"", _t_sid(trace_current_or_new()))), 1,
+      "tree: ... which the child names");
+    # A caller's flags go on to the provider: 00 is a trace nobody records.
+    trace_begin_from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00");
+    span_begin(sp);
+    span_child(c1);
+    assert_streq(trace_current_or_new() + 52, "-00", "tree: a caller's flags are the child's");
+    span_end(c1, "c", SPAN_CLIENT, 1, 0);
+    _t215_off();
+    return 0;
+}
+
+fn _t2150_span_off() {
+    test_group("span_off");
+    _t215_off();
+    var req = _t2103_req(_T2103_CALLER);
+    trace_begin(req, strlen(req));
+    var own = _t2103_copy(trace_current_or_new());
+    var sp = _t_sp();
+    var c = _t_sp();
+    memset(sp, 255, SPAN_SIZE);
+    memset(c, 255, SPAN_SIZE);
+    var u0 = alloc_used();
+    assert_eq(span_begin(sp), 0, "off: no span opens");
+    assert_eq(span_child(c), 0, "off: nor a child");
+    assert_streq(trace_current_or_new(), own, "off: a provider is sent the request's id, as through 2.14.x");
+    assert_eq(span_text(c, "a", "b"), 0, "off: an attribute goes nowhere");
+    var rt = route_new(PROV_OLLAMA, 1, "http://localhost:11434");
+    u0 = alloc_used();
+    assert_eq(forward_span_end(c, rt, "m", 1, 0), 0, "off: a forward's end is nothing");
+    assert_eq(request_span_end(sp, "inference", rt, "m", 0, 5, FIN_STOP, 1, 0), 0, "off: nor a request's");
+    assert_streq(trace_current_or_new(), own, "off: the context is as it was");
+    assert_streq(trace_inbound(), _T2103_CALLER, "off: ... and the caller's");
+    assert_eq(alloc_used() - u0, 0, "off: nothing is kept");
+    # Turned on by a reload in the middle of a request: what was not opened is not closed.
+    _otlp_endpoint = "http://localhost:4318/v1/traces";
+    otlp_ring_init();
+    forward_span_end(c, rt, "m", 1, 0);
+    request_span_end(sp, "inference", rt, "m", 0, 5, FIN_STOP, 1, 0);
+    assert_eq(_otlp_count, 0, "off: a span that did not open is not exported");
+    # Turned off in the middle: the context comes back, and nothing is exported.
+    span_begin(sp);
+    span_child(c);
+    _otlp_endpoint = 0;
+    span_end(c, "c", SPAN_CLIENT, 1, 0);
+    assert_streq(trace_current_or_new(), own, "off: turned off meanwhile, the context still comes back");
+    assert_eq(_otlp_count, 0, "off: ... and nothing is exported");
+    _t215_off();
+    return 0;
+}
+
+fn _t2150_span_said() {
+    test_group("span_said");
+    _t215_on("http/json");
+    var rt = route_new(PROV_OLLAMA, 1, "http://localhost:11434");
+    var sp = _t_sp();
+    var c = _t_sp();
+    span_begin(sp);
+    span_child(c);
+    provider_err_set(503, "loading \"m\"", 11);
+    forward_span_end(c, rt, "ll\\u0061ma\\\"3", 0, 0);
+    span_child(c);
+    provider_err_reset();
+    forward_span_end(c, rt, "m", 0, 0);
+    span_child(c);
+    forward_span_end(c, rt, "m", 1, 0);
+    span_child(c);
+    forward_span_end(c, rt, "m", 0, "the stream was cut");
+    request_span_end(sp, "inference", rt, "m", 0, 42, FIN_LENGTH, 1, 0);
+    var s = otlp_span_at(0);
+    assert_eq(_t_has(s, strlen(s), "\"name\":\"provider.forward\",\"kind\":3,"), 1, "said: a forward is a CLIENT span");
+    assert_eq(_t_jattr(s, "provider", "\"stringValue\":\"ollama\""), 1, "said: of its provider");
+    assert_eq(_t_jattr(s, "model", "\"stringValue\":\"llama\\\"3\""), 1, "said: the model as the client meant it, escaped once");
+    assert_eq(_t_jattr(s, "attempt", "\"intValue\":\"1\""), 1, "said: the first attempt is 1");
+    assert_eq(_t_jattr(s, "http.status", "\"intValue\":\"503\""), 1, "said: the provider's status");
+    assert_eq(_t_has(s, strlen(s), "\"status\":{\"message\":\"loading \\\"m\\\"\",\"code\":2}}"), 1, "said: and its words, as the span's error");
+    s = otlp_span_at(1);
+    assert_eq(_t_jattr(s, "attempt", "\"intValue\":\"2\""), 1, "said: the next is 2");
+    assert_eq(_t_has(s, strlen(s), "http.status"), 0, "said: no status when nothing answered");
+    assert_eq(_t_has(s, strlen(s), "\"message\":\"no answer from the provider\""), 1, "said: ... which is what it says");
+    s = otlp_span_at(2);
+    assert_eq(_t_jattr(s, "attempt", "\"intValue\":\"3\""), 1, "said: and 3");
+    assert_eq(_t_has(s, strlen(s), "\"status\":{\"code\":1}}"), 1, "said: an attempt that was answered is OK, with no message");
+    s = otlp_span_at(3);
+    assert_eq(_t_has(s, strlen(s), "\"status\":{\"message\":\"the stream was cut\",\"code\":2}}"), 1, "said: a reason that is given wins");
+    s = otlp_span_at(4);
+    assert_eq(_t_jattr(s, "tokens", "\"intValue\":\"42\""), 1, "said: the request's tokens");
+    assert_eq(_t_jattr(s, "finish_reason", "\"stringValue\":\"length\""), 1, "said: and its finish reason");
+    assert_eq(_t_has(s, strlen(s), "\"key\":\"latency_ms\""), 1, "said: and how long it took");
+    assert_eq(_t_has(s, strlen(s), "\"key\":\"cache\""), 0, "said: an answer from a provider says nothing of the cache");
+    # The next request counts its attempts from 1.
+    span_begin(sp);
+    span_child(c);
+    forward_span_end(c, rt, "m", 1, 0);
+    s = otlp_span_at(5);
+    assert_eq(_t_jattr(s, "attempt", "\"intValue\":\"1\""), 1, "said: the next request's first attempt is 1 again");
+    # From the cache: no provider, no tokens, no finish.
+    request_span_end(sp, "inference", 0, "m", "semantic", 0 - 1, FIN_NONE, 1, 0);
+    s = otlp_span_at(6);
+    assert_eq(_t_jattr(s, "cache", "\"stringValue\":\"semantic\""), 1, "said: an answer from the cache says so");
+    assert_eq(_t_jattr(s, "model", "\"stringValue\":\"m\""), 1, "said: ... with its model");
+    assert_eq(_t_has(s, strlen(s), "\"provider\""), 0, "said: ... and names no provider");
+    assert_eq(_t_has(s, strlen(s), "\"tokens\""), 0, "said: ... nor tokens that were not counted");
+    assert_eq(_t_has(s, strlen(s), "finish_reason"), 0, "said: ... nor a finish reason");
+    # A record is full at SPAN_ATTR_MAX, and what does not fit is left out.
+    span_begin(sp);
+    var i = 0;
+    while (i < SPAN_ATTR_MAX) { assert_eq(span_bool(sp, "b", i & 1), 1, "said: room for an attribute"); i = i + 1; }
+    assert_eq(span_int(sp, "over", 1), 0, "said: and none for one more");
+    span_end(sp, "full", SPAN_INTERNAL, 1, 0);
+    s = otlp_span_at(7);
+    assert_eq(_t_count(s, "\"boolValue\":true"), SPAN_ATTR_MAX / 2, "said: a bool is true");
+    assert_eq(_t_count(s, "\"boolValue\":false"), SPAN_ATTR_MAX / 2, "said: ... or false, not a text");
+    assert_eq(_t_has(s, strlen(s), "over"), 0, "said: the one more is not there");
+    _t215_off();
+    return 0;
+}
+
+fn _t2150_stream_span() {
+    test_group("stream_span");
+    _t215_on("http/json");
+    var rt = route_new(PROV_OPENAI, 1, "https://api.example");
+    var oc = outcome_new();
+    var c = _t_sp();
+    var sp = _t_sp();
+    span_begin(sp);
+    # {how it ended, its finish, why, what the span says}
+    var ends: i64[20];
+    ends[0] = STREAM_WHOLE; ends[1] = FIN_STOP;  ends[2] = 0;      ends[3] = "\"status\":{\"code\":1}}";
+    ends[4] = STREAM_NONE;  ends[5] = FIN_NONE;  ends[6] = 0;      ends[7] = "\"message\":\"no stream: the provider refused, or did not answer\"";
+    ends[8] = STREAM_CUT;   ends[9] = FIN_NONE;  ends[10] = 0;     ends[11] = "\"message\":\"the stream was cut before the answer ended\"";
+    ends[12] = STREAM_LEFT; ends[13] = FIN_NONE; ends[14] = 0;     ends[15] = "\"message\":\"the client left\"";
+    ends[16] = STREAM_WHOLE; ends[17] = FIN_ERROR; ends[18] = "out of memory"; ends[19] = "\"message\":\"out of memory\"";
+    var i = 0;
+    while (i < 5) {
+        outcome_reset(oc);
+        store64(oc + OC_FINISH, ends[i * 4 + 1]);
+        store64(oc + OC_WHY, ends[i * 4 + 2]);
+        span_child(c);
+        stream_span_end(c, rt, "m", oc, ends[i * 4]);
+        var s = otlp_span_at(i);
+        assert_eq(_t_has(s, strlen(s), ends[i * 4 + 3]), 1, _t_cat("stream: ", ends[i * 4 + 3]));
+        i = i + 1;
+    }
+    outcome_reset(oc);
+    assert_eq(outcome_why(oc), 0, "stream: the next stream's record has no reason in it");
+    _t215_off();
+    return 0;
+}
+
+# A field of a protobuf message: the nth of number `want` in p[0..n). Its value goes to out, and a length to out + 8; the
+# answer is its wire type, -1 when there is none, and -2 when the bytes are no message.
+fn _t_pb(p, n, want, nth, out) {
+    var pos = 0;
+    while (pos < n) {
+        var f = 0;
+        var w = 0;
+        var x = 0;
+        var xl = 0;
+        pos = pb_read_tag(p, pos, n, &f, &w);
+        if (pos < 0) { return 0 - 2; }
+        if (w == PB_WIRE_VARINT) { pos = pb_read_varint(p, pos, n, &x); }
+        elif (w == PB_WIRE_I64) { pos = pb_read_fixed(p, pos, n, 8, &x); }
+        elif (w == PB_WIRE_LEN) { pos = pb_read_bytes(p, pos, n, &x, &xl); }
+        else { return 0 - 2; }
+        if (pos < 0) { return 0 - 2; }
+        if (f == want) {
+            if (nth == 0) {
+                store64(out, x);
+                store64(out + 8, xl);
+                return w;
+            }
+            nth = nth - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+# A text field of a message is `want`.
+fn _t_pb_is(p, n, field, want) {
+    var o[16];
+    if (_t_pb(p, n, field, 0, &o) != PB_WIRE_LEN) { return 0; }
+    if (load64(&o + 8) != strlen(want)) { return 0; }
+    return memeq(load64(&o), want, strlen(want));
+}
+
+fn _t_pb_num(p, n, field) {
+    var o[16];
+    if (_t_pb(p, n, field, 0, &o) < 0) { return 0 - 1; }
+    return load64(&o);
+}
+
+# A Span's attribute `key`: the AnyValue's bytes in out, and 1; 0 when it has none.
+fn _t_pb_attr(p, n, key, out) {
+    var i = 0;
+    var kv[16];
+    while (_t_pb(p, n, 9, i, &kv) == PB_WIRE_LEN) {
+        if (_t_pb_is(load64(&kv), load64(&kv + 8), 1, key) == 1) {
+            return _t_pb(load64(&kv), load64(&kv + 8), 2, 0, out) == PB_WIRE_LEN;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# An id field's bytes are what the hex digits at `hex` stand for.
+fn _t_pb_id(p, n, field, hex, digits) {
+    var o[16];
+    if (_t_pb(p, n, field, 0, &o) != PB_WIRE_LEN) { return 0; }
+    if (load64(&o + 8) * 2 != digits) { return 0; }
+    var h = "0123456789abcdef";
+    var i = 0;
+    while (i < digits) {
+        var b = load8(load64(&o) + i / 2) & 255;
+        if (load8(h + (b >> 4)) != load8(hex + i)) { return 0; }
+        if (load8(h + (b & 15)) != load8(hex + i + 1)) { return 0; }
+        i = i + 2;
+    }
+    return 1;
+}
+
+fn _t2150_span_protobuf() {
+    test_group("span_protobuf");
+    _t215_on("http/protobuf");
+    var saved = _otlp_service;
+    var rt = route_new(PROV_OPENAI, 1, "https://api.example");
+    trace_begin_from(_T2103_CALLER);
+    var own = _t2103_copy(trace_current_or_new());
+    var sp = _t_sp();
+    var c = _t_sp();
+    span_begin(sp);
+    store64(sp + SPAN_T0, load64(sp + SPAN_T0) - 300000000);
+    span_child(c);
+    var one = _t2103_copy(trace_current_or_new());
+    provider_err_set(429, "slow down", 9);
+    forward_span_end(c, rt, "gpt-x", 0, 0);
+    span_bool(sp, "stream", 1);
+    span_bool(sp, "no", 0);
+    span_int(sp, "neg", 0 - 5);
+    # Its texts are longer than a one-byte length can say.
+    var long = alloc(301);
+    memset(long, 'x', 300);
+    store8(long + 300, 0);
+    request_span_end(sp, "inference", rt, long, 0, 70000, FIN_STOP, 1, 0);
+    var slot = alloc(24);
+    memset(slot, 0, 24);
+    var names: i64[3];
+    names[0] = "hoosh";
+    names[1] = long;
+    names[2] = "";
+    var k = 0;
+    while (k < 3) {
+        _otlp_service = names[k];
+        var doc = _otlp_batch_into(slot, 2);
+        var n = load64(slot + 16);
+        var o[16];
+        # ExportTraceServiceRequest: one ResourceSpans, and it is all of the document.
+        assert_eq(_t_pb(doc, n, 1, 0, &o), PB_WIRE_LEN, "pb: resource_spans");
+        var rs = load64(&o);
+        var rsn = load64(&o + 8);
+        assert_eq(rs + rsn == doc + n && _t_pb(doc, n, 1, 1, &o) == 0 - 1, 1, "pb: ... one, which ends where the document does");
+        assert_eq(_t_pb(rs, rsn, 1, 0, &o), PB_WIRE_LEN, "pb: its resource");
+        assert_eq(_t_pb(load64(&o), load64(&o + 8), 1, 0, &o), PB_WIRE_LEN, "pb: ... has an attribute");
+        assert_eq(_t_pb_is(load64(&o), load64(&o + 8), 1, "service.name"), 1, "pb: ... service.name");
+        assert_eq(_t_pb(load64(&o), load64(&o + 8), 2, 0, &o), PB_WIRE_LEN, "pb: ... with a value");
+        assert_eq(_t_pb_is(load64(&o), load64(&o + 8), 1, names[k]), 1, "pb: ... the service's name, however long");
+        assert_eq(_t_pb(rs, rsn, 2, 0, &o), PB_WIRE_LEN, "pb: scope_spans");
+        var ss = load64(&o);
+        var ssn = load64(&o + 8);
+        assert_eq(ss + ssn, rs + rsn, "pb: ... to the end");
+        assert_eq(_t_pb(ss, ssn, 1, 0, &o), PB_WIRE_LEN, "pb: its scope");
+        assert_eq(_t_pb_is(load64(&o), load64(&o + 8), 1, "hoosh"), 1, "pb: ... is hoosh");
+        assert_eq(_t_pb(ss, ssn, 2, 2, &o), 0 - 1, "pb: two spans, and no third");
+        assert_eq(_t_pb(ss, ssn, 2, 0, &o), PB_WIRE_LEN, "pb: the forward's span");
+        var f = load64(&o);
+        var fnn = load64(&o + 8);
+        assert_eq(_t_pb_id(f, fnn, 1, one + 3, 32), 1, "pb: trace_id is its 16 bytes");
+        assert_eq(_t_pb_id(f, fnn, 2, one + 36, 16), 1, "pb: span_id its 8");
+        assert_eq(_t_pb_id(f, fnn, 4, own + 36, 16), 1, "pb: and parent_span_id the request's");
+        assert_eq(_t_pb_is(f, fnn, 5, "provider.forward"), 1, "pb: name");
+        assert_eq(_t_pb_num(f, fnn, 6), SPAN_CLIENT, "pb: kind");
+        assert_eq(_t_pb(f, fnn, 15, 0, &o), PB_WIRE_LEN, "pb: status");
+        assert_eq(_t_pb_is(load64(&o), load64(&o + 8), 2, "slow down"), 1, "pb: ... the provider's words");
+        assert_eq(_t_pb_num(load64(&o), load64(&o + 8), 3), 2, "pb: ... is ERROR");
+        assert_eq(_t_pb_attr(f, fnn, "http.status", &o) == 1 && _t_pb_num(load64(&o), load64(&o + 8), 3) == 429, 1, "pb: an int attribute");
+        assert_eq(_t_pb(ss, ssn, 2, 1, &o), PB_WIRE_LEN, "pb: the request's span");
+        var q = load64(&o);
+        var qn = load64(&o + 8);
+        assert_eq(_t_pb_id(q, qn, 2, own + 36, 16) == 1 && _t_pb_id(q, qn, 4, "00f067aa0ba902b7", 16) == 1, 1, "pb: under the caller's");
+        assert_eq(_t_pb_num(q, qn, 6), SPAN_SERVER, "pb: a SERVER span");
+        var took = _t_pb_num(q, qn, 8) - _t_pb_num(q, qn, 7);
+        assert_eq(took >= 300000000 && took < 20000000000, 1, "pb: it ends as long after its start as it took");
+        assert_eq(_t_pb_num(q, qn, 7) > 1700000000000000000, 1, "pb: its start is the wall clock's, in ns");
+        assert_eq(_t_pb(q, qn, 7, 0, &o), PB_WIRE_I64, "pb: ... as a fixed64");
+        assert_eq(_t_pb_attr(q, qn, "model", &o) == 1 && _t_pb_is(load64(&o), load64(&o + 8), 1, long) == 1, 1, "pb: a text of 300 bytes");
+        assert_eq(_t_pb_attr(q, qn, "tokens", &o) == 1 && _t_pb_num(load64(&o), load64(&o + 8), 3) == 70000, 1, "pb: an int of three bytes");
+        assert_eq(_t_pb_attr(q, qn, "neg", &o) == 1 && _t_pb_num(load64(&o), load64(&o + 8), 3) == 0 - 5, 1, "pb: a negative one, of ten");
+        assert_eq(_t_pb_attr(q, qn, "stream", &o) == 1 && _t_pb_num(load64(&o), load64(&o + 8), 2) == 1, 1, "pb: a bool that is true");
+        assert_eq(_t_pb_attr(q, qn, "no", &o) == 1 && _t_pb_num(load64(&o), load64(&o + 8), 2) == 0, 1, "pb: ... and one that is false, and is there");
+        assert_eq(_t_pb(q, qn, 15, 0, &o) == PB_WIRE_LEN && _t_pb(load64(&o), load64(&o + 8), 2, 0, &o) == 0 - 1, 1, "pb: OK has no message");
+        k = k + 1;
+    }
+    _otlp_service = saved;
+    # A root has no parent_span_id, not one of zeros.
+    trace_begin_from(0);
+    span_begin(sp);
+    span_end(sp, "r", SPAN_SERVER, 1, 0);
+    var rslot = _otlp_spans + 2 * OTLP_SLOT;
+    var ro[16];
+    assert_eq(_t_pb(load64(rslot), load64(rslot + 16), 2, 0, &ro), PB_WIRE_LEN, "pb: a slot has the field as it will be sent");
+    assert_eq(_t_pb(load64(&ro), load64(&ro + 8), 4, 0, &ro), 0 - 1, "pb: a root has no parent_span_id");
+    # The lengths go before what they are of, so they are worked out: at each size of a length.
+    var sizes: i64[6];
+    sizes[0] = 1; sizes[1] = 127; sizes[2] = 128; sizes[3] = 16383; sizes[4] = 16384; sizes[5] = 2097152;
+    var want: i64[6];
+    want[0] = 1; want[1] = 1; want[2] = 2; want[3] = 2; want[4] = 3; want[5] = 4;
+    k = 0;
+    while (k < 6) { assert_eq(_pb_varint_len(sizes[k]), want[k], "pb: a length's own length"); k = k + 1; }
+    _t215_off();
+    return 0;
+}
+
+fn _t2150_otlp_text() {
+    test_group("otlp_text");
+    req_arena_begin();
+    var a = req_arena();
+    var plain = "llama3";
+    assert_eq(_otlp_text(a, plain), plain, "text: ASCII is itself, not a copy");
+    assert_streq(_otlp_text(a, "caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80"), "caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80", "text: UTF-8 is as it was");
+    assert_streq(_otlp_text(a, "caf\xe9"), "caf?", "text: Latin-1 is not");
+    assert_streq(_otlp_text(a, "\xc3\xa9\xe4\xb8"), "\xc3\xa9??", "text: nor a character cut short");
+    assert_streq(_otlp_text(a, "a\xc0\xafz"), "a??z", "text: nor an overlong one");
+    assert_streq(_otlp_text(a, ""), "", "text: nothing is nothing");
+    # What a collector is sent, in both: one bad byte would have it refuse everybody's spans.
+    var rt = route_new(PROV_OPENAI, 1, "https://api.example");
+    var sp = _t_sp();
+    _t215_on("http/json");
+    span_begin(sp);
+    request_span_end(sp, "inference", rt, "caf\xe9", 0, 1, FIN_STOP, 0, "caf\xe9 is closed");
+    var s = otlp_span_at(0);
+    assert_eq(_t_jattr(s, "model", "\"stringValue\":\"caf?\""), 1, "text: a model's name in JSON");
+    assert_eq(_t_has(s, strlen(s), "\"message\":\"caf? is closed\""), 1, "text: and the reason");
+    _t215_on("http/protobuf");
+    span_begin(sp);
+    request_span_end(sp, "inference", rt, "caf\xe9", 0, 1, FIN_STOP, 0, "caf\xe9 is closed");
+    var n = load64(_otlp_spans + 16);
+    assert_eq(_t_count_n(load64(_otlp_spans), n, "caf?"), 2, "text: and both in protobuf");
+    _t215_off();
+    return 0;
+}
+
+fn _t2150_otlp_protocol() {
+    test_group("otlp_protocol");
+    _t215_on("http/json");
+    var sp = _t_sp();
+    span_begin(sp);
+    span_end(sp, "a", SPAN_SERVER, 1, 0);
+    assert_eq(otlp_set_protocol("http/json") == 1 && _otlp_count == 1, 1, "protocol: the same again keeps the spans that wait");
+    assert_eq(otlp_set_protocol("grpc"), 0, "protocol: grpc is not one hoosh has");
+    assert_eq(otlp_set_protocol("protobuf"), 0, "protocol: nor a name OpenTelemetry does not use");
+    assert_eq(otlp_set_protocol(""), 0, "protocol: nor nothing");
+    assert_eq(_otlp_pb == 0 && _otlp_count == 1, 1, "protocol: ... and nothing changes");
+    assert_eq(otlp_set_protocol("http/protobuf") == 1 && _otlp_pb == 1, 1, "protocol: http/protobuf");
+    assert_eq(_otlp_count, 0, "protocol: a batch is of one kind, so those that waited are dropped");
+    span_begin(sp);
+    span_end(sp, "b", SPAN_SERVER, 1, 0);
+    var slot = alloc(24);
+    memset(slot, 0, 24);
+    var doc = _otlp_batch_into(slot, _otlp_count);
+    var o[16];
+    assert_eq(_t_pb(doc, load64(slot + 16), 1, 0, &o), PB_WIRE_LEN, "protocol: the next batch has no JSON in it");
+    assert_eq(_t_count_n(doc, load64(slot + 16), "{"), 0, "protocol: ... at all");
+    otlp_set_protocol("http/json");
+    span_begin(sp);
+    span_end(sp, "c", SPAN_SERVER, 1, 0);
+    doc = _otlp_batch_into(slot, _otlp_count);
+    assert_eq(load8(doc) == '{' && _t_count(doc, "\"spanId\"") == 1, 1, "protocol: and back, JSON alone");
+    _t215_off();
+    return 0;
+}
+
+# The spans of a real retry_forward, against a loopback provider.
+fn _t2150_retry_spans() {
+    test_group("retry_spans");
+    _t215_on("http/json");
+    HTTP_IO_TIMEOUT_S = 5;
+    var pp = alloc(8);
+    var lfd = _t_listen(pp);
+    var port = load64(pp);
+    var saved = _router;
+    var routes = alloc(8);
+    store64(routes, route_new(PROV_OLLAMA, 1, _t_base_url(port)));
+    _router = router_new(routes, 1, STRAT_PRIORITY);
+    trace_begin_from(_T2103_CALLER);
+    var own = _t2103_copy(trace_current_or_new());
+    var sp = _t_sp();
+    span_begin(sp);
+    assert_eq(_t_retry_run(lfd, port, "HTTP/1.0 500 Internal Server Error\r\n\r\n{\"error\":\"boom\"}", 2), 0, "retries: a 5xx fails in the end");
+    assert_eq(_otlp_count, 5, "retries: three attempts and the two waits between them");
+    var i = 0;
+    while (i < 5) {
+        var s = otlp_span_at(i);
+        assert_eq(_t_jid(s, "parentSpanId", _t_sid(own)), 1, "retries: each is the request's child");
+        if ((i & 1) == 0) {
+            assert_eq(_t_has(s, strlen(s), "\"name\":\"provider.forward\""), 1, "retries: an attempt");
+            var no = str_builder_new();
+            str_builder_add_cstr(no, "\"intValue\":\"");
+            str_builder_add_int(no, i / 2 + 1);
+            str_builder_add_cstr(no, "\"");
+            assert_eq(_t_jattr(s, "attempt", sb_cstr(no)), 1, "retries: ... by its number");
+            assert_eq(_t_jattr(s, "http.status", "\"intValue\":\"500\"") == 1 && _t_has(s, strlen(s), "\"message\":\"boom\"") == 1, 1,
+              "retries: ... with what the provider said");
+        } else {
+            assert_eq(_t_has(s, strlen(s), "\"name\":\"retry.wait\",\"kind\":1,"), 1, "retries: a wait");
+            assert_eq(_t_has(s, strlen(s), "\"key\":\"delay_ms\""), 1, "retries: ... of so long");
+        }
+        i = i + 1;
+    }
+    assert_streq(trace_current_or_new(), own, "retries: the request has its context back");
+    # A refusal that is final is one attempt, and one that is answered is OK.
+    _t_retry_run(lfd, port, "HTTP/1.0 400 Bad Request\r\n\r\n{\"error\":\"bad\"}", 2);
+    assert_eq(_otlp_count, 6, "retries: a 4xx is asked once");
+    _t_retry_run(lfd, port, "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"done\":true}", 2);
+    var ok = otlp_span_at(6);
+    assert_eq(_otlp_count == 7 && _t_has(ok, strlen(ok), "\"status\":{\"code\":1}}") == 1, 1, "retries: an answer is OK");
+    # A stream's attempt that is answered stays open for the stream.
+    var th = _t_ms_start(lfd, "HTTP/1.0 200 OK\r\n\r\n");
+    var rt = route_new(PROV_OLLAMA, 1, _t_base_url(port));
+    var msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var f = _t_sp();
+    var fd = retry_forward_stream(retry_config_new_x(2, 1, 4, 0), rt, "m", msgs, strlen(msgs), 0, 0, 0, f);
+    _t_ms_stop_wait(th, port);
+    sys_close(fd);
+    assert_eq(fd >= 0 && _otlp_count == 7 && load64(f + SPAN_OPEN) == 1, 1, "retries: a stream's span is open while it is read");
+    assert_eq(streq(trace_current_or_new(), own), 0, "retries: ... and is the context");
+    var oc = outcome_new();
+    store64(oc + OC_FINISH, FIN_STOP);
+    stream_span_end(f, rt, "m", oc, STREAM_WHOLE);
+    assert_eq(_otlp_count == 8 && streq(trace_current_or_new(), own) == 1, 1, "retries: ... until it ends");
+    th = _t_ms_start(lfd, "HTTP/1.0 503 Service Unavailable\r\n\r\n{}");
+    fd = retry_forward_stream(retry_config_new_x(1, 1, 4, 0), rt, "m", msgs, strlen(msgs), 0, 0, 0, f);
+    _t_ms_stop_wait(th, port);
+    assert_eq(fd == 0 - 1 && _otlp_count == 11 && load64(f + SPAN_OPEN) == 0, 1, "retries: a stream that is refused twice: two attempts and a wait");
+    assert_streq(trace_current_or_new(), own, "retries: ... and nothing is left open");
+    sys_close(lfd);
+    _router = saved;
+    _t215_off();
+    return 0;
+}
+
+# ── 2.15.0 ends ──
+
 fn main() {
     alloc_init();
     signal_ignore(13);         # as cmd_serve does: a client that has gone is a failed write, not the end of the process
@@ -10217,42 +10780,44 @@ fn main() {
     var ohost = "http://collector:4317";
     assert_streq(_otlp_path(ohost), "/v1/traces", "otlp: default path when none in URL");
     var osb = str_builder_new();
-    _otlp_attr_int(osb, "latency_ms", 50);
+    _otlp_attr_json(osb, "latency_ms", SPAN_INT, 50);
     var oattr = str_data(str_builder_build(osb));
     assert_streq(oattr, "{\"key\":\"latency_ms\",\"value\":{\"intValue\":\"50\"}}", "otlp: int attr is a JSON string value");
     # 2.9.14: OTLP endpoint scheme detection runs on the real _otlp_is_https (otlp_spans group).
 
     # ── 2.9.14: otlp.cyr for real — the span ring and the batch document ──
     test_group("otlp_spans");
+    var os_rt = route_new(PROV_OLLAMA, 1, "http://localhost:11434");
+    var os_vllm = route_new(PROV_VLLM, 1, "http://localhost:8000");
     # Disabled (no endpoint, the default): enqueueing is a no-op.
-    assert_eq(otlp_enqueue_inference_span("ollama", "llama3", 10, 5, 1), 0, "otlp: disabled, a no-op");
+    assert_eq(_t_span(os_rt, "llama3", 10, 5, 1), 0, "otlp: disabled, a no-op");
     assert_eq(_otlp_count, 0, "otlp: disabled, nothing enqueued");
-    assert_eq(_otlp_is_https(), 0, "otlp: no endpoint is not https");
+    assert_eq(_otlp_is_https(_otlp_endpoint), 0, "otlp: no endpoint is not https");
     # The ring as otlp_init sets it up, without its exporter thread (which would POST to a collector).
     _otlp_endpoint = "http://localhost:4318/v1/traces";
-    assert_eq(_otlp_is_https(), 0, "otlp: an http endpoint is posted directly");
+    assert_eq(_otlp_is_https(_otlp_endpoint), 0, "otlp: an http endpoint is posted directly");
     otlp_ring_init();
     var os_i = 0;
     trace_set("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
-    otlp_enqueue_inference_span("ollama", "m\"x", 250, 42, 1);
-    otlp_enqueue_inference_span("vllm", "llama3", 0, 0, 0);
+    _t_span(os_rt, "m\\\"x", 250, 42, 1);
+    _t_span(os_vllm, "llama3", 0, 0, 0);
     assert_eq(_otlp_count, 2, "otlp: two spans in the ring");
     var os1 = otlp_span_at(0);
     var os2 = otlp_span_at(1);
     var os1l = strlen(os1);
     assert_eq(memeq(os1, "{\"traceId\":\"0af7651916cd43dd8448eb211c80319c\",\"spanId\":\"b7ad6b7169203331\",", 74), 1,
       "otlp: trace and span ids from the current traceparent");
-    assert_eq(_t_has(os1, os1l, "\"name\":\"inference\",\"kind\":3,"), 1, "otlp: an inference span, kind CLIENT");
+    assert_eq(_t_has(os1, os1l, "\"name\":\"inference\",\"kind\":2,"), 1, "otlp: an inference span, kind SERVER (CLIENT through 2.14.x)");
     assert_eq(_t_has(os1, os1l, "{\"key\":\"provider\",\"value\":{\"stringValue\":\"ollama\"}}"), 1, "otlp: provider");
     assert_eq(_t_has(os1, os1l, "{\"key\":\"model\",\"value\":{\"stringValue\":\"m\\\"x\"}}"), 1,
       "otlp: model escaped");
-    assert_eq(_t_has(os1, os1l, "{\"key\":\"latency_ms\",\"value\":{\"intValue\":\"250\"}}"), 1,
-      "otlp: latency as an OTLP/JSON int string");
+    var os_ms = _t_json_qint(os1 + _t_find(os1, "latency_ms"), "intValue");
+    assert_eq(os_ms >= 250 && os_ms < 20000, 1, "otlp: latency as an OTLP/JSON int string");
     assert_eq(_t_has(os1, os1l, "{\"key\":\"tokens\",\"value\":{\"intValue\":\"42\"}}"), 1, "otlp: tokens");
     assert_eq(_t_has(os1, os1l, "\"status\":{\"code\":1}}"), 1, "otlp: ok is status 1");
-    assert_eq(_t_has(os2, strlen(os2), "\"status\":{\"code\":2}}"), 1, "otlp: a failure is status 2");
-    assert_eq(_t_json_qint(os1, "endTimeUnixNano") - _t_json_qint(os1, "startTimeUnixNano"), 250000000,
-      "otlp: the span starts latency_ms before it ends");
+    assert_eq(_t_has(os2, strlen(os2), "\"code\":2}}"), 1, "otlp: a failure is status 2");
+    var os_ns = _t_json_qint(os1, "endTimeUnixNano") - _t_json_qint(os1, "startTimeUnixNano");
+    assert_eq(os_ns / 1000000 - os_ms >= 0 && os_ns / 1000000 - os_ms < 1000, 1, "otlp: the span starts latency_ms before it ends");
     var os_dslot = alloc(24);
     memset(os_dslot, 0, 24);
     var os_doc = _otlp_batch_into(os_dslot, 2);
@@ -10265,15 +10830,15 @@ fn main() {
     var os2c = cstr_keep(os2);
     # The ring keeps the newest OTLP_RING_MAX: the head wraps.
     os_i = 0;
-    while (os_i < 300) { otlp_enqueue_inference_span("ollama", "llama3", 1, 1, 1); os_i = os_i + 1; }
-    assert_eq(_otlp_count, 302, "otlp: every span counted");
+    while (os_i < OTLP_RING_MAX + 44) { req_arena_begin(); _t_span(os_rt, "llama3", 1, 1, 1); os_i = os_i + 1; }
+    assert_eq(_otlp_count, OTLP_RING_MAX + 46, "otlp: every span counted");
     assert_eq(streq(otlp_span_at(1), os2c), 0, "otlp: the ring wrapped");
-    # 2.11.2 (ADR 013): a span is built on the stack and copied into its slot, which the ring reuses, and a batch
+    # 2.11.2 (ADR 013): a span is built in the request arena and copied into its slot, which the ring reuses, and a batch
     # is written into the exporter's one buffer. Once every slot has held a span this size, neither allocates.
     var os_u0 = alloc_used();
     os_i = 0;
-    while (os_i < 600) { otlp_enqueue_inference_span("ollama", "llama3", 1, 1, 1); os_i = os_i + 1; }
-    assert_eq(alloc_used() - os_u0, 0, "otlp: 600 spans into a warm ring take nothing from the heap");
+    while (os_i < OTLP_RING_MAX * 2) { req_arena_begin(); _t_span(os_rt, "llama3", 1, 1, 1); os_i = os_i + 1; }
+    assert_eq(alloc_used() - os_u0, 0, "otlp: two rounds of a warm ring take nothing from the heap");
     _otlp_batch_into(os_dslot, OTLP_RING_MAX);
     os_u0 = alloc_used();
     var os_full = _otlp_batch_into(os_dslot, OTLP_RING_MAX);
@@ -10281,11 +10846,11 @@ fn main() {
     assert_eq(_t_has(os_full, strlen(os_full), "]}]}]}"), 1, "otlp: ... and is a whole document");
     assert_eq(_t_count(os_full, "\"name\":\"inference\""), OTLP_RING_MAX, "otlp: ... of every span in the ring");
     _otlp_endpoint = "https://collector.example:4318/v1/traces";
-    assert_eq(_otlp_is_https(), 1, "otlp: an https endpoint goes through a pool worker");
+    assert_eq(_otlp_is_https(_otlp_endpoint), 1, "otlp: an https endpoint goes through a pool worker");
     # A reload that drops otlp_endpoint stops enqueueing, though the ring stays allocated.
     var os_cnt = _otlp_count;
     _otlp_endpoint = 0;
-    otlp_enqueue_inference_span("ollama", "llama3", 1, 1, 1);
+    _t_span(os_rt, "llama3", 1, 1, 1);
     assert_eq(_otlp_count, os_cnt, "otlp: endpoint cleared, nothing more enqueued");
     _otlp_spans = 0;
     _otlp_count = 0;
@@ -11118,7 +11683,7 @@ fn main() {
     var rfs_route = route_new(PROV_OLLAMA, 1, _t_base_url(rf_p));
     var rfs_msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
     var rf_cfg = retry_config_new_x(2, 1, 4, 0);
-    var rfs_fd = retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    var rfs_fd = retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp());
     assert_eq(rfs_fd >= 0, 1, "retry stream: a connection returns the backend fd");
     var rfs_buf = alloc(64);
     sys_read(rfs_fd, rfs_buf, 63);
@@ -11128,14 +11693,14 @@ fn main() {
     # max_retries 0 still makes the one attempt.
     rfs_th = _t_ms_start(rf_lfd, "HTTP/1.0 200 OK\r\n\r\n");
     var rf_cfg0 = retry_config_new_x(0, 1, 4, 0);
-    rfs_fd = retry_forward_stream(rf_cfg0, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    rfs_fd = retry_forward_stream(rf_cfg0, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp());
     assert_eq(rfs_fd >= 0, 1, "retry stream: max_retries 0 means one attempt, not none");
     sys_read(rfs_fd, rfs_buf, 63);
     sys_close(rfs_fd);
     _t_ms_stop_wait(rfs_th, rf_p);
     # 2.10.2: a permanent refusal ends a stream's retries, as retry_forward's above, and keeps what the provider said.
     rfs_th = _t_ms_start(rf_lfd, "HTTP/1.0 404 Not Found\r\n\r\n{\"error\":\"model 'x' not found\"}");
-    rfs_fd = retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    rfs_fd = retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp());
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(rfs_fd, 0 - 1, "retry stream: a 404 fails");
     assert_eq(_t_ms_count, 1, "retry stream: ...at once: a permanent error is not retried");
@@ -11147,12 +11712,12 @@ fn main() {
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(rfs_direct, FWD_PERMANENT, "stream: provider_forward_stream says permanent, as provider_forward does");
     rfs_th = _t_ms_start(rf_lfd, "HTTP/1.0 500 Internal Server Error\r\n\r\n{}");
-    assert_eq(retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0), 0 - 1,
+    assert_eq(retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp()), 0 - 1,
       "retry stream: a 5xx fails in the end");
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(_t_ms_count, 3, "retry stream: ...after the first attempt and max_retries (2) more");
     rfs_th = _t_ms_start(rf_lfd, "HTTP/1.0 429 Too Many Requests\r\n\r\n{}");
-    retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    retry_forward_stream(rf_cfg, rfs_route, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp());
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(_t_ms_count, 3, "retry stream: a 429 is retried too");
     _t2134_stream_refused(rf_lfd, rf_p);
@@ -11160,7 +11725,7 @@ fn main() {
     var rfs_dead = route_new(PROV_OLLAMA, 1, _t_base_url(rf_p));
     # 2.10.2: the error state is per thread, and a worker's last refusal must not answer for the next request.
     provider_err_set(404, "another client's model is not found", 35);
-    var rfs_dead_fd = retry_forward_stream(rf_cfg, rfs_dead, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    var rfs_dead_fd = retry_forward_stream(rf_cfg, rfs_dead, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0, _t_sp());
     assert_eq(rfs_dead_fd, 0 - 1, "retry stream: -1 when every attempt is refused");
     assert_eq(provider_last_error_status(), 0, "stream: a failure to connect leaves no status from an earlier request");
     assert_streq(provider_err_client_msg(), "provider backend unreachable", "stream: and is reported as what it is");
@@ -13106,6 +13671,15 @@ fn main() {
     _t2142_stream();
     _t2142_ollama_index();
     _t2142_tentib_reloaded();
+
+    _t2150_span_tree();
+    _t2150_span_off();
+    _t2150_span_said();
+    _t2150_stream_span();
+    _t2150_span_protobuf();
+    _t2150_otlp_text();
+    _t2150_otlp_protocol();
+    _t2150_retry_spans();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

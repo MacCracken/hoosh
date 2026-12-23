@@ -2,7 +2,7 @@
 
 Citations for the specifications and algorithms hoosh implements, by the module that implements them.
 
-## Trace context — `src/lib/trace.cyr`, `src/lib/otlp.cyr`
+## Trace context and spans — `src/lib/trace.cyr`, `src/lib/span.cyr`, `src/lib/otlp.cyr`
 
 - **W3C Trace Context** (Level 1), W3C Recommendation. <https://www.w3.org/TR/trace-context/>
   - §3.2, the `traceparent` header: `version-traceid-parentid-flags`, 55 characters for version `00`, its hex
@@ -13,6 +13,14 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **OpenTelemetry Protocol (OTLP)**, `opentelemetry/proto/trace/v1/trace.proto`: `Span.trace_id`, `span_id` and
   `parent_span_id`, empty for a root. The JSON mapping writes them as hex strings and 64-bit integers as decimal
   strings. <https://opentelemetry.io/docs/specs/otlp/>
+  - The protobuf form (2.15.0), field by field from opentelemetry-proto **v1.9.0**. `ExportTraceServiceRequest`: `resource_spans` 1.
+    `ResourceSpans`: `resource` 1, `scope_spans` 2. `Resource`: `attributes` 1. `ScopeSpans`: `scope` 1, `spans` 2.
+    `InstrumentationScope`: `name` 1. `Span`: `trace_id` 1, `span_id` 2, `parent_span_id` 4 (bytes), `name` 5, `kind` 6,
+    `start_time_unix_nano` 7, `end_time_unix_nano` 8 (fixed64), `attributes` 9, `status` 15. `Status`: `message` 2, `code` 3 (OK 1,
+    ERROR 2). `KeyValue`: `key` 1, `value` 2. `AnyValue`: `string_value` 1, `bool_value` 2, `int_value` 3. `SpanKind`: INTERNAL 1,
+    SERVER 2, CLIENT 3. <https://github.com/open-telemetry/opentelemetry-proto>
+  - `http/json` and `http/protobuf` are the names of `OTEL_EXPORTER_OTLP_PROTOCOL`, and `application/x-protobuf` the second's content type.
+    <https://opentelemetry.io/docs/specs/otel/protocol/exporter/>
 
 ## Ids — `src/lib/trace.cyr` (`_trace_mix`, `_trace_id64`)
 

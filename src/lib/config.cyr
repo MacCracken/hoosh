@@ -163,16 +163,28 @@ fn load_config(path) {
         }
     }
 
-    # Parse [telemetry] section — OpenTelemetry OTLP/HTTP+JSON export (off by
+    # Parse [telemetry] section — OpenTelemetry OTLP/HTTP export (off by
     # default; enabled when otlp_endpoint is set).
+    # 2.15.0: each is read again by a reload, and is as at a start when it is not there. Through 2.14.x a reload without
+    # otlp_endpoint went on exporting to the old one.
+    var to = 0;
+    var service = "hoosh";
+    var form = "http/json";
     var tel_secs = bayan_toml_get_sections_by_cstr(sections, "telemetry");
     if (vec_len(tel_secs) > 0) {
         var tp = toml_section_pairs(vec_get(tel_secs, 0));
         var ep_str = bayan_toml_get_by_cstr(tp, "otlp_endpoint");
-        if (ep_str != 0) { _otlp_endpoint = to_cstr(ep_str); }
+        if (ep_str != 0) { to = to_cstr(ep_str); }
         var svc_str = bayan_toml_get_by_cstr(tp, "service_name");
-        if (svc_str != 0) { _otlp_service = to_cstr(svc_str); }
+        if (svc_str != 0) { service = _otlp_text(default_alloc(), to_cstr(svc_str)); }
+        var form_str = bayan_toml_get_by_cstr(tp, "otlp_protocol");       # 2.15.0: or "http/protobuf"
+        if (form_str != 0) { form = to_cstr(form_str); }
     }
+    if (otlp_set_protocol(form) == 0) {
+        hlog_warn("telemetry: otlp_protocol is neither http/json nor http/protobuf, and is ignored");
+    }
+    _otlp_service = service;
+    _otlp_endpoint = to;
 
     # Parse [dlp] section — Data Loss Prevention scanner (off by default).
     var dlp_secs = bayan_toml_get_sections_by_cstr(sections, "dlp");
