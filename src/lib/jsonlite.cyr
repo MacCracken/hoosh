@@ -382,6 +382,13 @@ fn _json_value_end(p, len, i) {
     return i;
 }
 
+# The index of the array's value after the one at p[i], or of what is there instead of one (2.14.1: from gemini.cyr).
+fn _json_next(p, len, i) {
+    i = _json_ws(p, len, _json_value_end(p, len, i));
+    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
+    return i;
+}
+
 # The value of the object's own `name`, where the object opens at p[i]; -1 when it has none or p[i] opens no object.
 fn _json_own_value(p, len, i, name, namelen) {
     if (i < 0 || i >= len || load8(p + i) != 123) { return 0 - 1; }

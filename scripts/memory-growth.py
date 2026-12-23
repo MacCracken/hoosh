@@ -41,12 +41,18 @@ system message, and the fake says some of the prompt came from it.
 2.12.2: --speech sends POST /v1/audio/speech to a `type = "svara"` route instead of chats, each input --input-bytes
 long (default 60) and different from the last, so shabda converts and svara renders every one (ADR 016).
 
+2.14.1: --responses N sends each chat with a tool and an earlier call of it, to an `openai` route with
+`responses = true`; the fake answers on /v1/responses with N bytes of sealed reasoning and another call, whose 1000 bytes
+of arguments come in one piece. 1100 go first, so that hoosh's memory of calls (1024 of them) is full. Use it with
+--cache-max. --tool-args N has the fake of --provider anthropic stream a call with N bytes of arguments in one piece.
+
 Usage: scripts/memory-growth.py [build/hoosh] [requests]   (defaults: build/hoosh, 3000)
        scripts/memory-growth.py build/hoosh-probe 500 --stream-only --chunks 100
        scripts/memory-growth.py build/hoosh 3000 --get /v1/models/catalog --tags 200 --shape claude
        scripts/memory-growth.py build/hoosh-probe 2000 --cache-max 100
        scripts/memory-growth.py build/hoosh-probe 2000 --hits
        scripts/memory-growth.py build/hoosh-probe 500 --speech --input-bytes 400
+       scripts/memory-growth.py build/hoosh-probe 2000 --responses 6000 --cache-max 100
 """
 import argparse
 import http.server
@@ -79,6 +85,9 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
     tags = 1
     chunks = 1      # 2.10.3: NDJSON lines in a streamed reply, one token each (--chunks)
     provider = "ollama"   # 2.11.2: the shape a chat is answered in (--provider)
+    sealed = 0            # 2.14.1: bytes of reasoning in a /v1/responses reply (--responses)
+    calls = 0
+    tool_args = 0         # 2.14.1: bytes of arguments in one piece of a streamed Anthropic call (--tool-args)
 
     def log_message(self, *args):
         pass
@@ -118,6 +127,14 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/v1/traces"):
             self._send({})
             return
+        if self.provider == "anthropic" and req.get("stream") and self.tool_args:
+            self._events([{"type": "message_start", "message": {"usage": {"input_tokens": 42, "output_tokens": 1}}},
+                          {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}},
+                          {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"a": "x" * self.tool_args})}},
+                          {"type": "content_block_stop", "index": 0},
+                          {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 17}},
+                          {"type": "message_stop"}])
+            return
         if self.provider == "anthropic" and req.get("stream"):
             text = [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"tok{i} "}} for i in range(self.chunks)]
             self._events([{"type": "message_start", "message": {"usage": {"input_tokens": 42, "output_tokens": 1}}}, *text,
@@ -140,6 +157,28 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             self._send({"candidates": [{"content": {"role": "model", "parts": [{"text": reply}]},
                                         "finishReason": "STOP"}],
                         "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 17}})
+            return
+        if self.path == "/v1/responses":
+            FakeOllama.calls += 1
+            n = FakeOllama.calls
+            out = [{"id": f"rs_{n}", "type": "reasoning", "summary": [], "encrypted_content": "Ab_-" * (self.sealed // 4)},
+                   {"id": f"msg_{n}", "type": "message", "role": "assistant", "phase": "commentary",
+                    "content": [{"type": "output_text", "text": reply, "annotations": []}]},
+                   {"id": f"fc_{n}", "type": "function_call", "call_id": f"call_{n}", "name": "f", "arguments": json.dumps({"a": "x" * 1000})}]
+            doc = {"id": f"resp_{n}", "object": "response", "status": "completed", "error": None, "output": out,
+                   "usage": {"input_tokens": 42, "output_tokens": 17}}
+            if not req.get("stream"):
+                self._send(doc)
+                return
+            evs = []
+            for i, it in enumerate(out):
+                evs.append({"type": "response.output_item.added", "output_index": i, "item": {**it, **({"arguments": ""} if i == 2 else {})}})
+                if i == 1:
+                    evs += [{"type": "response.output_text.delta", "output_index": i, "delta": w + " "} for w in reply.split()]
+                if i == 2:
+                    evs.append({"type": "response.function_call_arguments.delta", "output_index": i, "delta": it["arguments"]})
+                evs.append({"type": "response.output_item.done", "output_index": i, "item": it})
+            self._events([*evs, {"type": "response.completed", "response": doc}])
             return
         if self.provider == "openai":
             if req.get("stream"):
@@ -218,10 +257,10 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
     probe.server_close()
     kind, pattern = ("anthropic", "claude-*") if shape == "claude" else ("ollama", "llama*")
     if FakeOllama.provider != "ollama":
-        kind, pattern = FakeOllama.provider, "llama*"
+        kind, pattern = FakeOllama.provider, "gpt-*" if FakeOllama.sealed else "llama*"
     cfg = (f'[server]\nbind = "127.0.0.1"\nport = {port}\nhealth_check_interval_secs = 0\n\n'
            f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{backend.server_address[1]}"\n'
-           f'priority = 1\nmodels = ["{pattern}"]\n')
+           f'priority = 1\nmodels = ["{pattern}"]\n' + ('responses = true\n' if FakeOllama.sealed else ""))
     if cache_max > 0:
         cfg += f'\n[cache]\nmax_entries = {cache_max}\n'
     if audit > 0:
@@ -250,6 +289,13 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 body = {"model": "llama3", "messages": [{"role": "user", "content": text}]}
                 if stream:
                     body["stream"] = True
+                if FakeOllama.sealed:            # the last reply's call comes back without its reasoning, which hoosh has
+                    cid = f"call_{max(FakeOllama.calls, 1)}"
+                    body["model"] = "gpt-6-luna"
+                    body["tools"] = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+                    body["messages"] += [{"role": "assistant", "content": None, "tool_calls": [
+                        {"id": cid, "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": cid, "content": "z"}]
                 if prompt_cache:
                     body["cache_control"] = {"type": "ephemeral"}
                     body["messages"].insert(0, {"role": "system", "content": "be brief"})
@@ -317,6 +363,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 what = f"speech ({speech}-byte input)"
             if FakeOllama.provider != "ollama":
                 what = f"{FakeOllama.provider} {what}"
+            if FakeOllama.sealed:
+                what = f"{what} (/v1/responses, {FakeOllama.sealed} bytes sealed)"
             if cache_max > 0:
                 what += f" (cache max {cache_max})"
             if audit > 0:
@@ -354,7 +402,12 @@ if __name__ == "__main__":
     ap.add_argument("--prompt-cache", action="store_true", help="ask for the provider's prompt cache (2.13.0)")
     ap.add_argument("--speech", action="store_true", help="POST /v1/audio/speech to a svara route (2.12.2)")
     ap.add_argument("--input-bytes", type=int, default=60, help="the length of each --speech input")
+    ap.add_argument("--responses", type=int, default=0, help="tool calls on /v1/responses, with this much reasoning (2.14.1)")
+    ap.add_argument("--tool-args", type=int, default=0, help="stream a call with this many bytes of arguments (2.14.1)")
     args = ap.parse_args()
+    FakeOllama.tool_args = args.tool_args
+    if args.responses:
+        args.provider, args.prefill, FakeOllama.sealed = "openai", max(args.prefill, 1100), args.responses
     FakeOllama.provider = args.provider
     FakeOllama.tags = args.tags
     FakeOllama.chunks = args.chunks
@@ -366,11 +419,11 @@ if __name__ == "__main__":
     elif args.recommend:
         run(args.binary, args.requests, False)
     elif args.stream_only:
-        run(args.binary, args.requests, True, cache_max=args.cache_max)
+        run(args.binary, args.requests, True, cache_max=args.cache_max, prefill=args.prefill)
     else:
         run(args.binary, args.requests, False, cache_max=args.cache_max, hits=args.hits, audit=args.audit,
-            otlp=args.otlp, prompt_cache=args.prompt_cache)
+            otlp=args.otlp, prompt_cache=args.prompt_cache, prefill=args.prefill)
         if not args.hits:
             time.sleep(2)
             run(args.binary, args.requests, True, cache_max=args.cache_max, audit=args.audit, otlp=args.otlp,
-                prompt_cache=args.prompt_cache)
+                prompt_cache=args.prompt_cache, prefill=args.prefill)

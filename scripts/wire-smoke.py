@@ -74,6 +74,11 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             a server wants it signed.
             docs/development/issues/archived/2026-12-22-thoth-a-refusals-reason-is-lost-behind-openrouter-and-mimo.md
             docs/development/issues/archived/2026-12-22-thoth-the-anthropic-kind-drops-thinking-deepseek-asks-for.md
+  responses (2.14.1) OpenAI's /v1/responses, against a stub that is strict about what it is sent and refuses by OpenAI's
+            sentences: a tool loop with the reasoning on, which comes back with each call from a client that returns it
+            and from hoosh's memory for one that does not; the models that are only there, by name and by their 404;
+            what stays on /v1/chat/completions; reasoning that is refused; every way a reply or a stream can end; its
+            usage; 24 at once. Buffered and streamed, over plain HTTP and TLS.
   vision    (2.13.2) image parts in each provider's own shape, byte for byte, up to several megabytes; what cannot be sent
             is a 400 that says why, before a provider is asked; the body limit and `Expect: 100-continue`.
             docs/development/issues/archived/2026-11-14-selah-vision-image-parts-reach-only-openai-shaped-providers.md
@@ -1209,8 +1214,10 @@ def run_openai_over(binary, over, pem):
     gw = Gateway(binary, f'[[providers]]\ntype = "openai"\nbase_url = "{over}://127.0.0.1:{stub.server_address[1]}"\n'
                          + (f'tls_pinned_certs = "{pem}.crt"\n' if over == "https" else "") +
                          'priority = 1\nmodels = ["new*", "old*", "gpt-6-luna*"]\ncatalog = "static"\n\n'
-                         # A name under OpenAI's own that does not resolve: what is asked of it is refused unsent.
-                         '[[providers]]\ntype = "openai"\nbase_url = "https://no-such.api.openai.com"\npriority = 2\nmodels = ["gpt-*"]\ncatalog = "static"\n\n'
+                         # A name under OpenAI's own that does not resolve: what is asked of it is refused unsent. 2.14.1: with
+                         # /v1/responses such a request is served there (run_responses).
+                         '[[providers]]\ntype = "openai"\nbase_url = "https://no-such.api.openai.com"\npriority = 2\nmodels = ["gpt-*"]\ncatalog = "static"\n'
+                         'responses = false\n\n'
                          '[[retry]]\nmax_retries = 0\n')
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
 
@@ -2572,6 +2579,338 @@ def thinking_loop(binary, how, route):
         gw.stop()
 
 
+class ResponsesStub(http.server.BaseHTTPRequestHandler):
+    """OpenAI's two APIs, by its documentation (2026-12-22). /v1/chat/completions has no function tools beside reasoning
+    and does not serve every model. /v1/responses is strict about what it is sent, and gives each reply's reasoning
+    sealed: it says which of it came back, and where."""
+    protocol_version = "HTTP/1.0"
+    seen = []                                  # (path, body)
+    sealed = {}                                # the reasoning given out: id -> (its encrypted_content, the call after it)
+    lock = threading.Lock()
+    TOP = {"model", "store", "stream", "input", "tools", "tool_choice", "reasoning", "max_output_tokens", "temperature", "top_p"}
+    PARTS = {"input_text": {"type", "text"}, "input_image": {"type", "image_url", "detail"}, "input_file": {"type", "filename", "file_data", "file_id"}}
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def answer(self, code, doc, ctype="application/json"):
+        body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:                        # a refused https stream is closed at its status, and asked again buffered
+            pass
+
+    def refuse(self, code, why):
+        self.answer(code, {"error": {"message": why, "type": "invalid_request_error", "param": None, "code": None}})
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        with self.lock:
+            ResponsesStub.seen.append((self.path, doc))
+        if self.path == "/v1/chat/completions":
+            return self.chat(doc)
+        if self.path != "/v1/responses":
+            return self.refuse(404, f"Invalid URL (POST {self.path})")
+        why = self.wrong(doc)
+        if why:
+            return self.refuse(400, why)
+        return self.respond(doc)
+
+    def chat(self, doc):
+        m, effort = doc["model"], doc.get("reasoning_effort")
+        if "-pro" in m or "-codex" in m or "later" in m:
+            return self.refuse(404, "This model is only supported in v1/responses and not in v1/chat/completions.")
+        if doc.get("tools") and (effort or ("none" if "5.4" in m else "medium")) != "none":
+            return self.refuse(400, f"Function tools with reasoning_effort are not supported for {m} in /v1/chat/completions. "
+                                    "To use function tools, use /v1/responses or set reasoning_effort to 'none'.")
+        if doc.get("stream"):
+            evs = [{"choices": [{"index": 0, "delta": {"content": "by chat"}}]}, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+            return self.answer(200, ("".join(f"data: {json.dumps(e)}\n\n" for e in evs) + "data: [DONE]\n\n").encode(), "text/event-stream")
+        self.answer(200, {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "by chat"}}]})
+
+    def wrong(self, doc):
+        """Why /v1/responses refuses this, in its own words where hoosh reads them, or None."""
+        m, effort = doc["model"], doc.get("reasoning", {}).get("effort")
+        if set(doc) - self.TOP:
+            return f"Unknown parameter: '{(set(doc) - self.TOP).pop()}'."
+        if doc.get("store") is not False:
+            return "TEST: the reply would be stored"
+        takes = ["medium", "high", "xhigh"] if "-pro" in m else ["low", "medium", "high"] if "later" in m else ["low", "medium", "high", "xhigh", "max"]
+        if effort is not None and effort not in takes:
+            return f"Unsupported value: '{effort}' is not supported with the '{m}' model. Supported values are: {', '.join(repr(t) for t in takes)}."
+        for f in ("temperature", "top_p"):
+            if f in doc:
+                return f"Unsupported parameter: '{f}' is not supported with this model."
+        if doc.get("max_output_tokens", 16) < 16:
+            return "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16."
+        for t in doc.get("tools", []):
+            if set(t) - {"type", "name", "description", "parameters", "strict"} or t["type"] != "function" or type(t["parameters"]) is not dict or type(t["strict"]) is not bool:
+                return f"TEST: a tool: {t}"
+        if isinstance(doc["input"], str):
+            return None
+        calls, before = {}, []
+        for it in doc["input"]:
+            kind = it.get("type", "message")
+            if kind == "message":
+                if set(it) - {"role", "content", "phase", "type"} or it["role"] not in ("user", "assistant", "system"):
+                    return f"TEST: a message: {it}"
+                for p in it["content"] if isinstance(it["content"], list) else []:
+                    if set(p) - self.PARTS.get(p["type"], set()):
+                        return f"Invalid value: '{p['type']}'. Supported values are: 'input_text', 'input_image', and 'input_file'."
+                if ("phase" in it) != (it["role"] == "assistant" and "5.2" not in m):
+                    return f"TEST: a phase: {it}"
+            elif kind == "reasoning":
+                if "stale" in m:
+                    return f"The encrypted content {it['encrypted_content'][:4]}... could not be verified. Reason: Encrypted content could not be decrypted or parsed."
+                if set(it) != {"type", "id", "summary", "encrypted_content"} or self.sealed.get(it["id"], [0])[0] != it["encrypted_content"]:
+                    return f"TEST: a reasoning: {it}"
+            elif kind == "function_call":
+                if set(it) != {"type", "call_id", "name", "arguments"} or type(it["arguments"]) is not str:
+                    return f"TEST: a call: {it}"
+                calls[it["call_id"]] = 1
+                for r in [b for b in before if b.get("type") == "reasoning"]:
+                    if self.sealed[r["id"]][1] != it["call_id"]:
+                        return f"Item '{r['id']}' of type 'reasoning' was provided without its required following item."
+            elif kind == "function_call_output":
+                if set(it) != {"type", "call_id", "output"} or it["call_id"] not in calls:
+                    return f"No tool call found for function call output with call_id {it['call_id']}."
+            else:
+                return f"TEST: an item: {it}"
+            before = before + [it] if kind in ("reasoning", "message") else []
+        return None
+
+    def sealed_for(self, call):
+        with self.lock:
+            rid = f"rs_{len(ResponsesStub.sealed)}"
+            ResponsesStub.sealed[rid] = ("gAAAA" + f"{len(ResponsesStub.sealed):05d}-sk-abcdefghijklmnopqrstuvwxyz_" * 40, call)
+        return {"id": rid, "type": "reasoning", "summary": [], "encrypted_content": ResponsesStub.sealed[rid][0]}
+
+    @staticmethod
+    def message(n, text, phase, refusal=False):
+        part = {"type": "refusal", "refusal": text} if refusal else {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
+        return {"id": f"msg_{n}", "type": "message", "status": "completed", "role": "assistant", "phase": phase, "content": [part]}
+
+    @staticmethod
+    def call(cid, name, args):
+        return {"id": "fc_" + cid, "type": "function_call", "status": "completed", "call_id": cid, "name": name, "arguments": json.dumps(args)}
+
+    def respond(self, doc):
+        items = doc["input"] if isinstance(doc["input"], list) else [{"role": "user", "content": doc["input"]}]
+        text = next((i["content"] for i in reversed(items) if i.get("role") == "user"), "")
+        rounds = sum(1 for i in items if i.get("type") == "function_call_output")
+        status, more, out = "completed", {}, []
+        cid = f"call_{len(ResponsesStub.seen)}"
+        if text == "go" and doc.get("tools") and rounds == 0:
+            out = [self.sealed_for(cid + "a"), self.message(1, 'I\'ll "look" é.', "commentary"),
+                   self.call(cid + "a", "tool0", {"p": 'a "b"\n'}), self.call(cid + "b", "tool1", {})]
+        elif text == "go" and doc.get("tools") and rounds == 2:
+            out = [self.sealed_for(cid + "c"), self.call(cid + "c", "tool2", {"n": 3})]
+        elif text == "long":
+            out = [{"id": f"rs_long{n}", "type": "reasoning", "summary": [], "encrypted_content": "Ab_-" * 150000} for n in (0, 1)] + [self.call(cid, "tool0", {})]
+        elif text == "limit":
+            out, status, more = [self.message(1, "half", "final_answer")], "incomplete", {"incomplete_details": {"reason": "max_output_tokens"}}
+        elif text == "filter":
+            out, status, more = [self.message(1, "half", "final_answer")], "incomplete", {"incomplete_details": {"reason": "content_filter"}}
+        elif text == "fail":
+            out, status, more = [self.message(1, "half", "final_answer")], "failed", {"error": {"code": "server_error", "message": 'The "model" fell over.'}}
+        elif text == "refuse":
+            out = [self.message(1, "I can't help with that.", "final_answer", True)]
+        else:
+            out = [self.sealed_for(""), self.message(1, f"answered {len(items)}", "final_answer")]
+        reply = {"id": "resp_1", "object": "response", "created_at": 1, "status": status, "error": None, "incomplete_details": None, "model": doc["model"],
+                 "output": out, "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 400, "cache_write_tokens": 0},
+                                          "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 30}, "total_tokens": 1050}, **more}
+        if not doc.get("stream"):
+            return self.answer(200, reply)
+        evs = [("created", {"response": {**reply, "status": "in_progress", "output": [], "usage": None}})]
+        for i, it in enumerate(out):
+            at = {"output_index": i, "item_id": it["id"]}
+            if it["type"] == "message":
+                part = it["content"][0]
+                kind = "refusal" if "refusal" in part else "output_text"
+                whole = part.get("refusal") or part["text"]
+                evs.append(("output_item.added", {"output_index": i, "item": {**it, "content": [], "status": "in_progress"}}))
+                evs.append(("content_part.added", {**at, "content_index": 0, "part": {**part, "text": ""}}))
+                evs += [(f"{kind}.delta", {**at, "content_index": 0, "delta": whole[k:k + 3]}) for k in range(0, len(whole), 3)]
+                evs.append((f"{kind}.done", {**at, "content_index": 0, "text": whole}))
+            elif it["type"] == "function_call":
+                evs.append(("output_item.added", {"output_index": i, "item": {**it, "arguments": "", "status": "in_progress"}}))
+                args = it["arguments"]
+                evs += [("function_call_arguments.delta", {**at, "delta": args[k:k + 4]}) for k in range(0, len(args), 4)]
+                evs.append(("function_call_arguments.done", {**at, "arguments": args}))
+            else:
+                evs.append(("output_item.added", {"output_index": i, "item": {**it, "encrypted_content": "gAAAAnotyet"}}))
+            evs.append(("output_item.done", {"output_index": i, "item": it}))
+        if text == "cut":
+            evs = evs[:-3]
+        elif text == "error":
+            evs = evs[:-3] + [("", {"type": "error", "code": "server_error", "message": "it went away", "param": None})]
+        else:
+            evs.append((status, {"response": reply}))
+        out = b""
+        for n, (t, e) in enumerate(evs):
+            e = {"type": "response." + t, "sequence_number": n, **e}
+            out += f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n".encode()
+        self.answer(200, out, "text/event-stream")
+
+
+def run_responses(binary):
+    folder = tempfile.TemporaryDirectory()
+    pem = self_signed(folder.name)
+    try:
+        for how, tls in (("http", None), ("https", pem)):
+            print("responses over " + how)
+            stub = serve(ResponsesStub, tls)
+            route = shape_route("openai", stub.server_address[1], tls)
+            gw = Gateway(binary, route.rstrip("\n") + "\nresponses = true\ncatalog = \"static\"\n\n[[retry]]\nmax_retries = 0\n\n[dlp]\nenabled = true\n")
+            try:
+                responses_over(gw, how)
+                check(gw.proc.poll() is None, f"{how}: the gateway stayed up")
+            finally:
+                gw.stop()
+                stub.shutdown()
+    finally:
+        folder.cleanup()
+
+
+def responses_over(gw, how):
+    def ask(model, msgs, stream, **more):
+        """(status, message, finish, raw, the paths asked)"""
+        ResponsesStub.seen.clear()
+        if isinstance(msgs, str):
+            msgs = [{"role": "user", "content": msgs}]
+        st, raw = gw.req("/v1/chat/completions", {"model": model, "messages": msgs, "stream": stream, **more})
+        doc = None if stream else strict(raw)
+        if stream:
+            msg, fin = gathered(raw)
+        elif doc and "choices" in doc:
+            msg, fin = doc["choices"][0]["message"], doc["choices"][0]["finish_reason"]
+        else:
+            msg, fin = {}, None
+        return st, msg, fin, raw, [p for p, _ in ResponsesStub.seen]
+    def ends(raw):
+        return [d["choices"][0]["finish_reason"] for d in map(strict, sse_events(raw)) if d and d.get("choices") and d["choices"][0].get("finish_reason")]
+    there, here = "/v1/responses", "/v1/chat/completions"
+
+    for stream in (False, True):
+        kind = f"{how}, {'streamed' if stream else 'buffered'}"
+        x = "s" if stream else "b"
+        twice = 2 if stream and how == "https" else 1          # a refused https stream's reason is read by asking again, buffered
+
+        # A tool loop with the reasoning on, by a client that returns a message as it got it and by one that builds it again.
+        for client in ("whole", "bare"):
+            what = f"{kind}, a client that keeps {'all of a call' if client == 'whole' else 'its id, name and arguments'}"
+            msgs, got, paths = [{"role": "system", "content": client}, {"role": "user", "content": "go"}], [], []
+            for _ in range(5):
+                st, msg, fin, raw, p = ask("gpt-6-luna", msgs, stream, tools=TOOLS, reasoning_effort="max", temperature=0.2, max_tokens=5)
+                paths += p
+                if st != 200 or not msg:
+                    got.append(raw[:400])
+                    break
+                got.append((msg.get("content"), [(c["function"]["name"], strict(c["function"]["arguments"])) for c in msg.get("tool_calls") or []], fin))
+                if not msg.get("tool_calls"):
+                    break
+                if client == "bare":
+                    msg = {"role": "assistant", "content": msg.get("content"), "tool_calls": [{k: c[k] for k in ("id", "type", "function")} for c in msg["tool_calls"]]}
+                msgs = msgs + [msg] + [{"role": "tool", "tool_call_id": c["id"], "content": "z"} for c in msg["tool_calls"]]
+            want = [('I\'ll "look" é.', [("tool0", {"p": 'a "b"\n'}), ("tool1", {})], "tool_calls"), (got[1][0] if len(got) > 1 else 0, [("tool2", {"n": 3})], "tool_calls"),
+                    ("answered 11", [], "stop")]
+            check(got == want and paths == [there] * 3, f"{what}: a tool loop gets to its end ({got}, {paths})")
+            last = {"reasoning": None, "max_output_tokens": None, "input": [{}] * 4, "tools": [{}], **ResponsesStub.seen[-1][1]}
+            kinds = [i.get("type") or i.get("role") for i in last["input"]]
+            check(kinds == ["system", "user", "reasoning", "assistant", "function_call", "function_call", "function_call_output", "function_call_output",
+                            "reasoning", "function_call", "function_call_output"], f"{what}: each reasoning is back before its call ({kinds})")
+            check((last["reasoning"], last["max_output_tokens"], last["input"][3].get("phase"), last["tools"][0].get("strict")) == ({"effort": "max"}, 16, "commentary", False),
+                  f"{what}: the effort as asked, 16 tokens at the least, and what was said before the call is commentary")
+
+        # What stays where it was.
+        st, msg, fin, raw, p = ask("gpt-6-luna", "hi", stream)
+        check(st == 200 and msg["content"] == "by chat" and p == [here], f"{kind}: no tools: on chat ({p})")
+        st, msg, fin, raw, p = ask("gpt-6-luna", "hi", stream, tools=TOOLS, reasoning_effort="none")
+        check(st == 200 and msg["content"] == "by chat" and p == [here] and ResponsesStub.seen[0][1].get("reasoning_effort") == "none", f"{kind}: tools and no reasoning: on chat ({p})")
+
+        # Models that are only there: one hoosh knows by its name, and one it learns of.
+        st, msg, fin, raw, p = ask("gpt-5.5-pro", "hi", stream, reasoning_effort="low")
+        check(st == 200 and msg["content"] == "answered 1" and p == [there] and ResponsesStub.seen[0][1].get("reasoning") == {"effort": "medium"}, f"{kind}: a -pro, at the least effort it has ({p})")
+        st, msg, fin, raw, p = ask(f"gpt-9-later-{x}", "hi", stream, reasoning_effort="xhigh", temperature=0.2)
+        # over TLS the second refusal is read off the same request, buffered; the third is the stream
+        check(st == 200 and msg["content"] == "answered 1" and p == [here] * twice + [there] * (3 if twice == 2 else 2),
+              f"{kind}: one that says so with a 404 is asked again there, at an effort it has ({p})")
+        first = p
+        st, msg, fin, raw, p = ask(f"gpt-9-later-{x}", "hello", stream)
+        check(st == 200 and msg["content"] == "answered 1" and p == [there] and first[0] == here, f"{kind}: and from then on asked only there ({p})")
+        st, msg, fin, raw, p = ask(f"gpt-5.4-{x}", "hi", stream, tools=TOOLS, reasoning_effort="none")
+        check(st == 200 and p == [here], f"{kind}: gpt-5.4 told not to reason: on chat ({p})")
+
+        # Reasoning the model cannot read: without it, and the client is served.
+        st, msg, fin, raw, p = ask("gpt-6-luna-stale", "go", stream, tools=TOOLS)
+        back = [{"role": "user", "content": "go"}, msg] + [{"role": "tool", "tool_call_id": c["id"], "content": "z"} for c in msg.get("tool_calls", [])]
+        st, msg, fin, raw, p = ask("gpt-6-luna-stale", back, stream, tools=TOOLS)
+        kinds = [i.get("type") for i in ResponsesStub.seen[-1][1].get("input", [])]
+        check(st == 200 and msg.get("tool_calls") and len(p) == twice + 1 and "reasoning" not in kinds and "function_call" in kinds, f"{kind}: reasoning it cannot read goes without ({p}, {kinds}, {raw[:200]})")
+
+        # 600 KB of reasoning, which a stream has three times over: at its own end, and twice in the last event.
+        st, msg, fin, raw, p = ask("gpt-5.3-codex", "long", stream, tools=TOOLS)
+        c = (msg.get("tool_calls") or [{}])[0]
+        its = c.get("extra_content", {}).get("openai", {}).get("items", [{}, {}])
+        check(st == 200 and fin == "tool_calls" and [len(i.get("encrypted_content", "")) for i in its] == [600000, 600000], f"{kind}: long reasoning is whole ({fin}, {len(raw)} bytes)")
+
+        # A picture, of 100 KB, with the detail asked of it, in a user's message and in a tool's result.
+        pic = "data:image/png;base64," + "iVBORw0KGgo" * 9000
+        part = {"type": "image_url", "image_url": {"url": pic, "detail": "low"}}
+        st, msg, fin, raw, p = ask("gpt-6-luna", [{"role": "user", "content": [{"type": "text", "text": "a"}, part]},
+                                                  {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "tool0", "arguments": "{}"}}]},
+                                                  {"role": "tool", "tool_call_id": "c1", "content": [part]}], stream, tools=TOOLS)
+        sent = ResponsesStub.seen[-1][1].get("input", [])
+        as_there = {"type": "input_image", "image_url": pic, "detail": "low"}
+        check(st == 200 and p == [there] and sent[0]["content"] == [{"type": "input_text", "text": "a"}, as_there] and sent[2]["output"] == [as_there],
+              f"{kind}: a picture is whole, in a message and in a tool's result ({st}, {p}, {raw[:200] if st != 200 else ''})")
+
+        # Tools hoosh does not send there.
+        other = [{"type": "custom", "custom": {"name": "x"}}]
+        st, msg, fin, raw, p = ask("gpt-5.5-pro", "hi", stream, tools=other)
+        check(st == 400 and "function tools and no other kind" in strict(raw)["error"]["message"] and not p, f"{kind}: another kind of tool for a model that is only there: said, and nothing asked")
+
+        # How a reply ends, and what it cost.
+        for text, fin, body in (("limit", "length", "half"), ("filter", "content_filter", "half"), ("refuse", "stop", "I can't help with that.")):
+            st, msg, got, raw, p = ask("gpt-5.3-codex", text, stream)
+            check(st == 200 and (got, msg["content"]) == (fin, body), f"{kind}: {text}: finish_reason {got}, {msg.get('content')!r}")
+        more = {"stream_options": {"include_usage": True}} if stream else {}
+        st, msg, fin, raw, p = ask("gpt-5.3-codex", "usage", stream, **more)
+        use = next((d["usage"] for d in reversed([strict(e) for e in sse_events(raw)] if stream else [strict(raw)]) if d and d.get("usage")), {})
+        check((use.get("prompt_tokens"), use.get("completion_tokens"), use.get("prompt_tokens_details", {}).get("cached_tokens")) == (1000, 50, 400), f"{kind}: the usage ({use})")
+        st, msg, fin, raw, p = ask("gpt-5.3-codex", "fail", stream)
+        check(b'The \\"model\\" fell over.' in raw and (st == 502 if not stream else ends(raw) == ["error", "stop"]), f"{kind}: a reply that failed says why ({st}, {ends(raw)})")
+    for text, want in (("cut", None), ("error", b"it went away")):
+        st, msg, fin, raw, p = ask("gpt-5.3-codex", text, True)
+        errs = [d["error"] for d in map(strict, sse_events(raw)) if d and "error" in d]
+        check(ends(raw) == ["error", "stop"] and len(errs) == 1 and (want is None or want in raw), f"{how}, streamed: {text}: the client is told ({errs}, {ends(raw)})")
+    ts, bad = [], []
+
+    def one(i):
+        body = {"model": "gpt-5.5-pro" if i % 2 else "gpt-6-luna", "messages": [{"role": "user", "content": "go"}], "tools": TOOLS, "stream": i % 3 == 0}
+        st, raw = gw.req("/v1/chat/completions", body)
+        msg = gathered(raw)[0] if i % 3 == 0 else (strict(raw) or {"choices": [{"message": {}}]})["choices"][0]["message"]
+        names = [c["function"]["name"] for c in msg.get("tool_calls") or []]
+        if names != ["tool0", "tool1"]:
+            bad.append((st, raw[:200]))
+    for i in range(24):
+        ts.append(threading.Thread(target=one, args=(i,)))
+        ts[-1].start()
+    for t in ts:
+        t.join()
+    check(not bad, f"{how}: 24 at once, each its own calls ({bad[:2]})")
+    st, raw = gw.req("/v1/batch", {"requests": [{"model": "gpt-5.5-pro", "messages": [{"role": "user", "content": "in a batch"}]}]})
+    check(st == 200 and b"answered 1" in raw, f"{how}: a batch's item is asked there ({st}, {raw[:300]})")
+
+
 def run_reasons(binary):
     print("reasons")
     folder = tempfile.TemporaryDirectory()
@@ -3188,6 +3527,7 @@ if __name__ == "__main__":
     run_gemini(bin_path)
     run_replay(bin_path)
     run_reasons(bin_path)
+    run_responses(bin_path)
     run_vision(bin_path)
     run_client(bin_path)
     run_recommend(bin_path)

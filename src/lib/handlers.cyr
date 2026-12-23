@@ -1625,6 +1625,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
     } else {
         var lctx[STREAM_CTX];
         stream_ctx(&lctx, cfd, model, route, oc);
+        stream_ctx_shape(&lctx, on_responses(route, model, gen));        # 2.14.1
         var lend = _local_stream_run(bfd, &lctx);
         sys_close(bfd);
         if (lend == STREAM_WHOLE || lend == STREAM_CUT) { lserved = SERVED_STREAM; }
@@ -1992,6 +1993,8 @@ fn _chat_prep(req, is_stream) {
     if (has_tools == 1 && _json_top_value(body_ptr, body_len, "\"tool_choice\"", 13, &choice) == 1) {
         gen_set_tool_choice(gopts, load64(&choice), load64(&choice + 8));      # 2.13.2: read by nothing until then
     }
+    # 2.14.1: and of which kind, for a provider whose shape hoosh writes (turns.cyr)
+    if (has_tools == 1) { has_tools = tools_kind(load64(tools), load64(tools + 8), gopts); }
     # 2.13.2: an image this model or its provider cannot be sent is the client's error, said before anything is
     # reserved.
     if (vmsgs != 0) {

@@ -49,7 +49,7 @@ fn _pricing_tier(arr, idx, threshold, in_s, out_s) {
     return 0;
 }
 
-var _PRICING_CAP = 91;
+var _PRICING_CAP = 95;
 
 # Built-in pricing table (model id -> input/output $/M x1000). Built once. Returns the table's index.
 #
@@ -197,6 +197,15 @@ fn _pricing_init() {
     _pricing_add(arr, 88, "gemini-4-neon", 3000, 15000);
     _pricing_add(arr, 89, "gemini-4-hydrogen", 1500, 7500);
     _pricing_add(arr, 90, "gemini-helium", 1500, 7500);
+    # 2.14.1, from their pages on 2026-12-22: the models only /v1/responses serves (responses.cyr). By the name each
+    # begins with, a `-pro` was billed at a sixth of its cost, or a twelfth. The two of 1.05M tokens cost more past
+    # 272K.
+    _pricing_add(arr, 91, "gpt-5.5-pro", 30000, 180000);
+    _pricing_tier(arr, 91, 272000, 60000, 270000);
+    _pricing_add(arr, 92, "gpt-5.4-pro", 30000, 180000);
+    _pricing_tier(arr, 92, 272000, 60000, 270000);
+    _pricing_add(arr, 93, "gpt-5.2-pro", 21000, 168000);
+    _pricing_add(arr, 94, "gpt-5.3-codex", 1750, 14000);
     # Cache rates, read and write, in thousandths of input. Anthropic bills a write 1.25 times (twice for an hour,
     # estimate_cost_cached), OpenAI the same from GPT-5.6 on and nothing extra before it; the others write for nothing.
     # A model whose page gives no cached rate (the o-series, Mistral, Groq, older Grok) stays at the full one.
@@ -210,6 +219,7 @@ fn _pricing_init() {
     _pricing_cache(arr, 20, 20, 50, 1250);         # GPT-6.1 Sol
     _pricing_cache(arr, 83, 86, 50, 1250);         # GPT-6.3 and 6.2 Astra, 6.2 Sol, 6.1 Terra
     _pricing_cache(arr, 27, 34, 100, 1000);        # GPT-5.5 to 5
+    _pricing_cache(arr, 94, 94, 100, 1000);        # GPT-5.3 Codex; a `-pro` has no cached rate
     _pricing_cache(arr, 35, 37, 250, 1000);        # GPT-4.1
     _pricing_cache(arr, 38, 39, 500, 1000);        # GPT-4o
     _pricing_cache(arr, 44, 54, 100, 1000);        # Gemini 2.5 and 3

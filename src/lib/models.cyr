@@ -221,6 +221,16 @@ fn _cat_seen(seen, id) {
     return 0;
 }
 
+# `e` as the catalog has it on route `r`: metadata_lend, and no tools for a model that takes them only on /v1/responses
+# where the route has none, unless `e` says otherwise (2.14.1; through 2.14.0 on any route).
+fn _cat_lend(e, r) {
+    var out = metadata_lend(e);
+    if (cat_e_tools(e) < 0 && route_has_responses(r) == 0) {
+        if (catalog_openai_no_tools(cat_e_id(e)) == 1) { store64(out + CAT_E_TOOLS, 0); }
+    }
+    return out;
+}
+
 # Emit entry `e` once, with the routes that would serve it and its price when one is known. An operator's
 # [[models]] block for the same id lends its fields to a provider's entry (the operator's word wins).
 fn _cat_emit(rt, sb, seen, e) {
@@ -244,7 +254,7 @@ fn _cat_emit(rt, sb, seen, e) {
         pin = load64(px);
         pout = load64(px + 8);
     }
-    catalog_emit_entry(sb, metadata_lend(e), provider_name(route_provider(r0)), urls, pin, pout);
+    catalog_emit_entry(sb, _cat_lend(e, r0), provider_name(route_provider(r0)), urls, pin, pout);
     return 1;
 }
 

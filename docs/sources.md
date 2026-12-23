@@ -135,6 +135,20 @@ All read 2026-12-22; none was tried on the provider.
 - **Anthropic**: *Tool use* (platform.claude.com), which models refuse a forced `tool_choice`, and that a thinking budget does;
   *Vision*, images by base64 or by url.
 
+## OpenAI's Responses API — `src/lib/responses.cyr`
+
+Read 2026-12-22. None of it was tried on api.openai.com.
+- **The request and the reply**: *Migrate to the Responses API*, items, tools and their `strict`, `store` and the 30 days,
+  <https://developers.openai.com/api/docs/guides/migrate-to-responses>; *Function calling*,
+  <https://developers.openai.com/api/docs/guides/function-calling>; *Images and vision*.
+- **Reasoning on the way back**: *Reasoning models*, `encrypted_content`, that the items before a call go back with its result, and
+  `phase`, <https://developers.openai.com/api/docs/guides/reasoning>.
+- **The stream**: *Streaming API responses*, and the API reference's *Streaming events*.
+- **Every field's shape**: OpenAI's OpenAPI description, version 2.3.0, <https://github.com/openai/openai-openapi>. The bodies hoosh
+  sends were checked against it.
+- **Which models are only there, their efforts, prices and context**: each model's page. The `-pro` and `-codex` models that have been
+  shut down are on *Deprecations*.
+
 ## Speech — `src/lib/svara_local.cyr`
 
 - **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and

@@ -1,34 +1,59 @@
-# toolsig.cyr — what Gemini wants back with a tool call, kept for a client that does not send it (2.13.2, ADR 020).
+# toolsig.cyr — what a provider wants back with a tool call, kept for a client that drops it (2.13.2, ADR 020).
 #
 # Gemini 3 and later sign a tool call: the part it comes in has a `thoughtSignature`, and the next request is refused
-# when the call is in it without one. OpenAI's shape has no place for it. hoosh gives it to the client on the call, as
-# `extra_content.google.thought_signature`, and a client that sends its messages back whole returns it. Many do not:
-# they keep a call's id, name and arguments, and build the message again from those.
+# when the call is in it without one. OpenAI's Responses API gives the reasoning that led to a call, encrypted, and the
+# model does its thinking over again when that does not come back (2.14.1, ADR 022). OpenAI's chat shape has no place
+# for either. hoosh gives them to the client on the call, under `extra_content`, and a client that sends its messages
+# back whole returns them. Many do not: they keep a call's id, name and arguments, and build the message again from
+# those.
 #
-# So hoosh keeps the last TOOLSIG_MAX calls' signatures too, by the call's id, which every client has to return. It is
-# a ring: a new call takes the oldest one's place, and its bytes go back to a keep pool (keep.cyr). Nothing here is
-# needed for a request to be served: a call whose signature is in neither place goes with the one Gemini takes for a
-# call it did not make itself (gemini.cyr), and the model thinks it over again.
+# So hoosh keeps them for the last TOOLSIG_MAX calls too, by the call's id, which every client has to return. Nothing
+# here is needed for a request to be served: a call whose signature is in neither place goes with the one Gemini takes
+# for a call it did not make itself (gemini.cyr), and one whose reasoning is in neither goes without it.
 #
-# A signature is opaque, and goes nowhere but into a request to Gemini.
+# 2.14.1: a call has a KIND, whose provider's it is, so that one is never given what another wrote. The entry that goes
+# to make room is the one longest unused, not the oldest: a conversation still going has its first calls asked for on
+# every round, and what goes to the provider before them has to stay the same, or it is no longer read from the
+# provider's prompt cache. And what is kept is in PIECES of one size, TOOLSIG_PIECES of them at most, because reasoning
+# is of any length: blocks as long as each would leave free ones of every length behind.
+#
+# What is kept is opaque, and goes nowhere but into a request to the provider it is from.
 #
 # Requires: lib/thread.cyr (mutex), keep.cyr, reqmem.cyr.
 
 const TOOLSIG_MAX = 1024;
-const TOOLSIG_LONGEST = 32768;      # a longer signature is not kept: 32 MB is the most the ring can come to
+const TOOLSIG_LONGEST = 262144;     # longer than this is not kept
+const TOOLSIG_ID_LONGEST = 1024;    # nor is a call with a longer id
+const TOOLSIG_PIECES = 16384;       # 32 MB, for all of them together
 
-# An entry: a hash of the id, then three {bytes, length}: the id, Gemini's own id for the call when hoosh's does not
-# have it in it, and the signature.
+# A piece: the next one's address, then its bytes.
+const TSP_DATA = 2040;
+const TSP_SIZE = 2048;
+
+# Whose call it is.
+enum ToolSigKind {
+    TOOLSIG_GEMINI = 1;
+    TOOLSIG_OPENAI = 2;
+}
+
+# An entry: a hash of the kind and the id (0: the entry is free), the kind, when it was last used, then three
+# {address, length}: the id, Gemini's own id for the call when hoosh's does not have it in it, and the signature or the
+# reasoning, whose address is its first piece's.
 const TS_HASH = 0;
-const TS_ID   = 8;
-const TS_GID  = 24;
-const TS_SIG  = 40;
-const TS_SIZE = 56;
+const TS_KIND = 8;
+const TS_USED = 16;
+const TS_ID   = 24;
+const TS_GID  = 40;
+const TS_SIG  = 56;
+const TS_SIZE = 72;
 
 var _toolsig_lock = 0;
-var _toolsig_pool = 0;
+var _toolsig_pool = 0;              # the ids
 var _toolsig_tab = 0;
-var _toolsig_n = 0;                 # calls ever kept: the next goes in slot _toolsig_n % TOOLSIG_MAX
+var _toolsig_tick = 0;              # goes up with every use
+var _toolsig_free = 0;              # the free pieces, a list
+var _toolsig_free_n = 0;
+var _toolsig_made = 0;              # pieces ever allocated: never past TOOLSIG_PIECES
 
 fn toolsig_init() {
     if (_toolsig_tab != 0) { return 0; }
@@ -41,17 +66,18 @@ fn toolsig_init() {
     return 0;
 }
 
-fn _toolsig_hash(id, n) {
-    var h = n + 1;
+fn _toolsig_hash(kind, id, n) {
+    var h = n * 4 + kind;
     var i = 0;
     while (i < n) {
         h = h * 31 + (load8(id + i) & 255);
         i = i + 1;
     }
+    if (h == 0) { return 1; }
     return h;
 }
 
-# The bytes of span `s` into the entry's {bytes, length} at `at`, over what was there.
+# The bytes p[0..n) into the entry's {address, length} at `at`, over what was there: an id.
 fn _toolsig_set(at, p, n) {
     keep_free(_toolsig_pool, load64(at));
     store64(at, 0);
@@ -64,59 +90,171 @@ fn _toolsig_set(at, p, n) {
     return 0;
 }
 
-# Keep what came with the call hoosh gave the client as `id`: Gemini's own id (a span, or length 0), and its signature.
-fn toolsig_put(id, idl, gid, sig) {
+# The entry's pieces back on the free list.
+fn _toolsig_drop(e) {
+    var pc = load64(e + TS_SIG);
+    while (pc != 0) {
+        var next = load64(pc);
+        if (KEEP_POISON == 1) { memset(pc + 8, 0xA5, TSP_DATA); }
+        store64(pc, _toolsig_free);
+        _toolsig_free = pc;
+        _toolsig_free_n = _toolsig_free_n + 1;
+        pc = next;
+    }
+    store64(e + TS_SIG, 0);
+    store64(e + TS_SIG + 8, 0);
+    return 0;
+}
+
+# The entry longest unused, not `but`: a free one when there is any. 0 when `but` is the only one in use.
+fn _toolsig_oldest(but, used) {
+    var best = 0;
+    var i = 0;
+    while (i < TOOLSIG_MAX) {
+        var e = _toolsig_tab + i * TS_SIZE;
+        if (e != but && (used == 0 || load64(e + TS_SIG) != 0)) {
+            if (best == 0 || load64(e + TS_USED) < load64(best + TS_USED)) { best = e; }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn _toolsig_clear(e) {
+    _toolsig_drop(e);
+    _toolsig_set(e + TS_ID, 0, 0);
+    _toolsig_set(e + TS_GID, 0, 0);
+    store64(e + TS_HASH, 0);
+    store64(e + TS_USED, 0);
+    return 0;
+}
+
+# A piece from the free list, a new one, or one of the entry longest unused; 0 when there is none.
+fn _toolsig_piece(e) {
+    while (_toolsig_free == 0) {
+        if (_toolsig_made < TOOLSIG_PIECES) {
+            var made = alloc(TSP_SIZE);
+            if (made == 0) { return 0; }
+            _toolsig_made = _toolsig_made + 1;
+            return made;
+        }
+        var old = _toolsig_oldest(e, 1);
+        if (old == 0) { return 0; }
+        _toolsig_clear(old);
+    }
+    var pc = _toolsig_free;
+    _toolsig_free = load64(pc);
+    _toolsig_free_n = _toolsig_free_n - 1;
+    return pc;
+}
+
+# p[0..n) into the entry, in pieces. 0 when there was no room, and then the entry has none of it.
+fn _toolsig_fill(e, p, n) {
+    var at = e + TS_SIG;              # where the next piece's address goes
+    var done = 0;
+    while (done < n) {
+        var pc = _toolsig_piece(e);
+        if (pc == 0) {
+            _toolsig_drop(e);
+            return 0;
+        }
+        store64(pc, 0);
+        store64(at, pc);
+        at = pc;
+        var k = n - done;
+        if (k > TSP_DATA) { k = TSP_DATA; }
+        mem_copy_words(pc + 8, p + done, k);
+        done = done + k;
+    }
+    store64(e + TS_SIG + 8, n);
+    return 1;
+}
+
+fn _toolsig_find(kind, id, n) {
+    var h = _toolsig_hash(kind, id, n);
+    var i = 0;
+    while (i < TOOLSIG_MAX) {
+        var e = _toolsig_tab + i * TS_SIZE;
+        if (load64(e + TS_HASH) == h && load64(e + TS_KIND) == kind && load64(e + TS_ID + 8) == n) {
+            if (memeq(load64(e + TS_ID), id, n) == 1) { return e; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _toolsig_touch(e) {
+    _toolsig_tick = _toolsig_tick + 1;
+    store64(e + TS_USED, _toolsig_tick);
+    return 0;
+}
+
+# Keep what came with the call hoosh gave the client as `id`: Gemini's own id (a span, or length 0), and its signature
+# or reasoning (a span). An id that is there already is kept once, with what came last.
+fn toolsig_put(kind, id, idl, gid, sig) {
     if (_toolsig_tab == 0 || idl <= 0) { return 0; }
     var sl = load64(sig + 8);
     if (sl > TOOLSIG_LONGEST) { sl = 0; }
     if (sl == 0 && load64(gid + 8) == 0) { return 0; }
+    if (idl > TOOLSIG_ID_LONGEST || load64(gid + 8) > TOOLSIG_ID_LONGEST) { return 0; }
     mutex_lock(_toolsig_lock);
-    var e = _toolsig_tab + (_toolsig_n % TOOLSIG_MAX) * TS_SIZE;
-    _toolsig_n = _toolsig_n + 1;
-    store64(e + TS_HASH, _toolsig_hash(id, idl));
+    var e = _toolsig_find(kind, id, idl);
+    if (e == 0) { e = _toolsig_oldest(0, 0); }
+    _toolsig_drop(e);
+    store64(e + TS_HASH, _toolsig_hash(kind, id, idl));
+    store64(e + TS_KIND, kind);
     _toolsig_set(e + TS_ID, id, idl);
     _toolsig_set(e + TS_GID, load64(gid), load64(gid + 8));
-    _toolsig_set(e + TS_SIG, load64(sig), sl);
+    _toolsig_touch(e);
+    _toolsig_fill(e, load64(sig), sl);
     mutex_unlock(_toolsig_lock);
     return 1;
 }
 
-# What was kept for the call `id`, copied into `a`: the spans `gid` and `sig`, each with length 0 when there is none.
-# Returns 1 when the call is known. The copy is made under the lock: a new call may take the entry the moment it is
-# released.
-fn toolsig_get(a, id, idl, gid, sig) {
+# What was kept for the call `id` of this kind, copied into `a`: the spans `gid` and `sig`, each with length 0 when
+# there is none. Returns 1 when the call is known. The copy is made under the lock: a new call may take the entry the
+# moment it is released.
+fn toolsig_get(a, kind, id, idl, gid, sig) {
     store64(gid, 0);
     store64(gid + 8, 0);
     store64(sig, 0);
     store64(sig + 8, 0);
     if (_toolsig_tab == 0 || idl <= 0) { return 0; }
-    var h = _toolsig_hash(id, idl);
-    var found = 0;
     mutex_lock(_toolsig_lock);
-    var k = _toolsig_n;
-    var last = k - TOOLSIG_MAX;
-    if (last < 0) { last = 0; }
-    while (k > last && found == 0) {
-        k = k - 1;
-        var e = _toolsig_tab + (k % TOOLSIG_MAX) * TS_SIZE;
-        if (load64(e + TS_HASH) == h && load64(e + TS_ID + 8) == idl) {
-            if (memeq(load64(e + TS_ID), id, idl) == 1) {
-                _toolsig_copy(a, e + TS_GID, gid);
-                _toolsig_copy(a, e + TS_SIG, sig);
-                found = 1;
+    var e = _toolsig_find(kind, id, idl);
+    if (e != 0) {
+        _toolsig_touch(e);
+        var n = load64(e + TS_GID + 8);
+        if (n > 0) {
+            var g = _mem_keep_a(a, load64(e + TS_GID), n);
+            if (g != 0) {
+                store64(gid, g);
+                store64(gid + 8, n);
             }
         }
+        _toolsig_copy(a, e, sig);
     }
     mutex_unlock(_toolsig_lock);
-    return found;
+    return e != 0;
 }
 
-fn _toolsig_copy(a, from, to) {
-    var n = load64(from + 8);
+# The entry's pieces as one run of bytes in `a`, a NUL after it.
+fn _toolsig_copy(a, e, out) {
+    var n = load64(e + TS_SIG + 8);
     if (n == 0) { return 0; }
-    var c = _mem_keep_a(a, load64(from), n);
+    var c = alloc_via(a, n + 1);
     if (c == 0) { return 0; }
-    store64(to, c);
-    store64(to + 8, n);
+    var pc = load64(e + TS_SIG);
+    var done = 0;
+    while (done < n && pc != 0) {
+        var k = n - done;
+        if (k > TSP_DATA) { k = TSP_DATA; }
+        mem_copy_words(c + done, pc + 8, k);
+        done = done + k;
+        pc = load64(pc);
+    }
+    store8(c + n, 0);
+    store64(out, c);
+    store64(out + 8, n);
     return 0;
 }

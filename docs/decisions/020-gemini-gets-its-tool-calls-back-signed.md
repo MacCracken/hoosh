@@ -34,6 +34,15 @@ beside it, and a request that has the call without it is a 400. OpenAI's shape h
   other one gets the value of point 4: the call is accepted, and the model thinks it over again.
 - A conversation can move between Gemini and another provider in the middle of a tool loop.
 
+## Update (2.14.1): the memory is OpenAI's too
+
+The reasoning before a call on OpenAI's Responses API ([ADR 022](022-tools-beside-reasoning-go-to-openais-responses-api.md)) is
+returned the same two ways, so `toolsig.cyr` holds it as well:
+- **Each call has a kind,** Gemini's or OpenAI's, and is found only by its own.
+- **The call longest unused makes room,** not the oldest, and one is kept once.
+- **A call may have 256 KB,** where a signature had 32. What is kept is in pieces of 2 KB, 16384 of them, so the 32 MB stay the bound
+  whatever the lengths are.
+
 ## Alternatives
 
 - **The client's copy alone.** agnosai writes a message again from its own types, and thoth puts a streamed one together

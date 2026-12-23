@@ -1236,15 +1236,16 @@ fn catalog_gpt_version(model) {
     return v;
 }
 
-# 1 for OpenAI's `-pro` and `-codex` models: /v1/chat/completions, the API hoosh calls, answers them with a 404 (seen
-# 2026-12-20), and /v1/models lists them like any other. 2.13.3: split from catalog_openai_out_cap, for recommend.cyr.
+# 1 for OpenAI's `-pro` and `-codex` models: /v1/chat/completions answers them with a 404 (seen 2026-12-20), and
+# /v1/models lists them like any other. They are asked on /v1/responses (2.14.1, responses.cyr). 2.13.3: split from
+# catalog_openai_out_cap, for recommend.cyr.
 fn catalog_openai_no_chat(model) {
     if (_cat_prefix(model, "gpt-") == 0 && _cat_prefix(model, "o") == 0) { return 0; }
     return _cat_has(model, "-pro") == 1 || _cat_has(model, "-codex") == 1;
 }
 
-# 1 for the models that cannot turn reasoning off, and so take no tools on /v1/chat/completions; a dated or
-# -healthcare id is its family's.
+# 1 for the models that cannot turn reasoning off, and so take no tools on /v1/chat/completions, only on /v1/responses;
+# a dated or -healthcare id is its family's.
 fn catalog_openai_no_tools(model) {
     var i = 0;
     while (i < 5) {
@@ -1263,14 +1264,12 @@ fn catalog_openai_no_tools(model) {
 }
 
 # The most output a model gives: "This model supports at most 32768 completion tokens", asked of every chat model
-# api.openai.com lists on 2026-12-20. 0 for one it was not asked of; its refusal says it (openai_refusal_fix).
+# api.openai.com lists on 2026-12-20. 0 for one it was not asked of; its refusal says it (openai_refusal_fix). 2.14.1:
+# a `-pro` or `-codex` has the same, by its page (read 2026-12-22).
 fn catalog_openai_out_cap(model) {
     if (model == 0) { return 0; }
     var v = catalog_gpt_version(model);
-    if (v >= 501 && v <= 603) {
-        if (catalog_openai_no_chat(model) == 1) { return 0; }
-        return 128000;
-    }
+    if (v >= 501 && v <= 603) { return 128000; }
     if (v == 401 && _cat_has(model, "-nano") == 0) { return 32768; }
     if (_cat_prefix(model, "gpt-4o") == 1 && (load8(model + 6) == 0 || load8(model + 6) == 45)) { return 16384; }
     if (_cat_prefix(model, "gpt-5-search-api") == 1) { return 100000; }
@@ -1287,14 +1286,30 @@ fn catalog_openai_efforts(model) {
     return "'none', 'low', 'medium', 'high', and 'xhigh'";
 }
 
+# The same on /v1/responses (2.14.1), by each model's page and OpenAI's reasoning guide (read 2026-12-22): `max` from
+# gpt-5.6 on, which chat has no word for; a `-pro` has nothing below `medium`, and a `-codex` does not turn it off.
+fn catalog_responses_efforts(model) {
+    var v = catalog_gpt_version(model);
+    if (v < 501) { return 0; }
+    if (_cat_has(model, "-pro") == 1) { return "'medium', 'high', and 'xhigh'"; }
+    if (v >= 506) {
+        if (catalog_openai_no_tools(model) == 1) { return "'low', 'medium', 'high', 'xhigh', and 'max'"; }
+        return "'none', 'low', 'medium', 'high', 'xhigh', and 'max'";
+    }
+    if (_cat_has(model, "-codex") == 1) { return "'low', 'medium', 'high', and 'xhigh'"; }
+    return catalog_openai_efforts(model);
+}
+
 # 1 when a model refuses a temperature and a top_p at this effort (0: none asked for), which is while it reasons.
 # - Measured 2026-12-20 with a temperature of 0.2. No effort: gpt-5.5, 5.6-luna, 6-sol, 6-luna, 6.1-terra and 6.1-sol
 #   refuse, and gpt-5.2, 5.4 and 5.4-mini take it. `low`: gpt-5.2 and 5.4-mini refuse. `none`: gpt-5.2, 5.4-mini and
 #   6-luna take it.
 # - top_p was not measured, nor gpt-5.1. OpenAI's documentation has the two fields together: "remove both sampling
 #   fields" (gpt-5.4 at `low`), and gpt-5.1 and 5.2 refuse either at any effort but `none` (docs/sources.md).
+# - A `-pro` or a `-codex` always reasons (2.14.1).
 # What this gets wrong of another model, its refusal says (openai_refusal_fix).
 fn catalog_openai_no_sampling(model, word) {
+    if (catalog_openai_no_chat(model) == 1) { return 1; }
     var v = catalog_gpt_version(model);
     if (word == 0) { return v >= 505; }
     if (streq(word, "none") == 1) { return 0; }

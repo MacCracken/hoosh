@@ -90,6 +90,7 @@ include "src/lib/images.cyr"
 include "src/lib/toolsig.cyr"
 include "src/lib/gemini.cyr"
 include "src/lib/provider.cyr"
+include "src/lib/responses.cyr"
 include "src/lib/retry.cyr"
 include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
@@ -849,6 +850,40 @@ fn main() {
     bench_batch_stop(b, 5000);
     bench_report(b);
 
+    # 2.14.1: and for OpenAI's Responses API, as its items (responses.cyr). Then the same call with 20 KB of its reasoning
+    # kept by hoosh, for a client that does not return it (toolsig.cyr).
+    var rs_model = _b_s("gpt-6-luna");
+    var rs_route = route_new(PROV_OPENAI, 1, _b_s("https://api.openai.com"));
+    b = bench_new("responses_body_tool_call_4k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        _build_responses_body_a(ra, rs_route, rs_model, js_msgs, js_mlen, js_tools, js_tlen, 0, 0);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+
+    var rs_none[16];
+    var rs_items[16];
+    var rs_gid[16];
+    memset(&rs_none, 0, 16);
+    store64(&rs_items, alloc(20480));
+    store64(&rs_items + 8, 20480);
+    memset(load64(&rs_items), 'A', 20480);
+    b = bench_new("toolsig_keep_and_return_20k");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        toolsig_put(TOOLSIG_OPENAI, "call_abcdefghijklmnop", 21, &rs_none, &rs_items);
+        toolsig_get(ra, TOOLSIG_OPENAI, "call_abcdefghijklmnop", 21, &rs_gid, &rs_items);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+
     # 2.13.2: what a request with no image in it pays for those that have one (images.cyr), over the same 4 KB, and what
     # a megabyte of image costs from the client's body to the provider's.
     var im_out[24];
@@ -993,6 +1028,21 @@ fn main() {
     while (i < 20000) {
         req_arena_begin();
         _local_stream_line(&sl_an, sl_av, strlen(sl_av));
+        i = i + 1;
+    }
+    bench_batch_stop(b, 20000);
+    bench_report(b);
+    # 2.14.1: the same of OpenAI's Responses API, whose events say more (responses.cyr)
+    var sl_rv = _b_s("data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0a1b2c3d4e5f60718293a4b5c6d7e8f9\",\"output_index\":1,\"content_index\":0,\"delta\":\" token\",\"sequence_number\":42}");
+    var sl_rs[STREAM_CTX];
+    stream_ctx(&sl_rs, dn, b_llama3, route_new(PROV_OPENAI, 1, "http://127.0.0.1:1"), sl_oc);
+    b = bench_new("stream_line_responses");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 20000) {
+        req_arena_begin();
+        stream_ctx_shape(&sl_rs, 1);
+        _local_stream_line(&sl_rs, sl_rv, strlen(sl_rv));
         i = i + 1;
     }
     bench_batch_stop(b, 20000);

@@ -243,7 +243,7 @@ fn _gemini_calls(a, sb, t, n, model, calls) {
     while (i >= 0) {
         if (load64(&call + CALL_NAME + 8) > 0) {
             var id = &call + CALL_ID;
-            toolsig_get(a, load64(id), load64(id + 8), &gid, &kept);
+            toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, &kept);
             var sig = &call + CALL_SIG;
             if (load64(sig + 8) == 0) { sig = &kept; }
             if (n + some > 0) { str_builder_putc(sb, ','); }
@@ -283,7 +283,7 @@ fn _gemini_result(a, sb, t, calls) {
     var gid[16];
     var kept[16];
     var name[16];
-    toolsig_get(a, load64(id), load64(id + 8), &gid, &kept);
+    toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, &kept);
     memcpy(&name, t + TURN_NAME, 16);
     _gemini_call_named(calls, id, &name);
     str_builder_add_cstr(sb, "{\"functionResponse\":{");
@@ -432,13 +432,6 @@ fn _gemini_parts_at(p, len) {
     return _json_ws(p, len, i + 1);
 }
 
-# The index of the part after the one at p[i].
-fn _gemini_part_after(p, len, i) {
-    i = _json_ws(p, len, _json_value_end(p, len, i));
-    if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
-    return i;
-}
-
 # The text of its parts, and the thinking of those marked `thought`, as stream_text_openai has them (outcome.cyr): all
 # of them. Through 2.13.1 the first "text" was the answer, whichever part it was in, and the rest were lost.
 fn gemini_text(a, p, len, think, text) {
@@ -450,7 +443,7 @@ fn gemini_text(a, p, len, think, text) {
         var th = _json_own_value(p, len, i, "thought", 7);
         if (th >= 0 && load8(p + th) == 't') { out = think; }
         _oc_piece(a, p, len, _json_own_value(p, len, i, "text", 4), out);
-        i = _gemini_part_after(p, len, i);
+        i = _json_next(p, len, i);
     }
     return 0;
 }
@@ -527,7 +520,7 @@ fn _gemini_tool_calls(rb, rbl, seq) {
             store64(&id, &idb);
             store64(&id + 8, gemini_call_id(&gid, &idb));
             if (load8(&idb) == 'g') { memset(&gid, 0, 16); }         # the id has it
-            toolsig_put(&idb, load64(&id + 8), &gid, &sig);
+            toolsig_put(TOOLSIG_GEMINI, &idb, load64(&id + 8), &gid, &sig);
             if (first == 0) { str_builder_putc(sb, ','); }
             first = 0;
             str_builder_putc(sb, '{');
@@ -553,7 +546,7 @@ fn _gemini_tool_calls(rb, rbl, seq) {
             }
             str_builder_putc(sb, '}');
         }
-        i = _gemini_part_after(rb, rbl, i);
+        i = _json_next(rb, rbl, i);
     }
     if (first == 1) { return 0; }
     str_builder_putc(sb, ']');

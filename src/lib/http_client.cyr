@@ -11,6 +11,12 @@ var HTTP_IO_TIMEOUT_S = 300;
 # a caller at the end of a full buffer stays inside it.
 var HTTP_RESP_CAP = 131072;
 
+# 2.14.1: what a client's own request may be answered with, as much as a remote provider's (REMOTE_MAX_BYTES). A reply
+# longer than the buffer goes in the request arena. Through 2.14.0 it was refused at 128 KiB, and the client was told
+# that the provider had not answered. A request with no body is one hoosh makes for itself, a health probe or a model
+# list, on a thread that may never release that arena: it stays held to the buffer.
+var HTTP_RESP_MOST = 8388608;
+
 # ── Per-thread scratch for the local client and local streams (2.10.0) ──
 # Through 2.9.26 every local request took a 2 KiB header buffer and a 128 KiB + 1 response buffer from the arena that
 # never frees, and every local stream took 4 + 4 + 64 KiB more: 139 KB a buffered request and 79 KB a stream
@@ -153,7 +159,8 @@ fn _build_req_header(buf, method, base_url, path, host, route, body_len, cap) {
 # localhost — so LAN/remote http backends (e.g. an Ollama box at 192.168.x.y)
 # are reachable. body may be 0 with body_len 0 for bodyless methods. Returns
 # the parsed response (status, body, length: http_status / http_body /
-# http_body_len), in this thread's scratch block like its body, or 0.
+# http_body_len), in this thread's scratch block like its body, or 0. A body too
+# long for that block is in the request arena (HTTP_RESP_MOST).
 fn http_req_local(method, base_url, path, body, body_len) {
     return _http_req(0, method, base_url, path, body, body_len);
 }
@@ -196,17 +203,25 @@ fn _http_req(route, method, base_url, path, body, body_len) {
     # exactly — into the shared bump arena at the offset the next alloc on any
     # worker is about to receive.
     var rbuf = scr + LH_BUF;
+    var cap = HTTP_RESP_CAP;
     var total = 0;
     var n = 1;
-    while (n > 0 && total < HTTP_RESP_CAP) {
-        n = upstream_read(fd, rbuf + total, HTTP_RESP_CAP - total);      # 2.13.2: clientwatch.cyr
+    while (n > 0 && total < cap) {
+        n = upstream_read(fd, rbuf + total, cap - total);      # 2.13.2: clientwatch.cyr
         if (n > 0) { total = total + n; }
+        if (total == cap && body_len > 0 && cap < HTTP_RESP_MOST) {
+            var longer = stream_line_grow(req_arena(), rbuf, cap);
+            if (longer != 0) {
+                rbuf = longer;
+                cap = cap * 2 + 1;
+            }
+        }
     }
     sys_close(fd);
     if (total == 0) { return 0; }
     # A response that reached the cap was truncated mid-body; parsing it yields
     # silent garbage, so refuse it instead.
-    if (total >= HTTP_RESP_CAP) { return 0; }
+    if (total >= cap) { return 0; }
     store8(rbuf + total, 0);
     return _http_parse_into(scr + LH_RESP, rbuf, total);
 }

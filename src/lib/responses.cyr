@@ -1,0 +1,728 @@
+# responses.cyr — OpenAI's Responses API: a chat as a /v1/responses body, and its answer read back (2.14.1, ADR 022).
+#
+# /v1/chat/completions takes no function tools beside reasoning from gpt-5.4 on, and does not serve the `-pro` and
+# `-codex` models at all. Through 2.14.0 hoosh turned the reasoning off for a request with tools, refused the ones for a
+# model whose reasoning cannot be turned off, and passed on the 404 of the others. OpenAI serves all of them on
+# /v1/responses, so those requests go there, and every other stays where it was.
+#
+# The client sees none of it: it sends a chat completion and gets one. The two APIs differ in
+#   - the conversation, a flat list of ITEMS: a message, a function call and its output are one each;
+#   - the tools, which have no `function` object around them, and are strict unless told not to be;
+#   - storage: OpenAI keeps a reply for 30 days unless told not to, and hoosh always tells it so;
+#   - the REASONING, items of their own among the output, encrypted. A model whose reasoning does not come back with the
+#     results of its calls thinks it all over again. So what came before a call goes to the client on that call, as
+#     Gemini's signature does (ADR 020): `extra_content.openai.items`. toolsig.cyr keeps it for a client that drops it.
+#
+# Requires: turns.cyr, toolsig.cyr, reqmem.cyr, jsonlite.cyr, jsonsplice.cyr, outcome.cyr, catalog.cyr, route.cyr,
+# provider.cyr (_effort_goes, _openai_shape_sampling, _sampling_*, _learned_key, _pack_tokens), types.cyr.
+
+const RESPONSES_LEAST = 16;       # the fewest max_output_tokens it takes
+
+# ── which requests go there ──
+
+# 1 when this request does: what openai_shape or a refusal decided. One with no options (a batch's, the CLI's, the cache
+# warmer's) has nobody to decide for it but the model.
+fn on_responses(route, model, gen) {
+    if (gen != 0) { return gen_has_fix(gen, GEN_FIX_RESPONSES); }
+    if (route_has_responses(route) == 0) { return 0; }
+    return _responses_only(route, model);
+}
+
+# 1 for a model /v1/chat/completions does not serve, by its name or by its refusal of an earlier request.
+fn _responses_only(route, model) {
+    if (catalog_openai_no_chat(model) == 1) { return 1; }
+    return _responses_learned(route, model, "only");
+}
+
+# 1 when it should, on a route that has it. `tools` is a TOOLS_*.
+# - Any request for a model /v1/chat/completions does not serve.
+# - Function tools for a model that would reason: one that cannot be told not to, gpt-5.4 and 5.5 when the client names
+#   an effort, and from gpt-5.6 on unless the client says `none`.
+fn responses_wanted(route, model, gen, tools) {
+    if (route_has_responses(route) == 0) { return 0; }
+    if (_responses_only(route, model) == 1) { return 1; }
+    if (tools != TOOLS_FUNCTIONS) { return 0; }
+    if (catalog_openai_no_tools(model) == 1) { return 1; }
+    if (catalog_reasoning_ok(provider_name(PROV_OPENAI), model) == 0) { return 0; }
+    var word = gen_effort_name(gen);
+    if (word != 0 && streq(word, "none") == 1) { return 0; }
+    if (_responses_learned(route, model, "tools") == 1) { return 1; }
+    var v = catalog_gpt_version(model);
+    if (word == 0) { return v >= 506; }
+    return v >= 504;
+}
+
+fn _responses_learned(route, model, what) {
+    if (route_base_url(route) == 0) { return 0; }
+    return _sampling_tab_has(&_sampling_no, _learned_key(route, model, what));
+}
+
+# Send it there: the options as that API takes them. The log says so once per model.
+fn responses_go(route, model, gen) {
+    gen_add_fix(gen, GEN_FIX_RESPONSES);
+    var word = gen_effort_name(gen);
+    var list = catalog_responses_efforts(model);
+    if (word != 0 && list != 0) { gen_set_effort_name(gen, catalog_effort_nearest(list, word)); }
+    gen_sampling_asked(gen);
+    _openai_shape_sampling(model, gen);
+    if (_sampling_first(model, "responses") == 1) {
+        var hdr[SB_HDR];
+        var line[256];
+        var sb = sb_on(&hdr, &line, 256);
+        str_builder_add_cstr(sb, "chat: ");
+        var n = strlen(model);
+        if (n > 64) { n = 64; }
+        sb_add_bytes(sb, model, n);
+        str_builder_add_cstr(sb, " is asked on /v1/responses (said once for this model)");
+        hlog_info(sb_cstr(sb));
+    }
+    return 0;
+}
+
+# After a refusal of status `st` with the words `m`, on a route that has the API: 1 when the request goes again. Either
+# /v1/chat/completions said that it belongs there, which is remembered, or it was there already, and the reasoning of an
+# earlier call was refused: made by another model or organization, or no longer whole. It goes again without.
+fn responses_refusal(route, model, gen, tools, st, m) {
+    if (route_has_responses(route) == 0) { return 0; }
+    if (gen_has_fix(gen, GEN_FIX_RESPONSES) == 1) {
+        if (st != 400 || gen_has_fix(gen, GEN_FIX_NO_ITEMS) == 1) { return 0; }
+        if (_cat_has(m, "encrypted content") == 0 && _cat_has(m, "of type 'reasoning'") == 0) { return 0; }
+        gen_add_fix(gen, GEN_FIX_NO_ITEMS);
+        hlog_warn("chat: the reasoning of an earlier call was refused: the request goes without it");
+        return 1;
+    }
+    var what = "only";
+    if (_cat_has(m, "only supported in v1/responses") == 0) {
+        what = "tools";
+        if (st != 400 || _cat_has(m, "Function tools with reasoning_effort are not supported") == 0) { return 0; }
+    }
+    if (tools == TOOLS_OTHER) { return 0; }
+    _sampling_tab_add(&_sampling_no, _learned_key(route, model, what));
+    responses_go(route, model, gen);
+    _sampling_refused(route, model, gen, tools);
+    return 1;
+}
+
+# Why a request whose tools are not all functions cannot be served by a model that is only there.
+fn _responses_tools_msg(model) {
+    var sb = sb_room_a(req_arena(), 256 + strlen(model));
+    str_builder_add_cstr(sb, _json_text(model));
+    str_builder_add_cstr(sb, " is asked on /v1/responses, where hoosh can send function tools and no other kind, and ");
+    str_builder_add_cstr(sb, "a tool_choice of none, auto, required or one function.");
+    return sb_cstr(sb);
+}
+
+# ── items ──
+# One reader for the two places they are in: the `output` of a reply, and the `items` that went out on a call. They have
+# the same names in both, and what a client sends back is read field by field and written anew.
+
+enum RespItem {
+    RI_OTHER     = 0;
+    RI_REASONING = 1;
+    RI_MESSAGE   = 2;
+    RI_CALL      = 3;
+}
+
+const RI_KIND   = 0;
+const RI_ID     = 8;       # spans: the item's id, a reasoning's encrypted_content, a message's phase
+const RI_SEALED = 24;
+const RI_PHASE  = 40;
+const RI_SIZE   = 56;
+
+# The item that opens at p[i] into `it`.
+fn _ri_read(p, len, i, it) {
+    memset(it, 0, RI_SIZE);
+    var key[16];
+    var type[16];
+    store64(&type + 8, 0);
+    i = _json_member(p, len, i + 1, &key);
+    while (i >= 0) {
+        if (_key_is(&key, "type") == 1) { _oc_str_at(p, len, i, &type); }
+        elif (_key_is(&key, "id") == 1) { _oc_str_at(p, len, i, it + RI_ID); }
+        elif (_key_is(&key, "encrypted_content") == 1) { _oc_str_at(p, len, i, it + RI_SEALED); }
+        elif (_key_is(&key, "phase") == 1) { _oc_str_at(p, len, i, it + RI_PHASE); }
+        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+    }
+    if (load64(&type + 8) == 0) { return 0; }
+    if (_span_is(&type, "reasoning") == 1) { store64(it, RI_REASONING); }
+    if (_span_is(&type, "message") == 1) { store64(it, RI_MESSAGE); }
+    if (_span_is(&type, "function_call") == 1) { store64(it, RI_CALL); }
+    return 0;
+}
+
+# A comma, unless the builder ends where a list was opened.
+fn _sb_sep(sb) {
+    var n = sb_len(sb);
+    if (n > 0 && load8(load64(sb) + n - 1) != 91) { str_builder_putc(sb, ','); }
+    return 0;
+}
+
+# `"key":"value"` after a comma, or nothing for an empty span.
+fn _sb_add_span_member(sb, name, span) {
+    if (load64(span + 8) == 0) { return 0; }
+    str_builder_add_cstr(sb, ",\"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\":");
+    _sb_add_quoted(sb, span);
+    return 1;
+}
+
+# ── the conversation ──
+
+# A list content as parts. Text and images as that API names them, and a file with its fields where that API has them;
+# any other part goes as the client wrote it, for OpenAI to refuse in its own words. Returns how many there are.
+fn _responses_parts(sb, t) {
+    var p = load64(t);
+    var part[PART_SIZE];
+    var n = 0;
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        var at = load64(&part + PART_AT);
+        var end = load64(&part + PART_END);
+        var kind = load64(&part + PART_KIND);
+        if (kind == PART_TEXT) {
+            if (load64(&part + PART_SPAN + 8) > 0) {
+                _sb_sep(sb);
+                str_builder_add_cstr(sb, "{\"type\":\"input_text\",\"text\":");
+                _sb_add_quoted(sb, &part + PART_SPAN);
+                str_builder_putc(sb, '}');
+                n = n + 1;
+            }
+        } elif (kind == PART_IMAGE) {
+            _sb_sep(sb);
+            str_builder_add_cstr(sb, "{\"type\":\"input_image\",\"image_url\":");
+            _sb_add_quoted(sb, &part + PART_SPAN);
+            var detail[16];
+            store64(&detail + 8, 0);
+            var d = _json_own_value(p, end, _json_own_value(p, end, at, "image_url", 9), "detail", 6);
+            if (d >= 0) { _oc_str_at(p, end, d, &detail); }
+            _sb_add_span_member(sb, "detail", &detail);
+            str_builder_putc(sb, '}');
+            n = n + 1;
+        } else {
+            _sb_sep(sb);
+            var f = _json_own_value(p, end, at, "file", 4);
+            if (f >= 0 && load8(p + f) == 123) {
+                str_builder_add_cstr(sb, "{\"type\":\"input_file\"");
+                var key[16];
+                var m = _json_member(p, end, f + 1, &key);
+                while (m >= 0) {
+                    var e = _json_value_end(p, end, m);
+                    _sb_add_member(sb, 1, &key, p + m, e - m);
+                    m = _json_member(p, end, e, &key);
+                }
+                str_builder_putc(sb, '}');
+            } else {
+                sb_add_bytes(sb, p + at, end - at);
+            }
+            n = n + 1;
+        }
+        i = part_next(t, i, &part);
+    }
+    return n;
+}
+
+# 1 when a list content has only text in it.
+fn _turn_all_text(t) {
+    var part[PART_SIZE];
+    var i = part_next(t, load64(t + TURN_CONTENT) + 1, &part);
+    while (i >= 0) {
+        if (load64(&part + PART_KIND) != PART_TEXT) { return 0; }
+        i = part_next(t, i, &part);
+    }
+    return 1;
+}
+
+# The content of a user's message or a tool's result: a string, or a list when there is more in it than text.
+fn _responses_content(sb, t) {
+    if (turn_has_list(t) == 1 && _turn_all_text(t) == 0) {
+        str_builder_putc(sb, '[');
+        _responses_parts(sb, t);
+        str_builder_putc(sb, ']');
+        return 0;
+    }
+    str_builder_putc(sb, 34);
+    turn_text(sb, t);
+    str_builder_putc(sb, 34);
+    return 0;
+}
+
+# {"role":<role>,"phase":..,"content":<the turn's text>}, or nothing when it has no text. `phase` is a span, or 0.
+fn _responses_said(sb, t, role, phase) {
+    var from = sb_len(sb);
+    _sb_sep(sb);
+    str_builder_add_cstr(sb, "{\"role\":\"");
+    str_builder_add_cstr(sb, role);
+    str_builder_putc(sb, 34);
+    if (phase != 0) { _sb_add_span_member(sb, "phase", phase); }
+    str_builder_add_cstr(sb, ",\"content\":\"");
+    if (turn_text(sb, t) == 0) {
+        store64(sb + 8, from);
+        return 0;
+    }
+    str_builder_add_cstr(sb, "\"}");
+    return 1;
+}
+
+# The `phase` of an assistant's message whose own is not known, into the span `out`: what was said before a call is
+# `commentary`, and the rest is the `final_answer`. OpenAI asks for one on each, or a model may take the first kind for
+# the second and stop. gpt-5.3-codex was the first with it.
+fn _responses_phase(model, calls, out) {
+    store64(out, 0);
+    store64(out + 8, 0);
+    if (catalog_gpt_version(model) < 503) { return 0; }
+    store64(out, "final_answer");
+    if (calls == 1) { store64(out, "commentary"); }
+    store64(out + 8, strlen(load64(out)));
+    return 1;
+}
+
+# What came before the call `call` in the reply it is from, as the span `out`, a JSON array: the client's own copy, else
+# the one hoosh kept. Length 0 when it is in neither.
+fn _responses_items(a, call, out) {
+    var gid[16];
+    if (load64(call + CALL_ITEMS + 8) > 2) {
+        memcpy(out, call + CALL_ITEMS, 16);
+        return 0;
+    }
+    toolsig_get(a, TOOLSIG_OPENAI, load64(call + CALL_ID), load64(call + CALL_ID + 8), &gid, out);
+    return 0;
+}
+
+# The arguments of a call as the string that API has them in: the client's string, or the text of its object.
+fn _responses_args(sb, call) {
+    var f = load64(call + CALL_FN);
+    var fl = load64(call + CALL_FN + 8);
+    var s[16];
+    str_builder_putc(sb, 34);
+    var v = _json_own_value(f, fl, 0, "arguments", 9);
+    if (v >= 0 && load8(f + v) == 123) { _json_esc_span(sb, f + v, _json_span_end(f, fl, v) - v); }
+    elif (v >= 0 && _oc_str_at(f, fl, v, &s) == 1) { sb_add_bytes(sb, load64(&s), load64(&s + 8)); }
+    else { str_builder_add_cstr(sb, "{}"); }
+    str_builder_putc(sb, 34);
+    return 0;
+}
+
+# An assistant's message: its text, and its calls, each after what came before it. The text goes where the reply had it,
+# or before the calls where that is not known: a reasoning item has to be followed by what it led to.
+fn _responses_assistant(a, sb, t, model, gen) {
+    var phase[16];
+    if (load64(t + TURN_CALLS) < 0) {
+        _responses_phase(model, 0, &phase);
+        return _responses_said(sb, t, "assistant", &phase);
+    }
+    _responses_phase(model, 1, &phase);
+    var call[CALL_SIZE];
+    var it[RI_SIZE];
+    var n = 0;
+    var i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        n = n + 1;
+        i = call_next(t, i, &call);
+    }
+    var items = alloc_via(a, n * 16);
+    if (items == 0) { return 0; }
+    var said = 1;                      # the text goes first, unless one of the calls has a message before it
+    var k = 0;
+    i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        _responses_items(a, &call, items + k * 16);
+        if (_cmp_substr(load64(items + k * 16), load64(items + k * 16 + 8), "\"message\"", 9) >= 0) { said = 0; }
+        k = k + 1;
+        i = call_next(t, i, &call);
+    }
+    if (said == 1) { _responses_said(sb, t, "assistant", &phase); }
+    k = 0;
+    i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
+        if (load64(&call + CALL_NAME + 8) > 0) {
+            var p = load64(items + k * 16);
+            var len = load64(items + k * 16 + 8);
+            var j = _json_ws(p, len, 1);
+            while (j < len && load8(p + j) == 123) {
+                _ri_read(p, len, j, &it);
+                if (load64(&it) == RI_MESSAGE && said == 0) {
+                    _responses_said(sb, t, "assistant", &it + RI_PHASE);
+                    said = 1;
+                }
+                if (load64(&it) == RI_REASONING && load64(&it + RI_SEALED + 8) > 0
+                  && gen_has_fix(gen, GEN_FIX_NO_ITEMS) == 0) {
+                    _sb_sep(sb);
+                    str_builder_add_cstr(sb, "{\"type\":\"reasoning\"");
+                    _sb_add_span_member(sb, "id", &it + RI_ID);
+                    str_builder_add_cstr(sb, ",\"summary\":[]");
+                    _sb_add_span_member(sb, "encrypted_content", &it + RI_SEALED);
+                    str_builder_putc(sb, '}');
+                }
+                j = _json_next(p, len, j);
+            }
+            _sb_sep(sb);
+            str_builder_add_cstr(sb, "{\"type\":\"function_call\",\"call_id\":");
+            _sb_add_quoted(sb, &call + CALL_ID);
+            str_builder_add_cstr(sb, ",\"name\":");
+            _sb_add_quoted(sb, &call + CALL_NAME);
+            str_builder_add_cstr(sb, ",\"arguments\":");
+            _responses_args(sb, &call);
+            str_builder_putc(sb, '}');
+        }
+        k = k + 1;
+        i = call_next(t, i, &call);
+    }
+    if (said == 0) { _responses_said(sb, t, "assistant", &phase); }
+    return 0;
+}
+
+# The client's messages as `input`'s items.
+fn _responses_input(a, sb, raw, len, model, gen) {
+    var t[TURN_SIZE];
+    str_builder_putc(sb, '[');
+    var i = turn_next(raw, len, turns_open(raw, len), &t);
+    while (i >= 0) {
+        var role = load64(&t + TURN_ROLE);
+        if (role == TR_SYSTEM) {
+            _responses_said(sb, &t, "system", 0);
+        } elif (role == TR_ASSISTANT) {
+            _responses_assistant(a, sb, &t, model, gen);
+        } elif (role == TR_TOOL) {
+            _sb_sep(sb);
+            str_builder_add_cstr(sb, "{\"type\":\"function_call_output\",\"call_id\":");
+            _sb_add_quoted(sb, &t + TURN_ID);
+            str_builder_add_cstr(sb, ",\"output\":");
+            _responses_content(sb, &t);
+            str_builder_putc(sb, '}');
+        } else {
+            _sb_sep(sb);
+            str_builder_add_cstr(sb, "{\"role\":\"user\",\"content\":");
+            _responses_content(sb, &t);
+            str_builder_putc(sb, '}');
+        }
+        i = turn_next(raw, len, i, &t);
+    }
+    str_builder_putc(sb, ']');
+    return 0;
+}
+
+# ── the tools ──
+
+# {"type":"function",..} with the members of the client's `function` object, which opens at p[f]. A schema is strict
+# there unless it is said not to be, where a chat completion's is not: a function whose author did not ask for it keeps
+# the optional arguments it has.
+fn _responses_tool(sb, p, n, f) {
+    var key[16];
+    var strict = 0;
+    var schema = 0 - 1;
+    var i = _json_member(p, n, f + 1, &key);
+    str_builder_add_cstr(sb, "{\"type\":\"function\"");
+    while (i >= 0) {
+        var e = _json_value_end(p, n, i);
+        if (_key_is(&key, "strict") == 1) { strict = load8(p + i) == 't'; }
+        elif (_key_is(&key, "parameters") == 1) { if (load8(p + i) == 123) { schema = i; } }
+        elif (_key_is(&key, "type") == 0) { _sb_add_member(sb, 1, &key, p + i, e - i); }
+        i = _json_member(p, n, e, &key);
+    }
+    str_builder_add_cstr(sb, ",\"parameters\":");
+    if (schema < 0) { str_builder_add_cstr(sb, "{\"type\":\"object\",\"properties\":{}}"); }
+    elif (json_splice_object(sb, p + schema, _json_span_end(p, n, schema) - schema) == 0) {
+        var name[16];
+        store64(&name, "");
+        store64(&name + 8, 0);
+        var nm = _json_own_value(p, n, f, "name", 4);
+        if (nm >= 0) { _oc_str_at(p, n, nm, &name); }
+        _splice_warn(load64(&name), load64(&name + 8), "parameters are not one whole JSON object");
+    }
+    if (strict == 1) { str_builder_add_cstr(sb, ",\"strict\":true}"); }
+    else { str_builder_add_cstr(sb, ",\"strict\":false}"); }
+    return 0;
+}
+
+fn _sb_add_responses_tools(sb, p, n, gen) {
+    str_builder_add_cstr(sb, ",\"tools\":[");
+    var i = _json_ws(p, n, turns_open(p, n));
+    while (i < n && load8(p + i) == 123) {
+        var f = _json_own_value(p, n, i, "function", 8);
+        if (f >= 0 && load8(p + f) == 123) {
+            _sb_sep(sb);
+            _responses_tool(sb, p, n, f);
+        }
+        i = _json_next(p, n, i);
+    }
+    str_builder_putc(sb, ']');
+    var name[16];
+    var kind = tool_choice_kind(gen_tool_choice(gen), gen_tool_choice_len(gen), &name);
+    if (kind == CHOICE_NONE) { str_builder_add_cstr(sb, ",\"tool_choice\":\"none\""); }
+    if (kind == CHOICE_REQUIRED) { str_builder_add_cstr(sb, ",\"tool_choice\":\"required\""); }
+    if (kind == CHOICE_ONE) {
+        str_builder_add_cstr(sb, ",\"tool_choice\":{\"type\":\"function\",\"name\":");
+        _sb_add_quoted(sb, &name);
+        str_builder_putc(sb, '}');
+    }
+    return 0;
+}
+
+# ── the body ──
+
+fn _build_responses_body_a(a, route, model, messages_raw, messages_len, tools_raw, tools_len, gen, stream) {
+    var sb = sb_room_a(a, messages_len * 2 + tools_len * 2 + strlen(model) + 512);
+    str_builder_add_cstr(sb, "{\"model\":\"");
+    str_builder_add_cstr(sb, model);
+    str_builder_add_cstr(sb, "\",\"store\":false");
+    if (stream == 1) { str_builder_add_cstr(sb, ",\"stream\":true"); }
+    str_builder_add_cstr(sb, ",\"input\":");
+    _responses_input(a, sb, messages_raw, messages_len, model, gen);
+    if (tools_raw != 0 && tools_len > 0) { _sb_add_responses_tools(sb, tools_raw, tools_len, gen); }
+    var word = gen_effort_name(gen);
+    if (word != 0 && _effort_goes(route, model, gen) != 0) {
+        str_builder_add_cstr(sb, ",\"reasoning\":{\"effort\":\"");
+        str_builder_add_cstr(sb, word);
+        str_builder_add_cstr(sb, "\"}");
+    }
+    var most = gen_max_tokens(gen);
+    if (most > 0) {
+        if (most < RESPONSES_LEAST) { most = RESPONSES_LEAST; }
+        str_builder_add_cstr(sb, ",\"max_output_tokens\":");
+        str_builder_add_int(sb, most);
+    }
+    if (gen_temp(gen) != GEN_UNSET) {
+        str_builder_add_cstr(sb, ",\"temperature\":");
+        _sb_add_milli(sb, gen_temp(gen));
+    }
+    if (gen_top_p(gen) != GEN_UNSET) {
+        str_builder_add_cstr(sb, ",\"top_p\":");
+        _sb_add_milli(sb, gen_top_p(gen));
+    }
+    str_builder_putc(sb, '}');
+    return sb_cstr(sb);
+}
+
+# The same for a bare prompt, in the request arena.
+fn _build_responses_body_prompt(model, prompt) {
+    var sb = sb_room_a(req_arena(), 64 + strlen(model) + strlen(prompt));
+    str_builder_add_cstr(sb, "{\"model\":\"");
+    str_builder_add_cstr(sb, model);
+    str_builder_add_cstr(sb, "\",\"store\":false,\"input\":\"");
+    str_builder_add_cstr(sb, prompt);
+    str_builder_add_cstr(sb, "\"}");
+    return sb_cstr(sb);
+}
+
+# ── the answer ──
+
+# What a reply, or a stream, has given so far. RS_BEFORE is what came before the next call, a builder with a JSON array
+# in it (0: none yet), and RS_REASONED is 1 when there is reasoning in that. The rest is a stream's (relay.cyr).
+const RS_BEFORE   = 0;
+const RS_REASONED = 8;
+const RS_CALLS    = 16;     # its calls, latest first: RC_* records
+const RS_N        = 24;     # and how many
+const RS_SAYS     = 32;     # the output_index of the message being said, or -1
+const RS_SIZE     = 40;
+
+const RC_PREV  = 0;
+const RC_AT    = 8;         # its output_index
+const RC_INDEX = 16;        # its place among the calls, by which the client tells them apart
+const RC_ARGS  = 24;        # bytes of its arguments sent
+const RC_SIZE  = 32;
+
+fn responses_state(a) {
+    var rs = alloc_via(a, RS_SIZE);
+    if (rs == 0) { return 0; }
+    memset(rs, 0, RS_SIZE);
+    store64(rs + RS_SAYS, 0 - 1);
+    return rs;
+}
+
+# An item that is no call, kept for the call after it: a reasoning's id and what is sealed in it, or where a message was
+# and its phase.
+fn _rs_note(a, rs, it) {
+    var kind = load64(it);
+    if (kind == RI_REASONING && load64(it + RI_SEALED + 8) == 0) { return 0; }
+    if (kind != RI_REASONING && kind != RI_MESSAGE) { return 0; }
+    var sb = load64(rs + RS_BEFORE);
+    if (sb == 0) {
+        sb = sb_room_a(a, load64(it + RI_SEALED + 8) + 256);
+        store64(rs + RS_BEFORE, sb);
+    }
+    if (sb_len(sb) == 0) { str_builder_putc(sb, '['); }
+    _sb_sep(sb);
+    if (kind == RI_REASONING) {
+        store64(rs + RS_REASONED, 1);
+        str_builder_add_cstr(sb, "{\"type\":\"reasoning\"");
+        _sb_add_span_member(sb, "id", it + RI_ID);
+        _sb_add_span_member(sb, "encrypted_content", it + RI_SEALED);
+    } else {
+        str_builder_add_cstr(sb, "{\"type\":\"message\"");
+        _sb_add_span_member(sb, "phase", it + RI_PHASE);
+    }
+    str_builder_putc(sb, '}');
+    return 1;
+}
+
+# The function_call item at p[i] as one of OpenAI's tool_calls, with `index` when that is not below 0, and with what
+# came before it. Returns the bytes of its arguments, or -1 when it has no call_id or no name, and nothing is written.
+fn _rs_call(sb, rs, p, len, i, index) {
+    var id[16];
+    var name[16];
+    var args[16];
+    memset(&id, 0, 16);
+    memset(&name, 0, 16);
+    memset(&args, 0, 16);
+    var v = _json_own_value(p, len, i, "call_id", 7);
+    if (v >= 0) { _oc_str_at(p, len, v, &id); }
+    v = _json_own_value(p, len, i, "name", 4);
+    if (v >= 0) { _oc_str_at(p, len, v, &name); }
+    if (load64(&id + 8) == 0 || load64(&name + 8) == 0) { return 0 - 1; }
+    v = _json_own_value(p, len, i, "arguments", 9);
+    if (v >= 0) { _oc_str_at(p, len, v, &args); }
+    str_builder_putc(sb, '{');
+    if (index >= 0) {
+        str_builder_add_cstr(sb, "\"index\":");
+        str_builder_add_int(sb, index);
+        str_builder_putc(sb, ',');
+    }
+    str_builder_add_cstr(sb, "\"id\":");
+    _sb_add_quoted(sb, &id);
+    str_builder_add_cstr(sb, ",\"type\":\"function\",\"function\":{\"name\":");
+    _sb_add_quoted(sb, &name);
+    str_builder_add_cstr(sb, ",\"arguments\":");
+    _sb_add_quoted(sb, &args);
+    str_builder_putc(sb, '}');
+    if (load64(rs + RS_REASONED) == 1) {
+        var before = load64(rs + RS_BEFORE);
+        str_builder_putc(before, ']');
+        var none[16];
+        memset(&none, 0, 16);
+        toolsig_put(TOOLSIG_OPENAI, load64(&id), load64(&id + 8), &none, before);
+        str_builder_add_cstr(sb, ",\"extra_content\":{\"openai\":{\"items\":");
+        sb_add_bytes(sb, load64(before), sb_len(before));
+        str_builder_add_cstr(sb, "}}");
+    }
+    str_builder_putc(sb, '}');
+    if (load64(rs + RS_BEFORE) != 0) { store64(load64(rs + RS_BEFORE) + 8, 0); }
+    store64(rs + RS_REASONED, 0);
+    return load64(&args + 8);
+}
+
+# The index of the first item of the reply's own `output`, the reply opening at p[top]; -1 when it has none.
+fn _responses_output_at(p, len, top) {
+    var o = _json_own_value(p, len, top, "output", 6);
+    if (o < 0 || load8(p + o) != 91) { return 0 - 1; }
+    return _json_ws(p, len, o + 1);
+}
+
+# The texts of the list at p[i] after what is in the builder: its parts' `text`, or a `refusal`, which is the reply's
+# text as well. `gap` = 1 puts a blank line between two.
+fn _responses_texts(sb, p, len, i, gap) {
+    if (i < 0 || load8(p + i) != 91) { return 0; }
+    var s[16];
+    i = _json_ws(p, len, i + 1);
+    while (i < len && load8(p + i) == 123) {
+        var v = _json_own_value(p, len, i, "text", 4);
+        if (v < 0) { v = _json_own_value(p, len, i, "refusal", 7); }
+        if (v >= 0 && _oc_str_at(p, len, v, &s) == 1) {
+            if (gap == 1 && sb_len(sb) > 0) { str_builder_add_cstr(sb, "\\n\\n"); }
+            sb_add_bytes(sb, load64(&s), load64(&s + 8));
+        }
+        i = _json_next(p, len, i);
+    }
+    return 0;
+}
+
+# A buffered reply's thinking and text, as reply_read has them (outcome.cyr), in `a`. A reply can have two messages, one
+# before a call and one at its end; a blank line goes between them. OpenAI sends no thinking that can be read unless a
+# request asks for a summary, and hoosh does not; another server may.
+fn responses_read(a, p, len, think, text) {
+    _oc_spans_clear(think, text);
+    var i = _responses_output_at(p, len, _json_ws(p, len, 0));
+    if (i < 0) { return 0; }
+    var it[RI_SIZE];
+    var tb = sb_room_a(a, len);
+    var kb = sb_room_a(a, 64);
+    while (i < len && load8(p + i) == 123) {
+        _ri_read(p, len, i, &it);
+        if (load64(&it) == RI_MESSAGE) {
+            var had = sb_len(tb);
+            if (had > 0) { str_builder_add_cstr(tb, "\\n\\n"); }
+            var from = sb_len(tb);
+            _responses_texts(tb, p, len, _json_own_value(p, len, i, "content", 7), 0);
+            if (sb_len(tb) == from) { store64(tb + 8, had); }
+        }
+        if (load64(&it) == RI_REASONING) {
+            _responses_texts(kb, p, len, _json_own_value(p, len, i, "summary", 7), 1);
+            _responses_texts(kb, p, len, _json_own_value(p, len, i, "content", 7), 1);
+        }
+        i = _json_next(p, len, i);
+    }
+    memcpy(text, tb, 16);
+    memcpy(think, kb, 16);
+    return 0;
+}
+
+# A buffered reply's calls as OpenAI's tool_calls, a cstr in `a`, or 0.
+fn _responses_tool_calls(a, p, len) {
+    if (_cmp_substr(p, len, "\"function_call\"", 15) < 0) { return 0; }
+    var i = _responses_output_at(p, len, _json_ws(p, len, 0));
+    var rs = responses_state(a);
+    if (i < 0 || rs == 0) { return 0; }
+    var it[RI_SIZE];
+    var sb = sb_room_a(a, len);
+    str_builder_putc(sb, '[');
+    while (i < len && load8(p + i) == 123) {
+        _ri_read(p, len, i, &it);
+        if (load64(&it) == RI_CALL) {
+            var from = sb_len(sb);
+            _sb_sep(sb);
+            if (_rs_call(sb, rs, p, len, i, 0 - 1) < 0) { store64(sb + 8, from); }
+        } else {
+            _rs_note(a, rs, &it);
+        }
+        i = _json_next(p, len, i);
+    }
+    if (sb_len(sb) == 1) { return 0; }
+    str_builder_putc(sb, ']');
+    return sb_cstr(sb);
+}
+
+# How the reply that opens at p[top] ended. Whatever cut it short, but the content filter, is a limit of some kind.
+fn responses_finish(p, len, top) {
+    var s[16];
+    var v = _json_own_value(p, len, top, "status", 6);
+    if (v < 0 || _oc_str_at(p, len, v, &s) == 0) { return FIN_NONE; }
+    if (_span_is(&s, "completed") == 1) { return FIN_STOP; }
+    if (_span_is(&s, "incomplete") == 0) { return FIN_NONE; }
+    v = _json_own_value(p, len, _json_own_value(p, len, top, "incomplete_details", 18), "reason", 6);
+    if (v >= 0 && _oc_str_at(p, len, v, &s) == 1) {
+        if (_span_is(&s, "content_filter") == 1) { return FIN_CONTENT_FILTER; }
+    }
+    return FIN_LENGTH;
+}
+
+# The `usage` of the reply that opens at p[top] as a span, or length 0.
+fn _responses_usage(p, len, top, out) {
+    store64(out, 0);
+    store64(out + 8, 0);
+    var u = _json_own_value(p, len, top, "usage", 5);
+    if (u < 0 || load8(p + u) != 123) { return 0; }
+    store64(out, p + u);
+    store64(out + 8, _json_span_end(p, len, u) - u);
+    return 1;
+}
+
+# A buffered reply's counts, packed (_pack_tokens): the output has the reasoning in it, which is billed as output.
+fn extract_responses_tokens(p, len) {
+    var u[16];
+    if (_responses_usage(p, len, _json_ws(p, len, 0), &u) == 0) { return 0; }
+    return _pack_tokens(_oc_int(load64(&u), load64(&u + 8), "input_tokens", 12),
+      _oc_int(load64(&u), load64(&u + 8), "output_tokens", 13));
+}
+
+# The end of a stream: the whole reply is in its last event, opening at p[top].
+fn outcome_feed_responses(st, p, len, top) {
+    var u[16];
+    var f = responses_finish(p, len, top);
+    if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
+    if (_responses_usage(p, len, top, &u) == 1) {
+        _oc_set_if(st, OC_PTOK, _oc_int(load64(&u), load64(&u + 8), "input_tokens", 12));
+        _oc_set_if(st, OC_CTOK, _oc_int(load64(&u), load64(&u + 8), "output_tokens", 13));
+        _oc_cache(st, load64(&u), load64(&u + 8), 0);
+    }
+    return 0;
+}

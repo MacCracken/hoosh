@@ -135,7 +135,8 @@ fn _rec_capable(q, r, id, tier) {
     var kind = _rec_kind(id);
     if (kind >= 0 && kind != CAT_KIND_CHAT) { return 0; }
     var said = catalog_config_find(id);
-    if (route_provider(r) == PROV_OPENAI && catalog_openai_no_chat(id) == 1) {
+    # 2.14.1: a model only /v1/responses serves, or takes tools on, is a candidate where the route has it.
+    if (route_provider(r) == PROV_OPENAI && catalog_openai_no_chat(id) == 1 && route_has_responses(r) == 0) {
         if (said == 0) { return 0; }
         if (cat_e_kind(said) != CAT_KIND_CHAT) { return 0; }        # the operator's word: another server than OpenAI's
     }
@@ -148,7 +149,7 @@ fn _rec_capable(q, r, id, tier) {
     if (meets_requirements(&meta, load64(q + RQ_TIER), load64(q + RQ_VISION), load64(q + RQ_TOOLS),
         load64(q + RQ_SYSTEM), in_tok + out_tok) == 0) { return 0; }
     var e = catalog_find_on(route_provider(r), route_base_url(r), id);
-    if (load64(q + RQ_TOOLS) == 1 && catalog_openai_no_tools(id) == 1) {
+    if (load64(q + RQ_TOOLS) == 1 && catalog_openai_no_tools(id) == 1 && route_has_responses(r) == 0) {
         if (said == 0) { return 0; }
         if (cat_e_tools(said) != 1) { return 0; }
     }

@@ -16,11 +16,11 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~24,400 lines / 58 files (+ 3 vendored distlib bundles) |
+| **Source** | ~26,300 lines / 59 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 3860 assertions, 251 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 54 operations |
+| **Tests** | 4107 assertions, 261 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 64 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -51,7 +51,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Speech** | `POST /v1/audio/speech` rendered in hoosh's own process through shabda (text to phonemes) and svara (formant synthesis): voices `male`, `female`, `child`; 24 kHz 16-bit WAV or raw PCM, streamed as it renders; `speed` 0.25–4 (2.12.2, [ADR 016](docs/decisions/016-in-process-speech-through-svara.md)) |
 | **MCP tool server** | `/v1/tools/list` + `/v1/tools/call` (JSON-RPC 2.0 via bote); szál's 54 tools in 15 groups behind `[[mcp]] tools`, the host-reaching ones only with `[[auth]]` (2.12.1) |
 | **Provider routing** | Priority, round-robin, lowest-latency (EMA), direct — with model pattern matching |
-| **Tool calling** | Forwards `tools`, `tool_choice` and the whole tool history in each provider's own format, surfaces unified OpenAI `tool_calls`. A call from Gemini carries `extra_content.google.thought_signature`: send it back with the call (2.13.2, [ADR 020](docs/decisions/020-gemini-gets-its-tool-calls-back-signed.md)) |
+| **Tool calling** | Forwards `tools`, `tool_choice` and the whole tool history in each provider's own format, surfaces unified OpenAI `tool_calls`. A call from Gemini carries `extra_content.google.thought_signature`: send it back with the call (2.13.2, [ADR 020](docs/decisions/020-gemini-gets-its-tool-calls-back-signed.md)). An OpenAI model that reasons gets its tools on `/v1/responses`, and its calls carry `extra_content.openai` (2.14.1, [ADR 022](docs/decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)) |
 | **Images** | `image_url` parts with a `data:` url reach every provider in its own shape; Gemini and Ollama fetch none from an `https:` url (2.13.2, [ADR 019](docs/decisions/019-images-are-set-aside-while-a-request-is-read.md)) |
 | **Client bundle** | `dist/hoosh-client.cyr` for Cyrius programs: chat with tools, models, health (2.13.2, [below](#from-a-cyrius-program)) |
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
@@ -188,7 +188,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "2.14.0"
+tag = "2.14.1"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -268,6 +268,7 @@ type = "OpenAi"
 api_key = "$OPENAI_API_KEY"             # $ENV expansion — keep secrets out of the file
 priority = 10
 models = ["gpt-*", "o1-*"]
+# responses = true                      # another server of this type that has /v1/responses; OpenAI's own needs nothing (2.14.1)
 
 [[budgets]]
 name = "default"
@@ -324,7 +325,7 @@ neither. `hoosh serve` logs a warning when either file is missing.
 ## Testing
 
 ```bash
-# Run tests (3860 assertions across 251 groups, and 74 for the client bundle)
+# Run tests (4107 assertions across 261 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

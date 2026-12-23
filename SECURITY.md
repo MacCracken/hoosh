@@ -66,7 +66,10 @@ within 14 days of confirmation.
   `[[dlp_pattern]]` entries are literal, case-insensitive substrings, not
   regular expressions. hoosh has no regex engine, so a pattern cannot be
   written to backtrack catastrophically (ReDoS). DLP is off unless `[dlp]`
-  enables it.
+  enables it. Since 2.14.1 it does not read a value under `encrypted_content`
+  that is 256 or more characters of base64url and nothing else: the reasoning
+  OpenAI seals, which looks like an API key by chance. A client that writes its
+  own secret there, in that form, is not caught.
 - **Request parsing**: request bodies are read by hand-written byte scanners
   (`jsonlite.cyr`, `reqparse.cyr`), not a general JSON parser. Four fuzz
   targets (`fuzz/*.fcyr`) run in CI, and a body is capped at 8 MiB unless `[server] max_body_bytes` says otherwise (a larger

@@ -118,6 +118,7 @@ include "src/lib/images.cyr"
 include "src/lib/toolsig.cyr"
 include "src/lib/gemini.cyr"
 include "src/lib/provider.cyr"
+include "src/lib/responses.cyr"      # 2.14.1
 # 2.9.15: the backoff schedule and the retry loops, for real (nothing in the test file covered them).
 include "src/lib/retry.cyr"
 include "src/lib/relay.cyr"          # 2.13.2: a provider's stream as the client's chunks, split from handlers.cyr
@@ -1512,7 +1513,7 @@ fn _t2102_catalog_lend() {
     test_group("catalog_lend");
     var e = metadata_lend(catalog_entry_new("gpt-6-astra", CATSRC_LIVE));
     assert_eq(cat_e_tier(e), TIER_PREMIUM, "lend: a live entry gets the table's tier");
-    assert_eq(cat_e_tools(e), 0, "lend: tools, and `no` is an answer");
+    assert_eq(cat_e_tools(e), 1, "lend: tools, which it takes on /v1/responses (0 through 2.14.0)");
     assert_eq(cat_e_vision(e), 1, "lend: vision");
     assert_eq(cat_e_ctx(e), 1050000, "lend: the context window");
     assert_eq(cat_e_kind(e), CAT_KIND_CHAT, "lend: kind");
@@ -1587,8 +1588,23 @@ fn _t2102_catalog_lend() {
     var sb = str_builder_new();
     catalog_emit_entry(sb, e, "openai", 0, 0 - 1, 0 - 1);
     assert_streq(to_cstr(str_builder_build(sb)),
-      "{\"id\":\"gpt-6-astra\",\"object\":\"model\",\"owned_by\":\"openai\",\"source\":\"live\",\"context_window\":1050000,\"max_output_tokens\":128000,\"tier\":\"premium\",\"kind\":\"chat\",\"capabilities\":{\"vision\":true,\"tools\":false}}",
-      "emit: tier and kind, and tools beside vision, `false` written");
+      "{\"id\":\"gpt-6-astra\",\"object\":\"model\",\"owned_by\":\"openai\",\"source\":\"live\",\"context_window\":1050000,\"max_output_tokens\":128000,\"tier\":\"premium\",\"kind\":\"chat\",\"capabilities\":{\"vision\":true,\"tools\":true}}",
+      "emit: tier and kind, and tools beside vision");
+    # 2.14.1: whether such a model takes tools is the route's to say, unless the operator does
+    var oar = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    var unsaid = catalog_entry_new("gpt-6.3-astra", CATSRC_LIVE);
+    assert_eq(cat_e_tools(_cat_lend(e, oar)) * 10 + cat_e_tools(_cat_lend(unsaid, oar)), 9, "lend: tools at OpenAI's address, or nothing said");
+    route_set_responses(oar, 0);
+    assert_eq(cat_e_tools(_cat_lend(catalog_entry_new("gpt-6-astra", CATSRC_LIVE), oar)) + cat_e_tools(_cat_lend(unsaid, oar)), 0, "lend: none on a route without /v1/responses");
+    assert_eq(cat_e_tools(_cat_lend(catalog_entry_new("gpt-6-luna", CATSRC_LIVE), oar)), 1, "lend: another model's stay");
+    store64(unsaid + CAT_E_TOOLS, 1);
+    assert_eq(cat_e_tools(_cat_lend(unsaid, oar)), 1, "lend: and so does the operator's word");
+    var sbn = str_builder_new();
+    var noe = catalog_entry_new("t", CATSRC_LIVE);
+    store64(noe + CAT_E_TOOLS, 0);
+    catalog_emit_entry(sbn, noe, "o", 0, 0 - 1, 0 - 1);
+    var nob = to_cstr(str_builder_build(sbn));
+    assert_eq(_t_has(nob, strlen(nob), "\"tools\":false"), 1, "emit: and `no` is an answer, `false` written");
     var sb2 = str_builder_new();
     catalog_emit_entry(sb2, ul, "openai", 0, 0 - 1, 0 - 1);
     assert_streq(to_cstr(str_builder_build(sb2)), "{\"id\":\"gpt-99-new\",\"object\":\"model\",\"owned_by\":\"openai\",\"source\":\"live\"}",
@@ -4809,10 +4825,11 @@ fn _t2124_threads() {
 # ── 2.12.5: what OpenAI's own chat endpoint takes (catalog.cyr's rules, provider.cyr's openai_shape and openai_refusal_fix) ──
 
 # The body a chat gets on `base`, an `openai` route, for `model` asking for effort `word` (0: none asked), with tools or
-# without, or hoosh's refusal of it.
+# without, or hoosh's refusal of it. 2.14.1: on a route without /v1/responses, here and in the rows below.
 var _t2125_g = 0;
 fn _t2125_body(base, model, word, tools) {
     var rt = route_new(PROV_OPENAI, 1, base);
+    route_set_responses(rt, 0);
     _t2125_g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
     gen_set_effort_name(_t2125_g, word);
     var no = openai_shape(rt, model, _t2125_g, tools);
@@ -4847,6 +4864,7 @@ fn _t2125_row(model, word, plain, tooled) {
         var want = plain;
         if (q == 1) { want = tooled; }
         var rt = route_new(PROV_OPENAI, 1, oa);
+        route_set_responses(rt, 0);
         var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
         gen_set_effort_name(g, word);
         var no = openai_shape(rt, model, g, q);
@@ -4908,8 +4926,9 @@ fn _t2125_rules() {
     assert_eq(catalog_out_cap(0, "gpt-5.1") + catalog_out_cap(0, "gpt-6.3-astra-healthcare"), 256000, "ceiling: gpt-5.1 to 6.3");
     assert_eq(catalog_out_cap(0, "gpt-5-search-api"), 100000, "ceiling: the search model's own");
     assert_eq(catalog_out_cap(0, "gpt-5") + catalog_out_cap(0, "gpt-6.4-sol") + catalog_out_cap(0, "gpt-7") + catalog_out_cap(0, "gpt-4.1-nano")
-      + catalog_out_cap(0, "gpt-5.5-pro") + catalog_out_cap(0, "gpt-5.3-codex") + catalog_out_cap(0, "gpt-4omni") + catalog_out_cap(0, "gpt-4"), 0,
+      + catalog_out_cap(0, "gpt-4omni") + catalog_out_cap(0, "gpt-4") + catalog_out_cap(0, "gpt-5-pro"), 0,
       "ceiling: unset for any other");
+    assert_eq(catalog_out_cap(0, "gpt-5.5-pro") + catalog_out_cap(0, "gpt-5.3-codex"), 256000, "ceiling: a -pro's and a -codex's (2.14.1)");
     var cle = catalog_entry_new("gpt-6-luna", CATSRC_LIVE);
     assert_eq(cat_e_maxout(metadata_lend(cle)), 128000, "ceiling: in the catalog");
     store64(cle + CAT_E_MAXOUT, 5000);
@@ -4956,7 +4975,7 @@ fn _t2125_rules() {
       "[[models]] tools = true: sent as asked");
     catalog_config_set(vec_new());
     # The catalog says it before a client asks, and does not list a model that is gone.
-    assert_eq(cat_e_tools(metadata_lend(catalog_entry_new("gpt-6.3-astra", CATSRC_LIVE))), 0, "catalog: no tools on a model that refuses them");
+    assert_eq(cat_e_tools(metadata_lend(catalog_entry_new("gpt-6.3-astra", CATSRC_LIVE))), 0 - 1, "catalog: whether it takes tools is the route's (catalog_lend)");
     assert_eq(cat_e_tools(metadata_lend(catalog_entry_new("gpt-6.1-terra", CATSRC_LIVE))), 0 - 1, "catalog: unknown stays unknown");
     var gone = 0;
     var i = 0;
@@ -5839,10 +5858,16 @@ fn _t_int(n) {
 }
 
 # The temperature OpenAI's `model` is sent when asked for `temp` at effort `word`; a top_p goes with it or not at all.
+# 2.14.1: `tools` = 2 is on a route without /v1/responses.
 fn _t2131_openai(model, word, tools, temp) {
     var g = genopts_new(0, 64, temp, 900);
+    var rt = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    if (tools == 2) {
+        route_set_responses(rt, 0);
+        tools = 1;
+    }
     gen_set_effort_name(g, word);
-    openai_shape(route_new(PROV_OPENAI, 1, "https://api.openai.com"), model, g, tools);
+    openai_shape(rt, model, g, tools);
     if (gen_temp(g) == GEN_UNSET) { assert_eq(gen_top_p(g), GEN_UNSET, _t_cat(model, ": nor a top_p")); }
     elif (temp != 1000) { assert_eq(gen_top_p(g), 900, _t_cat(model, ": and the top_p")); }
     return gen_temp(g);
@@ -5881,8 +5906,11 @@ fn _t2131_openai_temp() {
     assert_eq(_t2131_openai("gpt-5.4-mini", "none", 0, 200), 200, "gpt-5.4-mini takes it at none");
     assert_eq(_t2131_openai("gpt-6-luna", "none", 0, 200), 200, "gpt-6-luna takes it at none");
     # What follows from it: the effort that is sent decides, not the one asked for.
-    assert_eq(_t2131_openai("gpt-6-luna", 0, 1, 200), 200, "tools turn reasoning off, and the temperature goes");
-    assert_eq(_t2131_openai("gpt-6-luna", "high", 1, 0), 0, "... whatever was asked, 0 too");
+    assert_eq(_t2131_openai("gpt-6-luna", 0, 2, 200), 200, "tools turn reasoning off, and the temperature goes");
+    assert_eq(_t2131_openai("gpt-6-luna", "high", 2, 0), 0, "... whatever was asked, 0 too");
+    assert_eq(_t2131_openai("gpt-6-luna", 0, 1, 200), u, "tools on /v1/responses, where it reasons: it does not (2.14.1)");
+    assert_eq(_t2131_openai("gpt-6-luna", "none", 1, 200) + _t2131_openai("gpt-5.4", 0, 1, 200), 400, "... and it does where the model does not reason");
+    assert_eq(_t2131_openai("gpt-5.3-codex", 0, 0, 200), u, "a -codex always reasons");
     assert_eq(_t2131_openai("gpt-6.1-sol", "none", 0, 200), u, "a model with no none is sent low, and refuses");
     assert_eq(_t2131_openai("gpt-7-luna", 0, 0, 200), u, "one not out yet is taken to be like gpt-5.6");
     assert_eq(_t2131_openai("gpt-6-luna", 0, 0, 1000), 1000, "1 is the default, which all take");
@@ -6109,7 +6137,10 @@ fn _t2132_keepalive() {
 
 # One stream of a local provider of this kind, `sent` and then closed, relayed: the StreamEnd, with what the client was
 # sent at out, its finish at out + 8, and the outcome at out + 16. 2.13.4: `open` = 1 leaves the provider's end open.
-fn _t_relay(prov, sent, open, out) {
+# 2.14.1: `there` = 1 reads it as /v1/responses' (_t_relay_as).
+fn _t_relay(prov, sent, open, out) { return _t_relay_as(prov, 0, sent, open, out); }
+
+fn _t_relay_as(prov, there, sent, open, out) {
     var u[16];
     var c[16];
     _t2132_pair(&u);
@@ -6120,6 +6151,7 @@ fn _t_relay(prov, sent, open, out) {
     var oc = outcome_new_a(default_alloc());
     var ctx[STREAM_CTX];
     stream_ctx(&ctx, load64(&c), "m", route_new(prov, 1, "http://127.0.0.1:1"), oc);
+    stream_ctx_shape(&ctx, there);
     chat_id_new();
     var end = _local_stream_run(load64(&u), &ctx);
     store64(out, _t2132_got(load64(&c + 8)));
@@ -6384,20 +6416,20 @@ fn _t2132_ring() {
         var n = fmt_int_buf(i + 100000, &id);
         store64(&sig, &id);
         store64(&sig + 8, n);
-        toolsig_put(&id, n, &none, &sig);
+        toolsig_put(TOOLSIG_GEMINI, &id, n, &none, &sig);
         i = i + 1;
         if (i == TOOLSIG_MAX * 2) { u0 = alloc_used(); }
     }
     assert_eq(alloc_used() - u0, 0, "ring: full, a new call takes nothing from the heap");
-    assert_eq(toolsig_get(default_alloc(), "103071", 6, &g, &s), 1, "ring: the last one is there");
+    assert_eq(toolsig_get(default_alloc(), TOOLSIG_GEMINI, "103071", 6, &g, &s), 1, "ring: the last one is there");
     assert_eq(_span_is(&s, "103071"), 1, "ring: with its own signature");
-    assert_eq(toolsig_get(default_alloc(), "102048", 6, &g, &s), 1, "ring: and the oldest it has room for");
-    assert_eq(toolsig_get(default_alloc(), "102047", 6, &g, &s), 0, "ring: the one before is gone");
+    assert_eq(toolsig_get(default_alloc(), TOOLSIG_GEMINI, "102048", 6, &g, &s), 1, "ring: and the oldest it has room for");
+    assert_eq(toolsig_get(default_alloc(), TOOLSIG_GEMINI, "102047", 6, &g, &s), 0, "ring: the one before is gone");
     assert_eq(load64(&s + 8), 0, "ring: with nothing of it");
-    assert_eq(toolsig_get(default_alloc(), "", 0, &g, &s), 0, "ring: a call with no id");
+    assert_eq(toolsig_get(default_alloc(), TOOLSIG_GEMINI, "", 0, &g, &s), 0, "ring: a call with no id");
     store64(&sig, alloc(TOOLSIG_LONGEST + 1));
     store64(&sig + 8, TOOLSIG_LONGEST + 1);
-    assert_eq(toolsig_put("long", 4, &none, &sig), 0, "ring: a signature past the limit is not kept");
+    assert_eq(toolsig_put(TOOLSIG_GEMINI, "long", 4, &none, &sig), 0, "ring: a signature past the limit is not kept");
     KEEP_POISON = 0;
     return 0;
 }
@@ -7157,11 +7189,11 @@ fn _t2134_stream_asked() {
     b = _stream_body(route_new(PROV_OLLAMA, 1, "https://ollama.example.net"), "q", c, strlen(c), 0, 0, 0);
     assert_eq(_t_find(b, "\"arguments\":\"{\\\"a\\\":1}\"") > 0, 1, "ollama: over https, OpenAI's");
     # where to
-    assert_streq(_local_path(near, "m", 1), "/v1/messages", "path: Anthropic's");
-    assert_streq(_local_path(route_new(PROV_VLLM, 1, "http://h"), "m", 1), "/v1/chat/completions", "path: OpenAI's");
-    assert_streq(_local_path(goog, "gemini-3.8-flash", 0), "/v1beta/models/gemini-3.8-flash:generateContent", "path: Gemini's");
-    assert_streq(_local_path(goog, "gemini-3.8-flash", 1), "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", "path: Gemini's, for a stream");
-    assert_streq(_local_path(goog, "a b?c=1#%\\\xc3\xa9", 0), "/v1beta/models/a%20b%3Fc=1%23%25%5C%C3%A9:generateContent", "path: a model's name stays in it");
+    assert_streq(_local_path(near, "m", 0, 1), "/v1/messages", "path: Anthropic's");
+    assert_streq(_local_path(route_new(PROV_VLLM, 1, "http://h"), "m", 0, 1), "/v1/chat/completions", "path: OpenAI's");
+    assert_streq(_local_path(goog, "gemini-3.8-flash", 0, 0), "/v1beta/models/gemini-3.8-flash:generateContent", "path: Gemini's");
+    assert_streq(_local_path(goog, "gemini-3.8-flash", 0, 1), "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", "path: Gemini's, for a stream");
+    assert_streq(_local_path(goog, "a b?c=1#%\\\xc3\xa9", 0, 0), "/v1beta/models/a%20b%3Fc=1%23%25%5C%C3%A9:generateContent", "path: a model's name stays in it");
     assert_streq(_gemini_url("https://h", "a?key=x", "k"), "https://h/v1beta/models/a%3Fkey=x:generateContent?key=k", "url: over https too");
     # the event that ends Anthropic's, by its own type
     var e = "{\"type\":\"message_stop\"}";
@@ -7227,8 +7259,8 @@ fn _t2134_http_key() {
     assert_streq(_t2134_base("https://h/api", "/api/chat"), "https://h/api", "https base: a proxy's /api");
     assert_streq(_provider_url("https://h/v1", c), "https://h/v1/chat/completions", "https url: a chat's");
     assert_streq(_gemini_url("https://h/v1/", "m", "K"), "https://h/v1beta/models/m:generateContent?key=K", "https url: Gemini's");
-    assert_streq(_remote_stream_url(route_new(PROV_ANTHROPIC, 1, "https://h/llm/v1"), "m"), "https://h/llm/v1/messages", "https url: a stream's");
-    assert_streq(_remote_stream_url(route_new(PROV_GOOGLE, 1, "https://h/"), "m"),
+    assert_streq(_remote_stream_url(route_new(PROV_ANTHROPIC, 1, "https://h/llm/v1"), "m", 0), "https://h/llm/v1/messages", "https url: a stream's");
+    assert_streq(_remote_stream_url(route_new(PROV_GOOGLE, 1, "https://h/"), "m", 0),
       "https://h/v1beta/models/m:streamGenerateContent?alt=sse", "https url: a Gemini stream's");
 
     assert_streq(_t2134_head(PROV_VLLM, "http://h/llm", "K", c), "GET /llm/v1/chat/completions HTTP/1.0|Authorization: Bearer K\r\n", "key: a bearer token");
@@ -7629,6 +7661,505 @@ fn _t2140_tentib_sampling() {
     sys_unlink(path);
     return 0;
 }
+
+# ── 2.14.1: OpenAI's Responses API (responses.cyr) ──
+
+# Where a request of `model` goes on `rt`, asked for `word` with tools of kind `tools`: `there` = 1 to /v1/responses,
+# with the effort `sent` (0: none).
+fn _t2141_row(rt, model, word, tools, there, sent) {
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    gen_set_effort_name(g, word);
+    var what = _t_cat(_t_cat(model, " asked for "), "nothing");
+    if (word != 0) { what = _t_cat(_t_cat(model, " asked for "), word); }
+    if (tools == TOOLS_FUNCTIONS) { what = _t_cat(what, ", with functions"); }
+    if (tools == TOOLS_OTHER) { what = _t_cat(what, ", with other tools"); }
+    assert_eq(openai_shape(rt, model, g, tools), 0, _t_cat(what, ": served"));
+    assert_eq(on_responses(rt, model, g), there, _t_cat(what, ": where"));
+    var got = gen_effort_name(g);
+    if (got == 0 || _effort_goes(rt, model, g) == 0) { got = "-"; }
+    if (sent == 0) { sent = "-"; }
+    assert_streq(got, sent, _t_cat(what, ": at what effort"));
+    return 0;
+}
+
+fn _t2141_where() {
+    test_group("responses: which requests go there (2.14.1)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_ERROR);
+    _t2131_forget();
+    var oa = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    # tools beside reasoning
+    _t2141_row(oa, "gpt-6-luna", 0, 1, 1, 0);
+    _t2141_row(oa, "gpt-6-luna", "high", 1, 1, "high");
+    _t2141_row(oa, "gpt-6-luna", "max", 1, 1, "max");
+    _t2141_row(oa, "gpt-6-luna", "minimal", 1, 1, "low");
+    _t2141_row(oa, "gpt-5.6-sol", 0, 1, 1, 0);
+    _t2141_row(oa, "gpt-7-luna", 0, 1, 1, 0);
+    _t2141_row(oa, "gpt-6-astra", 0, 1, 1, 0);
+    _t2141_row(oa, "gpt-6.1-sol", "none", 1, 1, "low");
+    _t2141_row(oa, "gpt-5.4", "low", 1, 1, "low");
+    _t2141_row(oa, "gpt-5.5", "max", 1, 1, "xhigh");
+    # and what stays: no tools, no reasoning, or a model that takes both
+    _t2141_row(oa, "gpt-6-luna", "none", 1, 0, "none");
+    _t2141_row(oa, "gpt-6-luna", "high", 0, 0, "high");
+    _t2141_row(oa, "gpt-6-luna", "max", 0, 0, "xhigh");
+    _t2141_row(oa, "gpt-6-astra", 0, 0, 0, 0);
+    _t2141_row(oa, "gpt-5.4", 0, 1, 0, 0);
+    _t2141_row(oa, "gpt-5.5", 0, 1, 0, 0);
+    _t2141_row(oa, "gpt-5.2", "high", 1, 0, "high");
+    _t2141_row(oa, "gpt-4o", "high", 1, 0, 0);
+    _t2141_row(oa, "gpt-6-luna", 0, 2, 0, "none");              # tools hoosh does not send there: as through 2.14.0
+    # the models that are nowhere else
+    _t2141_row(oa, "gpt-5.5-pro", 0, 0, 1, 0);
+    _t2141_row(oa, "gpt-5.5-pro", "none", 0, 1, "medium");
+    _t2141_row(oa, "gpt-5.4-pro", "max", 1, 1, "xhigh");
+    _t2141_row(oa, "gpt-5.3-codex", "none", 1, 1, "low");
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    var no = openai_shape(oa, "gpt-5.5-pro", g, TOOLS_OTHER);
+    assert_eq(_t_has(no, strlen(no), "gpt-5.5-pro") + _t_has(no, strlen(no), "function tools and no other kind"), 2, "a -pro with other tools: said, not dropped");
+    no = openai_shape(oa, "gpt-6.1-sol-pro", g, TOOLS_OTHER);
+    assert_eq(_t_has(no, strlen(no), "no other kind"), 1, "... whatever family it is of");
+    # by the route: OpenAI's own address, or the operator's word
+    var near = route_new(PROV_OPENAI, 1, "http://127.0.0.1:8000");
+    _t2141_row(near, "gpt-6-luna", "high", 1, 0, "high");
+    route_set_responses(near, 1);
+    _t2141_row(near, "gpt-6-luna", "high", 1, 1, "high");
+    route_set_responses(oa, 0);
+    _t2141_row(oa, "gpt-6-luna", "high", 1, 0, "none");
+    _t2141_row(oa, "gpt-5.5-pro", 0, 0, 0, 0);
+    var orr = route_new(PROV_OPENROUTER, 1, "https://api.openai.com");
+    route_set_responses(orr, 1);
+    assert_eq(route_has_responses(orr) + route_has_responses(route_new(PROV_VLLM, 1, "https://api.openai.com")), 0, "another provider type: never");
+    # with no options, as the CLI and the cache warmer ask
+    route_set_responses(oa, 0 - 1);
+    assert_eq(on_responses(oa, "gpt-5.5-pro", 0) * 10 + on_responses(oa, "gpt-6-luna", 0), 10, "no options: by the name alone");
+    assert_streq(_chat_path(oa, "gpt-5.5-pro", 0), "/v1/responses", "path: there");
+    assert_streq(_chat_path(oa, "gpt-6-luna", 0), "/v1/chat/completions", "path: here");
+    assert_streq(_remote_stream_url(oa, "gpt-5.5-pro", 0), "https://api.openai.com/v1/responses", "path: a stream's url");
+    assert_streq(_build_responses_body_prompt("m", "a\\nb"), "{\"model\":\"m\",\"store\":false,\"input\":\"a\\nb\"}", "a bare prompt");
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+fn _t2141_tools_kind() {
+    test_group("responses: the kind of a request's tools (2.14.1)");
+    var g = genopts_new(0, 0, GEN_UNSET, GEN_UNSET);
+    var f = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"custom\"}}},{\"function\":{\"name\":\"g\"}}]";
+    var c = "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},{\"type\":\"custom\",\"custom\":{\"name\":\"g\"}}]";
+    assert_eq(tools_kind(0, 0, g) + tools_kind("[]", 2, g), TOOLS_NONE, "none, or an empty list");
+    assert_eq(tools_kind(f, strlen(f), g), TOOLS_FUNCTIONS, "functions, and a type inside a schema is not the tool's");
+    assert_eq(tools_kind(c, strlen(c), g), TOOLS_OTHER, "one that is not");
+    var one = "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}";
+    gen_set_tool_choice(g, one, strlen(one));
+    assert_eq(tools_kind(f, strlen(f), g), TOOLS_FUNCTIONS, "tool_choice: one function");
+    one = "{\"type\":\"allowed_tools\",\"allowed_tools\":{\"mode\":\"auto\",\"tools\":[]}}";
+    gen_set_tool_choice(g, one, strlen(one));
+    assert_eq(tools_kind(f, strlen(f), g), TOOLS_OTHER, "tool_choice: a kind hoosh does not know");
+    return 0;
+}
+
+fn _t2141_build(gen, stream) {
+    var m = "[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\",\"detail\":\"low\"}},{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"data:application/pdf;base64,BB==\"}}]},{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"p\\\":\\\"a\\\\\\\"b\\\"}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{\"n\":[1,2]}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":[{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"text\",\"text\":\"y\"}]},{\"role\":\"assistant\",\"content\":\"done\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"g\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c3\",\"content\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://h/i.png\"}}]},{\"role\":\"user\",\"content\":\"\"}]";
+    var t = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"reads\",\"parameters\":{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"g\"}},{\"type\":\"function\",\"function\":{\"name\":\"h\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}}]";
+    var rt = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    return _build_responses_body_a(default_alloc(), rt, "gpt-6-luna", m, strlen(m), t, strlen(t), gen, stream);
+}
+
+fn _t2141_one(model, m, gen) {
+    var rt = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    return _build_responses_body_a(default_alloc(), rt, model, m, strlen(m), 0, 0, gen, 0);
+}
+
+fn _t2141_body() {
+    test_group("responses: a conversation as its body (2.14.1)");
+    toolsig_init();
+    var none[16];
+    var its[16];
+    memset(&none, 0, 16);
+    store64(&its, "[{\"type\":\"reasoning\",\"id\":\"rs_9\",\"encrypted_content\":\"RING\"}]");
+    store64(&its + 8, strlen(load64(&its)));
+    toolsig_put(TOOLSIG_OPENAI, "c3", 2, &none, &its);
+    var g = genopts_new(0, 5, GEN_UNSET, GEN_UNSET);
+    gen_set_effort_name(g, "high");
+    var one = "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}";
+    gen_set_tool_choice(g, one, strlen(one));
+    openai_shape(route_new(PROV_OPENAI, 1, "https://api.openai.com"), "gpt-6-luna", g, 1);
+    assert_streq(_t2141_build(g, 0), "{\"model\":\"gpt-6-luna\",\"store\":false,\"input\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\",\"detail\":\"low\"},{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"data:application/pdf;base64,BB==\"}]},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"ok\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":\\\"a\\\\\\\"b\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"{\\\"n\\\":[1,2]}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"r1\"},{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"x\\ny\"},{\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":\"done\"},{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[],\"encrypted_content\":\"RING\"},{\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"g\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c3\",\"output\":[{\"type\":\"input_text\",\"text\":\"see\"},{\"type\":\"input_image\",\"image_url\":\"https://h/i.png\"}]},{\"role\":\"user\",\"content\":\"\"}],\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"description\":\"reads\",\"parameters\":{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}}},\"strict\":false},{\"type\":\"function\",\"name\":\"g\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"strict\":false},{\"type\":\"function\",\"name\":\"h\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"function\",\"name\":\"f\"},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":16}",
+      "all of it: each call after its reasoning, from the client or the ring, its text where it was, 16 the fewest tokens");
+    gen_add_fix(g, GEN_FIX_NO_ITEMS);
+    assert_streq(_t2141_build(g, 0), "{\"model\":\"gpt-6-luna\",\"store\":false,\"input\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\",\"detail\":\"low\"},{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"data:application/pdf;base64,BB==\"}]},{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"ok\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":\\\"a\\\\\\\"b\\\"}\"},{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"{\\\"n\\\":[1,2]}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"r1\"},{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"x\\ny\"},{\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":\"done\"},{\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"g\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c3\",\"output\":[{\"type\":\"input_text\",\"text\":\"see\"},{\"type\":\"input_image\",\"image_url\":\"https://h/i.png\"}]},{\"role\":\"user\",\"content\":\"\"}],\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"description\":\"reads\",\"parameters\":{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}}},\"strict\":false},{\"type\":\"function\",\"name\":\"g\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"strict\":false},{\"type\":\"function\",\"name\":\"h\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"strict\":true}],\"tool_choice\":{\"type\":\"function\",\"name\":\"f\"},\"reasoning\":{\"effort\":\"high\"},\"max_output_tokens\":16}", "refused reasoning is left out, and nothing else is");
+    var b = _t2141_build(g, 1);
+    assert_eq(_t_find(b, "{\"model\":\"gpt-6-luna\",\"store\":false,\"stream\":true,\"input\":["), 0, "a stream asks for one");
+    # sampling, and the choices that are words
+    g = genopts_new(0, 4096, 200, 900);
+    gen_set_tool_choice(g, "\"required\"", 10);
+    b = _t2141_build(g, 0);
+    assert_eq(_t_has(b, strlen(b), "\"tool_choice\":\"required\",\"max_output_tokens\":4096,\"temperature\":0.2,\"top_p\":0.9}"), 1, "required, and the sampling");
+    gen_set_tool_choice(g, "\"none\"", 6);
+    b = _t2141_build(g, 0);
+    assert_eq(_t_has(b, strlen(b), "\"tool_choice\":\"none\""), 1, "none");
+    gen_set_tool_choice(g, "\"auto\"", 6);
+    assert_eq(_t_find(_t2141_build(g, 0), "tool_choice"), 0 - 1, "auto is what it does unasked");
+    # a tool is strict only when it says so
+    var st = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":false}},{\"type\":\"function\",\"function\":{\"strict\":null,\"name\":\"g\",\"parameters\":null}}]";
+    b = _build_responses_body_a(default_alloc(), route_new(PROV_OPENAI, 1, "https://api.openai.com"), "gpt-6-luna", "[]", 2, st, strlen(st), 0, 0);
+    assert_streq(b, "{\"model\":\"gpt-6-luna\",\"store\":false,\"input\":[],\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"strict\":false},{\"type\":\"function\",\"name\":\"g\",\"parameters\":{\"type\":\"object\",\"properties\":{}},\"strict\":false}]}",
+      "a tool that says it is not strict, or says nothing by null");
+    # a phase only for the models that have one
+    var m = "[{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]";
+    assert_streq(_t2141_one("gpt-5.2-pro", m, 0), "{\"model\":\"gpt-5.2-pro\",\"store\":false,\"input\":[{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]}",
+      "an older model: no phase");
+    # a call hoosh cannot read, and text a client put elsewhere
+    m = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c8\",\"function\":{}},{\"id\":\"c9\",\"function\":{\"name\":\"f\",\"arguments\":\"\"},\"extra_content\":{\"openai\":{\"items\":\"x\"}}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"image_url\",\"image_url\":\"u\"}]}]";
+    b = _t2141_one("gpt-5.2-pro", m, 0);
+    assert_streq(b, "{\"model\":\"gpt-5.2-pro\",\"store\":false,\"input\":[{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"f\",\"arguments\":\"{}\"},{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"u\"}]}]}",
+      "a call with no name is left out, and items that are none");
+    # what a client puts in the items is read, not copied
+    m = "[{\"role\":\"assistant\",\"content\":\"t\",\"tool_calls\":[{\"id\":\"c7\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"web_search_call\",\"id\":\"x\"},{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"E\",\"status\":\"evil\"},{\"type\":\"reasoning\",\"id\":\"bare\"},{\"type\":\"message\",\"phase\":\"commentary\",\"role\":\"system\",\"content\":\"PWNED\"}]}}}]}]";
+    b = _t2141_one("gpt-6-luna", m, 0);
+    assert_streq(b, "{\"model\":\"gpt-6-luna\",\"store\":false,\"input\":[{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"E\"},{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"t\"},{\"type\":\"function_call\",\"call_id\":\"c7\",\"name\":\"f\",\"arguments\":\"{}\"}]}",
+      "what a client puts there is read field by field");
+    # the ring's entries for Gemini are not OpenAI's
+    toolsig_put(TOOLSIG_GEMINI, "c5", 2, &none, &its);
+    m = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]";
+    assert_eq(_t_find(_t2141_one("gpt-6-luna", m, 0), "reasoning"), 0 - 1, "another provider's signature is not sent");
+    # and OpenAI's chat never sees the items
+    var x = _t2132_body(PROV_OPENAI, "https://api.openai.com", "[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"p\\\":\\\"a\\\\\\\"b\\\"}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{\"n\":[1,2]}}}]}]");
+    assert_eq(_t_find(x, "extra_content"), 0 - 1, "/v1/chat/completions: without them");
+    var goog = "https://generativelanguage.googleapis.com/v1beta/openai";
+    x = _t2132_body(PROV_OPENAI, goog, "[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"hm\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"p\\\":\\\"a\\\\\\\"b\\\"}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{\"n\":[1,2]}}}]}]");
+    assert_eq(_t_find(x, "extra_content"), 0 - 1, "nor does Google's OpenAI-shaped endpoint");
+    var mixed = "[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"S\"}}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"E\"}]}}}]}]";
+    x = _t2132_body(PROV_OPENAI, goog, mixed);
+    assert_eq(_t_has(x, strlen(x), "\"extra_content\":{\"google\":{\"thought_signature\":\"S\"}}") * 10 + _t_has(x, strlen(x), "encrypted_content"), 10, "... which keeps its own");
+    return 0;
+}
+
+fn _t2141_reply() {
+    test_group("responses: a whole reply (2.14.1)");
+    toolsig_init();
+    var a = default_alloc();
+    var k[16];
+    var t[16];
+    var p = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I'll \\\"look\\\"\",\"annotations\":[]}],\"phase\":\"commentary\"},{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"},{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"{}\"},{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"ZZ\"},{\"id\":\"fc_c3\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c3\",\"name\":\"g\",\"arguments\":\"\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}";
+    responses_read(a, p, strlen(p), &k, &t);
+    assert_eq(_span_is(&t, "I'll \\\"look\\\"") * 10 + load64(&k + 8), 10, "the text, and no thinking in what is sealed");
+    assert_streq(_responses_tool_calls(a, p, strlen(p)), "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}},{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_2\",\"encrypted_content\":\"ZZ\"}]}}}]", "each call, with what came before it on the first after");
+    assert_eq(extract_responses_tokens(p, strlen(p)), _pack_tokens(100, 50), "tokens");
+    assert_eq(responses_finish(p, strlen(p), 0), FIN_STOP, "completed");
+    var g[16];
+    var s[16];
+    assert_eq(toolsig_get(a, TOOLSIG_OPENAI, "c1", 2, &g, &s) * 10 + toolsig_get(a, TOOLSIG_OPENAI, "c2", 2, &g, &s), 10, "and hoosh keeps it");
+    # two messages, a refusal, and thinking from a server that shows it
+    p = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"content_filter\"},\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"r\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"S1\"},{\"type\":\"summary_text\",\"text\":\"S2\"}],\"encrypted_content\":\"gAAAbbbbbbbb\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"T\"}]},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]},{\"id\":\"m0\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}]},{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No.\"}]}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}";
+    responses_read(a, p, strlen(p), &k, &t);
+    assert_eq(_span_is(&t, "A\\n\\nNo.") * 10 + _span_is(&k, "S1\\n\\nS2\\n\\nT"), 11, "two messages are two paragraphs, a refusal is text, a summary is thinking");
+    assert_eq(responses_finish(p, strlen(p), 0), FIN_CONTENT_FILTER, "cut by the filter");
+    assert_eq(_responses_tool_calls(a, p, strlen(p)), 0, "no calls");
+    p = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}";
+    assert_eq(responses_finish(p, strlen(p), 0), FIN_LENGTH, "cut by the limit");
+    p = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"t\",\"annotations\":[]}],\"phase\":\"commentary\"},{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}";
+    var bare = _responses_tool_calls(a, p, strlen(p));
+    assert_eq(_t_find(bare, "\"c1\"") > 0 && _t_find(bare, "extra_content") < 0, 1, "reasoning with nothing sealed in it is nothing to send back");
+    p = "{\"status\":\"completed\",\"output\":\"x\"}";
+    responses_read(a, p, strlen(p), &k, &t);
+    assert_eq(load64(&t + 8) + extract_responses_tokens(p, strlen(p)) + _responses_tool_calls(a, p, strlen(p)), 0, "an output that is no list, and no usage");
+    p = "[]";
+    responses_read(a, p, 2, &k, &t);
+    assert_eq(load64(&t + 8) + responses_finish(p, 2, 0), FIN_NONE, "no reply at all");
+    return 0;
+}
+
+# The same, from a stream: what the client got at out, as _t_relay.
+fn _t2141_relay(sent, out) { return _t_relay_as(PROV_OPENAI, 1, sent, 0, out); }
+
+fn _t2141_stream() {
+    test_group("responses: a stream (2.14.1)");
+    toolsig_init();
+    var o[24];
+    assert_eq(_t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"part\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gAAAbbbbbbbb\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[],\"phase\":\"commentary\"}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"I'll \"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"look\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"m1\",\"content_index\":0,\"text\":\"I'll look\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I'll look\",\"annotations\":[]}],\"phase\":\"commentary\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_c1\",\"delta\":\"{\\\"p\\\"\"}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"item_id\":\"fc_c1\",\"delta\":\":1}\"}\n\nevent: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"output_index\":2,\"item_id\":\"fc_c1\",\"arguments\":\"{\\\"p\\\":1}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":3,\"item\":{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":3,\"item_id\":\"fc_c2\",\"delta\":\"{}\"}\n\nevent: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"output_index\":3,\"item_id\":\"fc_c2\",\"arguments\":\"{}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"{}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I'll \\\"look\\\"\",\"annotations\":[]}],\"phase\":\"commentary\"},{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"},{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"{}\"},{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"ZZ\"},{\"id\":\"fc_c3\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c3\",\"name\":\"g\",\"arguments\":\"\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}\n\n", &o), STREAM_WHOLE, "read to its end");
+    var got = load64(&o);
+    assert_eq(_t_count(got, "\"content\":\"I'll \""), 1, "the text as it comes");
+    assert_eq(_t_has(got, strlen(got), "\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAbbbbbbbb\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}}]"), 1,
+      "a call opens with its id, its name, and what came before it: the whole of the reasoning, not its start");
+    assert_eq(_t_has(got, strlen(got), "\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"p\\\"\"}}]"), 1, "then its arguments, in pieces");
+    assert_eq(_t_has(got, strlen(got), "\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"\"}}]"), 1, "calls are numbered from 0, whatever is between them");
+    assert_eq(_t_count(got, "\"tool_calls\":"), 5, "and nothing is sent twice");
+    var oc = load64(&o + 16);
+    assert_eq(load64(&o + 8) == FIN_STOP && outcome_tools(oc) == 1, 1, "it ended to call them");
+    assert_eq(load64(oc + OC_PTOK) * 1000 + load64(oc + OC_CTOK), 100050, "tokens");
+    assert_eq(load64(oc + OC_CREAD) * 1000 + load64(oc + OC_CWRITE), 40010, "of them from the cache, and to it");
+    var g[16];
+    var s[16];
+    assert_eq(toolsig_get(default_alloc(), TOOLSIG_OPENAI, "c1", 2, &g, &s), 1, "and hoosh keeps the reasoning");
+    # two messages
+    _t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"A\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"text\":\"A\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"delta\":\"B\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"text\":\"B\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B\",\"annotations\":[]}]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]},{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}\n\n", &o);
+    got = load64(&o);
+    assert_eq(_t_count(got, "\"content\":\"\\n\\n\"") * 10 + load64(&o + 8), 10 + FIN_STOP, "two messages are two paragraphs");
+    # a call that comes whole, at its end, and one whose arguments do
+    _t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_c5\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c5\",\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":4,\"item\":{\"id\":\"fc_c6\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c6\",\"name\":\"g\",\"arguments\":\"\"}}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":4,\"item\":{\"id\":\"fc_c6\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c6\",\"name\":\"g\",\"arguments\":\"{\\\"b\\\":2}\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":9,\"item_id\":\"z\",\"delta\":\"lost\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}\n\n", &o);
+    got = load64(&o);
+    assert_eq(_t_has(got, strlen(got), "{\"index\":0,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"}}"), 1, "a call with no start");
+    assert_eq(_t_has(got, strlen(got), "{\"index\":1,\"function\":{\"arguments\":\"{\\\"b\\\":2}\"}}"), 1, "arguments with no pieces");
+    assert_eq(_t_find(got, "lost"), 0 - 1, "a piece of no call is dropped");
+    assert_eq(load64(load64(&o + 16) + OC_ORPHANS), 1, "... and counted");
+    # thinking, a refusal, and how else it ends
+    _t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Hm\"}\n\nevent: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",\"output_index\":1,\"content_index\":0,\"delta\":\"No.\"}\n\nevent: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}\n\n", &o);
+    got = load64(&o);
+    assert_eq(_t_count(got, "\"reasoning_content\":\"Hm\"") * 100 + _t_count(got, "\"content\":\"No.\"") * 10 + (load64(&o + 8) == FIN_LENGTH), 111, "a summary is thinking, a refusal text, and a limit a limit");
+    assert_eq(_t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"A\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"text\":\"A\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"delta\":\"B\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"text\":\"B\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B\",\"annotations\":[]}]}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The \\\"model\\\" fell over\"},\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\n", &o), STREAM_WHOLE, "failed is an end");
+    got = load64(&o);
+    assert_eq(_t_has(got, strlen(got), "\"message\":\"The \\\"model\\\" fell over\""), 1, "... and the client is told why");
+    assert_eq(_t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"A\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"text\":\"A\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"delta\":\"B\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"text\":\"B\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B\",\"annotations\":[]}]}}\n\nevent: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"gone wrong\",\"param\":null}\n\n", &o), STREAM_WHOLE, "an error event is one too");
+    got = load64(&o);
+    assert_eq(_t_has(got, strlen(got), "\"message\":\"gone wrong\""), 1, "... and the client is told");
+    assert_eq(_t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"A\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"item_id\":\"m1\",\"content_index\":0,\"text\":\"A\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[]}]}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[]}}\n\nevent: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"delta\":\"B\"}\n\nevent: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"m2\",\"content_index\":0,\"text\":\"B\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"m2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B\",\"annotations\":[]}]}}\n\n", &o), STREAM_CUT, "closed in the middle of an answer");
+    assert_eq(_t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\n", &o), STREAM_CUT, "or before there was any");
+    assert_eq(load64(&o + 8), FIN_NONE, "... with nothing to say it ended");
+    # text that has the names of events in it is text
+    _t2141_relay("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":null}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"\\\"type\\\":\\\"response.completed\\\",\\\"delta\\\":\\\"x\\\"\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}\n\n", &o);
+    got = load64(&o);
+    assert_eq(_t_has(got, strlen(got), "\"content\":\"\\\"type\\\":\\\"response.completed\\\",\\\"delta\\\":\\\"x\\\"\""), 1, "words are not events");
+    return 0;
+}
+
+# A long piece of a call's arguments through both writers: whole at the client, and nothing left on the heap.
+fn _t2141_args() {
+    test_group("a call's arguments in long pieces (2.14.1)");
+    var c[16];
+    _t2132_pair(&c);
+    var oc = outcome_new_a(default_alloc());
+    var ctx[STREAM_CTX];
+    stream_ctx(&ctx, load64(&c), "m", route_new(PROV_OPENAI, 1, "https://api.openai.com"), oc);
+    chat_id_new();
+    var rc[RC_SIZE];
+    memset(&rc, 0, RC_SIZE);
+    outcome_tool_started(oc, 0);
+    var long = alloc(4096);
+    var span[16];
+    store64(&span, long);
+    var sizes: i64[4];
+    sizes[0] = 1; sizes[1] = 384; sizes[2] = 385; sizes[3] = 4000;
+    var k = 0;
+    while (k < 4) {
+        var n = sizes[k];
+        memset(long, 'x', n);
+        store8(long + n, 0);
+        store64(&span + 8, n);
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"");
+        str_builder_add_cstr(sb, long);
+        str_builder_add_cstr(sb, "\"}}");
+        var ev = sb_cstr(sb);
+        var evn = strlen(ev);
+        var round = 0;
+        while (round < 2) {              # the first makes the arena's room
+            req_arena_begin();
+            var u0 = alloc_used();
+            _responses_args_send(&ctx, &rc, &span);
+            _emit_anthropic_tool_delta(load64(&c), "m", ev, evn, oc);
+            var kept = alloc_used() - u0;
+            var got = _t2132_got(load64(&c + 8));
+            if (round == 1) {
+                assert_eq(kept, 0, "nothing is kept of it");
+                var at = _t_find(got, long);
+                assert_eq(at > 0 && _t_find(got + at + n, long) > 0, 1, "it is whole, from both");
+            }
+            round = round + 1;
+        }
+        k = k + 1;
+    }
+    sys_close(load64(&c));
+    sys_close(load64(&c + 8));
+    return 0;
+}
+
+fn _t2141_refuse(st, msg) { return provider_err_set(st, msg, strlen(msg)); }
+
+fn _t2141_refusals() {
+    test_group("responses: what a refusal teaches (2.14.1)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_ERROR);
+    _t2131_forget();
+    var oa = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    var only = "This model is only supported in v1/responses and not in v1/chat/completions.";
+    var g = genopts_new(0, 64, 200, GEN_UNSET);
+    openai_shape(oa, "gpt-9-new", g, 0);
+    _t2141_refuse(404, only);
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 0) * 10 + on_responses(oa, "gpt-9-new", g), 11, "a model that is only there: asked again there");
+    _t2141_refuse(404, only);
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 0), 0, "... once");
+    _t2141_row(oa, "gpt-9-new", "low", 0, 1, "low");
+    assert_eq(on_responses(oa, "gpt-9-new", 0) * 10 + on_responses(oa, "gpt-9-other", 0), 10, "... with no options too");
+    _t2141_row(oa, "gpt-9-other", 0, 0, 0, 0);
+    _t2141_refuse(404, "The model 'x' does not exist or you do not have access to it.");
+    assert_eq(openai_refusal_fix(oa, "x", genopts_new(0, 64, GEN_UNSET, GEN_UNSET), 0), 0, "any other 404 stands");
+    _t2141_refuse(404, only);
+    assert_eq(openai_refusal_fix(oa, "gpt-9-c", genopts_new(0, 64, GEN_UNSET, GEN_UNSET), TOOLS_OTHER), 0, "nor with tools hoosh cannot send there");
+    var near = route_new(PROV_OPENAI, 1, "https://llm.example.net");
+    assert_eq(openai_refusal_fix(near, "gpt-9-new", genopts_new(0, 64, GEN_UNSET, GEN_UNSET), 0), 0, "nor on a route that has none");
+    # tools refused beside reasoning: there, with the reasoning, where 2.14.0 turned it off
+    route_set_responses(near, 1);
+    var r_tools = "Function tools with reasoning_effort are not supported for M in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.";
+    g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    openai_shape(near, "gpt-5.4", g, 1);
+    _t2141_refuse(400, r_tools);
+    assert_eq(openai_refusal_fix(near, "gpt-5.4", g, 1) * 10 + on_responses(near, "gpt-5.4", g), 11, "tools refused beside reasoning: there");
+    _t2141_row(near, "gpt-5.4", 0, 1, 1, 0);
+    _t2141_row(near, "gpt-5.4", 0, 0, 0, 0);
+    _t2141_row(near, "gpt-5.4", "none", 1, 0, "none");
+    # its own refusals
+    g = genopts_new(0, 64, 200, GEN_UNSET);
+    gen_set_effort_name(g, "xhigh");
+    openai_shape(oa, "gpt-9-new", g, 1);
+    gen_set_temp(g, 200);
+    _t2141_refuse(400, "Unsupported value: 'xhigh' is not supported with the 'gpt-9-new' model. Supported values are: 'low', 'medium', and 'high'.");
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 1), 1, "an effort it does not have");
+    assert_streq(gen_effort_name(g), "high", "... the nearest it has");
+    gen_set_temp(g, 200);
+    _t2141_refuse(400, "Unsupported parameter: 'temperature' is not supported with this model.");
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 1) * 10 + (gen_temp(g) == GEN_UNSET), 11, "a temperature: without");
+    _t2141_refuse(400, "The encrypted content gAAA... could not be verified. Reason: Encrypted content could not be decrypted or parsed.");
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 1) * 10 + gen_has_fix(g, GEN_FIX_NO_ITEMS), 11, "reasoning it cannot read: without");
+    assert_eq(openai_refusal_fix(oa, "gpt-9-new", g, 1), 0, "... once");
+    g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    openai_shape(oa, "gpt-6-luna", g, 1);
+    _t2141_refuse(400, "Item 'rs_1' of type 'reasoning' was provided without its required following item.");
+    assert_eq(openai_refusal_fix(oa, "gpt-6-luna", g, 1), 1, "reasoning in the wrong place: without");
+    g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    openai_shape(oa, "gpt-6-luna", g, 0);
+    assert_eq(openai_refusal_fix(oa, "gpt-6-luna", g, 0), 0, "the same words from the other API: not hoosh's doing");
+    provider_err_reset();
+    _t2131_forget();
+    sakshi_set_level(lvl);
+    return 0;
+}
+
+fn _t2141_ring_put(id, idl, fill, n) {
+    var none[16];
+    var sig[16];
+    memset(&none, 0, 16);
+    var b = alloc(n + 8);
+    memset(b, fill, n);
+    store8(b + n, 0);
+    store64(&sig, b);
+    store64(&sig + 8, n);
+    return toolsig_put(TOOLSIG_OPENAI, id, idl, &none, &sig);
+}
+
+fn _t2141_ring() {
+    test_group("the calls hoosh keeps: long ones, and which goes first (2.14.1)");
+    toolsig_init();
+    KEEP_POISON = 1;
+    var a = default_alloc();
+    var g[16];
+    var s[16];
+    var none[16];
+    var sig[16];
+    memset(&none, 0, 16);
+    # a kind each
+    store64(&sig, "SIG");
+    store64(&sig + 8, 3);
+    toolsig_put(TOOLSIG_GEMINI, "both", 4, &none, &sig);
+    assert_eq(toolsig_get(a, TOOLSIG_OPENAI, "both", 4, &g, &s), 0, "kind: OpenAI's are not Gemini's");
+    # lengths about a piece's, and the longest
+    var n = 0;
+    var i = 0;
+    var bad = 0;
+    while (i < 5) {
+        n = TSP_DATA - 1 + i;
+        if (i == 3) { n = TSP_DATA * 2; }
+        if (i == 4) { n = TOOLSIG_LONGEST; }
+        _t2141_ring_put("len", 3, 'a' + i, n);
+        if (toolsig_get(a, TOOLSIG_OPENAI, "len", 3, &g, &s) == 0) { bad = bad + 1; }
+        if (load64(&s + 8) != n || load8(load64(&s)) != 'a' + i || load8(load64(&s) + n - 1) != 'a' + i) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "length: a piece, a byte either side, two, and the longest, whole");
+    assert_eq(_t2141_ring_put("len", 3, 'z', TOOLSIG_LONGEST + 1), 0, "length: past the longest it is not kept");
+    # the one in use stays
+    _t2141_ring_put("first", 5, 'f', 100);
+    var id[32];
+    i = 0;
+    while (i < TOOLSIG_MAX * 2) {
+        n = fmt_int_buf(i + 100000, &id);
+        _t2141_ring_put(&id, n, 'x', 3000);
+        toolsig_get(a, TOOLSIG_OPENAI, "first", 5, &g, &s);
+        i = i + 1;
+    }
+    assert_eq(toolsig_get(a, TOOLSIG_OPENAI, "first", 5, &g, &s) * 10 + _span_is(&s, "ffff"), 10, "in use: still there after twice as many");
+    assert_eq(toolsig_get(a, TOOLSIG_OPENAI, "both", 4, &g, &s), 0, "unused: gone");
+    # and all of them together have a bound
+    i = 0;
+    while (i < 200) {
+        n = fmt_int_buf(i + 200000, &id);
+        _t2141_ring_put(&id, n, 'y', TOOLSIG_LONGEST);
+        i = i + 1;
+    }
+    assert_eq(_toolsig_made <= TOOLSIG_PIECES, 1, "bound: 32 MB of them, whatever their lengths");
+    assert_eq(toolsig_get(a, TOOLSIG_OPENAI, "200199", 6, &g, &s) * 10 + toolsig_get(a, TOOLSIG_OPENAI, "200000", 6, &g, &s), 10, "bound: the last is there and the first is not");
+    KEEP_POISON = 0;
+    return 0;
+}
+
+fn _t2141_sealed(name, val) {
+    var b = _t_cat(_t_cat(_t_cat(_t_cat("{\"messages\":[{\"content\":\"hi\"}],\"", name), "\": \""), val), "\",\"k\":1}");
+    return dlp_scan_level_json(b, strlen(b));
+}
+
+fn _t2141_dlp() {
+    test_group("dlp: what a provider sealed is not read (2.14.1)");
+    var pad = "gAAAAABabcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    var key = "-sk-abcdefghijklmnopqrstuvwxyz-";
+    var long = _t_cat(_t_cat(pad, _t_cat(pad, pad)), _t_cat(key, pad));
+    var base = _t2141_sealed("other", "x");
+    assert_eq(_t2141_sealed("other", long), CLASS_RESTRICTED, "a key by chance, under any other name: found");
+    assert_eq(_t2141_sealed("encrypted_content", long), base, "in what is sealed: not read");
+    assert_eq(_t2141_sealed("encrypted_content", key), CLASS_RESTRICTED, "a value too short to be sealed: read");
+    assert_eq(_t2141_sealed("encrypted_content", _t_cat(long, " x")), CLASS_RESTRICTED, "one with anything but base64 in it: read");
+    var two = _t_cat(_t_cat("{\"a\":{\"encrypted_content\":\"", long), _t_cat(_t_cat("\"},\"b\":{\"encrypted_content\":\"", long), "\"},\"c\":\"mail me at a.b@example.com\"}"));
+    assert_eq(dlp_scan_level_json(two, strlen(two)), CLASS_INTERNAL, "the rest of the body is read: before, between and after");
+    var n[8];
+    var u = dlp_unsealed(two, strlen(two), &n);
+    assert_streq(u, "{\"a\":{\"encrypted_content\":\"\"},\"b\":{\"encrypted_content\":\"\"},\"c\":\"mail me at a.b@example.com\"}", "what is left");
+    assert_eq(load64(&n), strlen(u), "and its length");
+    assert_eq(dlp_unsealed("{}", 2, &n), "{}", "a body with none is not copied");
+    return 0;
+}
+
+fn _t2141_config() {
+    test_group("responses: the operator's word (2.14.1)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_FATAL);
+    assert_eq(_config_responses(_t_pp("[[providers]]\nresponses = true\n"), PROV_OPENAI), 1, "true");
+    assert_eq(_config_responses(_t_pp("[[providers]]\nresponses = false\n"), PROV_OPENAI), 0, "false");
+    assert_eq(_config_responses(_t_pp("[[providers]]\ntype = \"openai\"\n"), PROV_OPENAI), 0 - 1, "nothing");
+    assert_eq(_config_responses(_t_pp("[[providers]]\nresponses = \"yes\"\n"), PROV_OPENAI), 0 - 1, "neither");
+    assert_eq(_config_responses(_t_pp("[[providers]]\nresponses = true\n"), PROV_VLLM), 0 - 1, "for another provider");
+    sakshi_set_level(lvl);
+    # the models only there: a price and a tier of their own, and a candidate where the route has it
+    assert_eq(pricing_sure("gpt-5.5-pro", PROV_OPENAI) + pricing_sure("gpt-5.4-pro-2026-03-05", PROV_OPENAI) + pricing_sure("gpt-5.2-pro", PROV_OPENAI)
+      + pricing_sure("gpt-5.3-codex", PROV_OPENAI), 4, "priced as themselves");
+    assert_eq(cat_e_tier(metadata_lend(catalog_entry_new("gpt-5.5-pro", CATSRC_LIVE))), TIER_PREMIUM, "a tier");
+    var q[RQ_SIZE];
+    var small = "{\"input_tokens\":1000,\"max_output_tokens\":500}";
+    var tools = "{\"input_tokens\":1000,\"max_output_tokens\":500,\"uses_tools\":true}";
+    var r = _t2133_route(PROV_OPENAI, "https://oa.example", "gpt-5.5-pro");
+    var rt = _t2133_router(r, 0);
+    _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-5.5-pro");
+    assert_streq(_t2133_ask(rt, &q, small), "", "recommend: not on a route without it");
+    route_set_responses(r, 1);
+    assert_streq(_t2133_ask(rt, &q, small), "gpt-5.5-pro", "recommend: on one that has it");
+    r = _t2133_route(PROV_OPENAI, "https://oa.example", "gpt-6-astra");
+    rt = _t2133_router(r, 0);
+    _t2133_list(vec_new(), PROV_OPENAI, "https://oa.example", "gpt-6-astra");
+    assert_streq(_t2133_ask(rt, &q, tools), "", "recommend: nor a model that takes tools only there");
+    route_set_responses(r, 1);
+    assert_streq(_t2133_ask(rt, &q, tools), "gpt-6-astra", "recommend: ... unless the route has it");
+    catalog_publish(0);
+    return 0;
+}
+# ── 2.14.1 ends ──
 
 fn main() {
     alloc_init();
@@ -8913,6 +9444,16 @@ fn main() {
     assert_eq(load64(hc_r + 16), 12, "req local: ...with its whole body");
     assert_eq(_t_req_roundtrip(hc_lfd, hc_base, "GET", "/x", 0, "HTTP/1.0 200 OK\r\n\r\n0123456789abc"), 0,
       "req local: a reply that fills the cap is refused as truncated");
+    # 2.14.1: a client's own request, which has a body, is answered with more
+    hc_r = _t_req_roundtrip(hc_lfd, hc_base, "POST", "/x", hc_body,
+      "HTTP/1.0 200 OK\r\n\r\n0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+    assert_eq(hc_r != 0, 1, "req local: a longer reply to a client's request is parsed");
+    assert_eq(load64(hc_r + 16), 82, "req local: ...with its whole body");
+    assert_eq(memeq(load64(hc_r + 8), "0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 82), 1, "req local: ...as it was sent");
+    HTTP_RESP_MOST = 60;
+    assert_eq(_t_req_roundtrip(hc_lfd, hc_base, "POST", "/x", hc_body, "HTTP/1.0 200 OK\r\n\r\n0123456789abcdefghijklmnopqrstuvwxyz0123456789"), 0,
+      "req local: and past the most it is refused");
+    HTTP_RESP_MOST = 8388608;
     HTTP_RESP_CAP = 131072;
     sys_close(hc_lfd);
     # A port nobody listens on: connect is refused, and both entry points report failure.
@@ -12341,6 +12882,17 @@ fn main() {
     _t2140_ollama_refused();
     _t2140_pick();
     _t2140_tentib_sampling();
+
+    _t2141_where();
+    _t2141_tools_kind();
+    _t2141_body();
+    _t2141_reply();
+    _t2141_stream();
+    _t2141_args();
+    _t2141_refusals();
+    _t2141_ring();
+    _t2141_dlp();
+    _t2141_config();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

@@ -2,7 +2,7 @@
 # Requires: types.cyr
 
 enum RouteField {
-    ROUTE_SIZE       = 96;
+    ROUTE_SIZE       = 104;
     ROUTE_PROVIDER   = 0;
     ROUTE_PRIORITY   = 8;
     ROUTE_PATTERNS   = 16;
@@ -15,6 +15,7 @@ enum RouteField {
     ROUTE_HEALTH     = 72;
     ROUTE_TLS_POLICY = 80;   # sandhi TLS policy for https routes, or 0 (2.7.0)
     ROUTE_CATALOG    = 88;   # 1 = list this route's models live from the provider, 0 = static (2.8.0)
+    ROUTE_RESPONSES  = 96;   # what [[providers]] responses says: 1, 0, or -1 for nothing (2.14.1)
 }
 
 # ── Per-route health record (2.5.5) ──
@@ -64,6 +65,7 @@ fn route_new(prov, priority, base_url) {
     store64(r + ROUTE_HEALTH, _health_record_new());
     store64(r + ROUTE_TLS_POLICY, 0);
     store64(r + ROUTE_CATALOG, route_catalog_default(prov));
+    store64(r + ROUTE_RESPONSES, 0 - 1);
     return r;
 }
 
@@ -89,6 +91,17 @@ fn route_serves_text(r) {
 }
 fn route_catalog_live(r) { return load64(r + ROUTE_CATALOG); }
 fn route_set_catalog_live(r, v) { store64(r + ROUTE_CATALOG, v); return 0; }
+
+# 2.14.1: whether an `openai` route has OpenAI's Responses API, /v1/responses, for the requests /v1/chat/completions
+# does not take (responses.cyr). OpenAI's own address does; another server that speaks OpenAI's chat may not, unless
+# the operator says so ([[providers]] responses = true).
+fn route_has_responses(r) {
+    if (route_provider(r) != PROV_OPENAI) { return 0; }
+    var said = load64(r + ROUTE_RESPONSES);
+    if (said >= 0) { return said; }
+    return url_is_openai(route_base_url(r));
+}
+fn route_set_responses(r, v) { store64(r + ROUTE_RESPONSES, v); return 0; }
 
 fn route_provider(r) { return load64(r + ROUTE_PROVIDER); }
 fn route_priority(r) { return load64(r + ROUTE_PRIORITY); }

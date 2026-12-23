@@ -5,8 +5,9 @@
 # constructors (which record paths and parse nothing until a connection):
 #   - strategy_from_str, _config_expand_env ("$NAME" / "${NAME}"), _config_str_array, bind_addr_str;
 #   - _config_tls_policy, a provider block's TLS policy (or 0, or -1 to refuse the config);
-#   - _config_rate_limit_str, a provider block's rate limit text.
-# Requires: types.cyr (STRAT_*), logging.cyr, http_server.cyr (to_cstr), bayan (TOML), sandhi (TLS policy).
+#   - _config_rate_limit_str, a provider block's rate limit text;
+#   - _config_responses, what a provider block says of OpenAI's Responses API (2.14.1).
+# Requires: types.cyr (STRAT_*, PROV_*), logging.cyr, http_server.cyr (to_cstr), bayan (TOML), sandhi (TLS policy).
 
 # Routing strategy from [server] strategy (default priority). Maps the four
 # implemented strategies; an unknown value falls back to priority.
@@ -184,4 +185,19 @@ fn _config_rate_limit_str(pp) {
     var rpm_str = bayan_toml_get_by_cstr(pp, "rate_limit");
     if (rpm_str == 0) { rpm_str = bayan_toml_get_by_cstr(pp, "rate_limit_rpm"); }
     return rpm_str;
+}
+
+# A provider block's `responses` (2.14.1): 1 for a server that has OpenAI's Responses API, 0 for one that has not, and
+# -1 when it says neither, which leaves it to the address (route.cyr route_has_responses).
+fn _config_responses(pp, prov) {
+    var v = bayan_toml_get_by_cstr(pp, "responses");
+    if (v == 0) { return 0 - 1; }
+    if (prov != PROV_OPENAI) {
+        hlog_warn("config: [[providers]] responses is for a provider of type openai (ignored)");
+        return 0 - 1;
+    }
+    if (str_eq_cstr(v, "true") == 1) { return 1; }
+    if (str_eq_cstr(v, "false") == 1) { return 0; }
+    hlog_warn("config: [[providers]] responses must be true or false (ignored)");
+    return 0 - 1;
 }

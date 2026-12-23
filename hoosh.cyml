@@ -28,6 +28,10 @@ health_check_interval_secs = 30
 #   enabled          = false  # keep the route configured but out of selection
 #   catalog          = "static"  # "live" (default; OpenRouter and Whisper default "static"): GET /v1/models/catalog
 #                                # lists the models THIS route's provider says it serves, asked with its own key
+#   responses        = true   # type "OpenAi" only (2.14.1): whether this server has OpenAI's /v1/responses, where a model
+#                                # that reasons gets its tools and the -pro and -codex models are. OpenAI's own address has
+#                                # it; another server is taken not to. false keeps everything on /v1/chat/completions, with
+#                                # reasoning turned off for a request with tools, as before
 
 # The model catalog (GET /v1/models/catalog, GET /v1/models) is asked of each "live" route's provider — Anthropic's
 # /v1/models (with each model's context window and the thinking modes and effort levels it accepts, which shape

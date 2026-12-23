@@ -51,7 +51,7 @@ fn _meta_add_embedder(arr, idx, key, ctx, tier) {
 # Catalog size. Lookup is exact-match then LONGEST-PREFIX, so a general key
 # ("llama3") and a specific one ("llama3.1") can coexist — the specific entry
 # wins for the models that carry its prefix.
-var _META_CAP = 107;
+var _META_CAP = 110;
 
 # Builds the compiled table once and returns its index. 2.9.26: done only once the INDEX is published, as
 # pricing.cyr's _pricing_init: through 2.9.25 a worker whose first lookup ran while another was mid-build got a
@@ -88,11 +88,10 @@ fn _meta_init() {
     # Non-Anthropic rows, 2.8.0: each provider's official model and pricing pages, read 2026-10-09. listed = 0 for
     # anything shut down or with an announced shutdown (kept, so old traffic still finds its context window), and
     # for family PREFIXES. A provider's live list is what a gateway offers; these are the fallback.
-    # OpenAI. gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (the Responses API only), so
-    # tools = 0 here, and hoosh refuses the request itself (provider.cyr openai_shape). gpt-5.6 and later take tools
-    # there only at reasoning effort `none`, which hoosh sends for them, so they stay 1.
-    _meta_add(arr, 19, "gpt-6-astra", 1050000, TIER_PREMIUM, 1, 0, 1, 1);
-    _meta_add(arr, 20, "gpt-6.1-sol", 1050000, TIER_STANDARD, 1, 0, 1, 1);
+    # OpenAI. 2.14.1: gpt-6-astra and gpt-6.1-sol take tools, on /v1/responses (responses.cyr). They were 0 here through
+    # 2.14.0, when hoosh did not call it. On a route without it they take none: models.cyr _cat_lend, recommend.cyr.
+    _meta_add(arr, 19, "gpt-6-astra", 1050000, TIER_PREMIUM, 1, 1, 1, 1);
+    _meta_add(arr, 20, "gpt-6.1-sol", 1050000, TIER_STANDARD, 1, 1, 1, 1);
     _meta_add(arr, 21, "gpt-6-sol", 1050000, TIER_STANDARD, 1, 1, 1, 1);
     _meta_add(arr, 22, "gpt-6-luna", 1050000, TIER_ECONOMY, 1, 1, 1, 1);
     _meta_add(arr, 23, "gpt-5.6-sol", 1050000, TIER_PREMIUM, 1, 1, 1, 1);
@@ -191,6 +190,11 @@ fn _meta_init() {
     _meta_add_embedder(arr, 104, "nomic-embed-text", 8192, TIER_ECONOMY);
     _meta_add_embedder(arr, 105, "text-embedding-3-large", 8191, TIER_STANDARD);
     _meta_add_embedder(arr, 106, "text-embedding-3-small", 8191, TIER_ECONOMY);
+    # 2.14.1: the models only /v1/responses serves, from their pages on 2026-12-22. Not listed: a route offers them when
+    # its provider does.
+    _meta_add(arr, 107, "gpt-5.5-pro", 1050000, TIER_PREMIUM, 1, 1, 1, 0);
+    _meta_add(arr, 108, "gpt-5.4-pro", 1050000, TIER_PREMIUM, 1, 1, 1, 0);
+    _meta_add(arr, 109, "gpt-5.2-pro", 400000, TIER_PREMIUM, 1, 1, 1, 0);
     # 2.9.25: n before the table and the index last, so a worker that sees the index sees a whole table.
     var ix = keyidx_rows(arr, _META_CAP, _META_ROW);
     _meta_n = _META_CAP;
@@ -308,8 +312,8 @@ fn metadata_lend(e) {
         }
     }
     store64(out + CAT_E_KIND, kind);
-    # 2.12.5: what OpenAI's list does not say of its chat models, and its refusals do.
-    if (cat_e_tools(out) < 0 && catalog_openai_no_tools(id) == 1) { store64(out + CAT_E_TOOLS, 0); }
+    # 2.12.5: what OpenAI's list does not say of its chat models, and its refusals do. 2.14.1: whether they take tools
+    # is the route's to say (models.cyr _cat_lend).
     if (cat_e_maxout(out) <= 0 && (kind < 0 || kind == CAT_KIND_CHAT)) {
         var most = catalog_openai_out_cap(id);
         if (most > 0) { store64(out + CAT_E_MAXOUT, most); }

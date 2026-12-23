@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "2.14.0";
+var HOOSH_VERSION = "2.14.1";
 
 # ================================================================
 # Error types
@@ -223,6 +223,8 @@ enum GenFix {
     GEN_FIX_NO_THINK  = 16;  # an Anthropic-shaped server refused a thinking block with no signature (2.13.4)
     GEN_FIX_THINKLESS = 32;  # Ollama says that the model does not think (2.14.0)
     GEN_FIX_THINK_ON  = 64;  # Ollama takes `think` for the model as true or false, and no level (2.14.0)
+    GEN_FIX_RESPONSES = 128; # the request goes to /v1/responses (2.14.1, responses.cyr)
+    GEN_FIX_NO_ITEMS  = 256; # ... and it refused the reasoning of an earlier call
 }
 
 enum GenCache {
@@ -417,7 +419,7 @@ var FWD_RESULT = 72;
 # 2.12.5: the provider refused one parameter and named what it takes, and the request's options now say that: send it
 # again at once (retry.cyr), at most FWD_AGAIN_MAX times a request (once for each thing openai_refusal_fix knows).
 var FWD_AGAIN = 0 - 3;
-var FWD_AGAIN_MAX = 6;
+var FWD_AGAIN_MAX = 7;
 
 fn status_retryable(st) {
     if (st == 408 || st == 429) { return 1; }

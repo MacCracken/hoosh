@@ -1,10 +1,11 @@
 # Fuzz: a client's messages on their way into each provider's body (2.13.2) — src/lib/turns.cyr, images.cyr, gemini.cyr
 # and provider.cyr's builders themselves, not a mirror of them.
 #
-# The messages are the client's bytes, and hoosh writes three shapes from them. The judge is bayan's tree parser, which
+# The messages are the client's bytes, and hoosh writes four shapes from them. The judge is bayan's tree parser, which
 # shares no code with the readers under test:
 #   - messages that are JSON make a body that is JSON, for Anthropic, Gemini, Ollama and every OpenAI-shaped provider;
 #   - what a tool said is never in a Gemini body as a text of the user's;
+#   - nor in one for OpenAI's Responses API, and a reply from it that is JSON makes tool calls that are (2.14.1);
 #   - a body whose images were set aside is, once they are put back, the bytes it was, JSON or not.
 #
 # Exits non-zero only on a violation; a crash or hang is caught by CI's build+run under `timeout`.
@@ -77,6 +78,7 @@ include "src/lib/images.cyr"
 include "src/lib/toolsig.cyr"
 include "src/lib/gemini.cyr"
 include "src/lib/provider.cyr"
+include "src/lib/responses.cyr"
 include "src/lib/retry.cyr"
 include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
@@ -115,7 +117,51 @@ fn _tool_speaks(a, b) {
     return 0;
 }
 
+# The same for the Responses API's: an item of the user's with the tool's words.
+fn _tool_speaks_there(a, b) {
+    var items = bayan_json_v_obj_get_by_cstr(bayan_json_v_parse_buf_a(a, b, strlen(b)), "input");
+    var i = 0;
+    while (i < bayan_json_v_arr_len(items)) {
+        var it = bayan_json_v_arr_get(items, i);
+        var role = bayan_json_v_obj_get_by_cstr(it, "role");
+        var c = bayan_json_v_obj_get_by_cstr(it, "content");
+        if (role != 0 && c != 0 && bayan_json_v_is_str(c) == 1) {
+            if (str_contains(bayan_json_v_str(c), str_from_a(a, "TOOLSAID")) == 1) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 var _jsons = 0;
+var _oa = 0;                       # an openai route
+var _ctx = 0;                      # a stream's, whose client is /dev/null
+var _oc = 0;
+
+# The bytes as a reply of the Responses API, whole, and as an event of its stream.
+fn _hammer_reply(m, n) {
+    req_arena_begin();
+    var a = req_arena();
+    var k[16];
+    var t[16];
+    responses_read(a, m, n, &k, &t);
+    responses_finish(m, n, 0);
+    extract_responses_tokens(m, n);
+    var c = _responses_tool_calls(a, m, n);
+    outcome_reset(_oc);
+    stream_ctx_shape(_ctx, 1);
+    _stream_event(_ctx, m, n, 0);
+    _stream_event(_ctx, m, n, 0);
+    if (_is_json(a, m, n) == 0) { return 0; }
+    _jsons = _jsons + 1;
+    if (c != 0) { if (_is_json(a, c, strlen(c)) == 0) { return _fail("FAIL: the tool calls are not JSON, from:", m, n); } }
+    var sb = str_builder_new_a(a);
+    str_builder_putc(sb, 34);
+    sb_add_bytes(sb, load64(&t), load64(&t + 8));
+    str_builder_putc(sb, 34);
+    if (_is_json(a, sb_cstr(sb), sb_len(sb)) == 0) { return _fail("FAIL: the text is not a JSON string, from:", m, n); }
+    return 0;
+}
 
 # `whole` is 1 for the corpus itself, whose tool messages are tool messages.
 fn _hammer(m, n, whole) {
@@ -132,6 +178,7 @@ fn _hammer(m, n, whole) {
     var w = _build_anthropic_body_x(a, "qwen3", m, n, 0, tools, strlen(tools), 0, 0, 1);      # with the thinking in it
     var o = _ollama_messages_convert_a(a, m, n);
     var d = _openai_messages_convert_a(a, m, n, THINK_PART, 0);
+    var e = _build_responses_body_a(a, _oa, "gpt-6-luna", m, n, tools, strlen(tools), 0, 0);
     if (is == 0) { return 0; }
     _jsons = _jsons + 1;
     if (_is_json(a, g, strlen(g)) == 0) { return _fail("FAIL: Gemini's body is not JSON, from:", m, n); }
@@ -139,8 +186,17 @@ fn _hammer(m, n, whole) {
     if (_is_json(a, w, strlen(w)) == 0) { return _fail("FAIL: Anthropic's body with thinking is not JSON, from:", m, n); }
     if (o != 0) { if (_is_json(a, o, strlen(o)) == 0) { return _fail("FAIL: Ollama's messages are not JSON, from:", m, n); } }
     if (d != 0) { if (_is_json(a, d, strlen(d)) == 0) { return _fail("FAIL: Mistral's messages are not JSON, from:", m, n); } }
+    if (_is_json(a, e, strlen(e)) == 0) { return _fail("FAIL: the Responses API's body is not JSON, from:", m, n); }
+    if (whole == 1) { if (_tool_speaks_there(a, e) == 1) { return _fail("FAIL: a tool speaks as the user there, from:", m, n); } }
     if (whole == 1) { if (_tool_speaks(a, g) == 1) { return _fail("FAIL: a tool speaks as the user, from:", m, n); } }
     return 0;
+}
+
+# What the bytes being changed are: a client's messages, or a reply.
+var _reply = 0;
+fn _try(m, n, whole) {
+    if (_reply == 1) { return _hammer_reply(m, n); }
+    return _hammer(m, n, whole);
 }
 
 fn _long(c, n) {
@@ -161,11 +217,23 @@ fn main() {
     alloc_init();
     crypto_tls_main_init();
     toolsig_init();
+    _oa = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    _ctx = alloc(STREAM_CTX);
+    _oc = outcome_new_a(default_alloc());
+    stream_ctx(_ctx, sys_open("/dev/null", 1, 0), "gpt-6-luna", _oa, _oc);
+    chat_id_new();
+    var replies = 5;                   # the last five are the Responses API's: a reply, and events of its stream
     var corpus = vec_new();
     vec_push(corpus, "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\\n\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}]}]");
     vec_push(corpus, "[{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"r \\\"q\\\"\",\"tool_calls\":[{\"id\":\"gm_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"S\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"gm_1\",\"content\":\"TOOLSAID\"}]");
     vec_push(corpus, "[ {\"content\":\"\",\"role\":\"assistant\",\"reasoning\":\"r\"} , {\"tool_call_id\":\"x\",\"content\":[{\"type\":\"text\",\"text\":\"TOOLSAID\"}],\"role\":\"tool\",\"name\":\"g\"}]");
     vec_push(corpus, _cat(_cat("[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", _long('A', 260)), "\"}},{\"type\":\"text\",\"text\":\"hoosh-img-a:0\"}]}]"));
+    vec_push(corpus, "[{\"role\":\"assistant\",\"content\":\"look\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gA==\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"TOOLSAID\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"u\",\"detail\":\"low\"}},{\"type\":\"file\",\"file\":{\"file_id\":\"x\"}}]}]");
+    vec_push(corpus, "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gA==\"},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I \\\"q\\\"\\n\",\"annotations\":[]}],\"phase\":\"commentary\"},{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"},{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}");
+    vec_push(corpus, "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"a\\\"b\"}");
+    vec_push(corpus, "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"}}");
+    vec_push(corpus, "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"p\\\"\"}");
+    vec_push(corpus, "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"content_filter\"},\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}}");
     var alphabet = "{}[]\":,\\ 0tan";
     var alen = strlen(alphabet);
     var buf = alloc(4096);
@@ -173,27 +241,28 @@ fn main() {
     while (ci < vec_len(corpus)) {
         var s = vec_get(corpus, ci);
         var n = strlen(s);
-        if (_hammer(s, n, 1) != 0) { return 1; }
+        _reply = ci >= vec_len(corpus) - replies;
+        if (_try(s, n, 1) != 0) { return 1; }
         var at = 0;
         while (at < n) {
             # Cut here, with nothing behind the cut but the NUL every body has.
             memcpy(buf, s, at);
             store8(buf + at, 0);
-            if (_hammer(buf, at, 0) != 0) { return 1; }
+            if (_try(buf, at, 0) != 0) { return 1; }
             # This byte replaced by each of the alphabet's, dropped, and doubled.
             memcpy(buf, s, n + 1);
             var k = 0;
             while (k < alen) {
                 store8(buf + at, load8(alphabet + k));
-                if (_hammer(buf, n, 0) != 0) { return 1; }
+                if (_try(buf, n, 0) != 0) { return 1; }
                 k = k + 1;
             }
             memcpy(buf, s, at);
             memcpy(buf + at, s + at + 1, n - at);
-            if (_hammer(buf, n - 1, 0) != 0) { return 1; }
+            if (_try(buf, n - 1, 0) != 0) { return 1; }
             store8(buf + at, load8(s + at));
             memcpy(buf + at + 1, s + at, n - at + 1);
-            if (_hammer(buf, n + 1, 0) != 0) { return 1; }
+            if (_try(buf, n + 1, 0) != 0) { return 1; }
             at = at + 1;
         }
         ci = ci + 1;

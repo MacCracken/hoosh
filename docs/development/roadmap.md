@@ -8,7 +8,9 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.14.0 (cyrius 6.7.24). A client's `reasoning_effort` reaches Ollama as the model takes it
+**Current**: v2.14.1 (cyrius 6.7.24). A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
+a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
+A client's `reasoning_effort` reaches Ollama as the model takes it
 ([ADR 012](../decisions/012-live-model-catalog.md#addendum-2140-what-an-ollama-models-thinking-takes)), and a tentib route applies
 `temperature` and `top_p` ([ADR 014](../decisions/014-in-process-ternary-inference.md#update-2140-temperature-and-top_p)).
 `/v1/cost/recommend` ranks every model the gateway offers
@@ -26,28 +28,13 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: the rest of 2.14.x, an OpenAI Responses API path.
+**Next**: 2.15.x, observability.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
-- **2.14.x and 2.15.x minors** each take one theme: they add features or change answers, compatibly. They go in order,
-  and nothing below them holds them up.
+- **The 2.15.x minor** takes one theme: it adds features or changes answers, compatibly. Nothing below it holds it up.
 - **Patches** fix things without changing what a client sees, and ship on whichever minor is current when ready.
 - **2.x.x** holds what waits on an upstream release or on demand, to be banded when it is ready.
 - **3.0.0** collects what would break a client or an operator's config. Nothing there ships in a 2.x.
-
----
-
-## 2.14.x — requests for current models
-
-- **An OpenAI Responses API path.** It is the only way to have tools and reasoning together on a current OpenAI model.
-  - **Seen on the real API, 2026-12-20.** `/v1/chat/completions` answers "Function tools with reasoning_effort are not
-    supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort
-    to 'none'." from gpt-5.4 on.
-  - **What 2.12.5 does meanwhile:** it turns reasoning off for a request with tools, so an agent on gpt-5.4 to 6.1-terra
-    works without it. gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra cannot turn it off, so tools are refused.
-  - The `-pro` and `-codex` models answer 404 on `/v1/chat/completions`, and the live catalog offers them.
-  - Translate such a request into the Responses shape and back, streamed as well. It is what is left of the band: thinking on
-    Ollama and sampling on a tentib route shipped in 2.14.0.
 
 ---
 
@@ -153,6 +140,8 @@ Each gets a band when its gate opens.
   - **Anthropic's signed thinking blocks.** They have to come back unchanged, so they need a field a client returns unread,
     as Gemini's signature has in `extra_content` (2.13.2). A client's `reasoning_content` is left out for Claude meanwhile;
     another server with this API is given it, unsigned (2.13.4).
+  - **On OpenAI's `/v1/responses`** ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)): the reasoning
+    of a reply without a tool call, OpenAI's built-in tools, custom tools, and background mode.
 - **Megabytes of text under `_chat_lock`.** Since the body limit is 8 MiB (2.13.2), 7 MB of plain text hold small requests for
   up to 0.26 s. Images are set aside and do not
   ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md)). The scans that need no shared state (DLP, the

@@ -41,6 +41,7 @@
 - [ADR-019: Images are set aside while a request is read](decisions/019-images-are-set-aside-while-a-request-is-read.md) — markers for base64, the 8 MiB body limit, what is refused, what large text costs
 - [ADR-020: Gemini gets its tool calls back, signed](decisions/020-gemini-gets-its-tool-calls-back-signed.md) — calls and results as Gemini's own parts, the thought signature through the client and in hoosh's memory
 - [ADR-021: A client bundle, with the gateway's dependencies optional](decisions/021-a-client-bundle-behind-an-optional-gateway.md) — `dist/hoosh-client.cyr`, what it covers, how a consumer gets one file
+- [ADR-022: Tools beside reasoning go to OpenAI's Responses API](decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md) — which requests go to `/v1/responses`, the sealed reasoning through the client and in hoosh's memory, what is not carried
 
 ## Examples
 

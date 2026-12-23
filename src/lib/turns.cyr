@@ -231,7 +231,8 @@ const CALL_FN    = 32;     # the function object, as a span
 const CALL_SIG   = 48;     # extra_content.google.thought_signature (gemini.cyr), a span
 const CALL_AT    = 64;     # the call's own bytes, from here to CALL_END, in the message
 const CALL_END   = 72;
-const CALL_SIZE  = 80;
+const CALL_ITEMS = 80;     # extra_content.openai.items (responses.cyr), the array as a span
+const CALL_SIZE  = 96;
 
 # The turn's calls, as turn_next: `i = call_next(t, load64(t + TURN_CALLS) + 1, call)`.
 fn call_next(t, i, call) {
@@ -258,6 +259,11 @@ fn call_next(t, i, call) {
             var g = _json_own_value(p, len, m, "google", 6);
             var sig = _json_own_value(p, len, g, "thought_signature", 17);
             if (sig >= 0) { _oc_str_at(p, len, sig, call + CALL_SIG); }
+            var its = _json_own_value(p, len, _json_own_value(p, len, m, "openai", 6), "items", 5);
+            if (its >= 0 && load8(p + its) == 91) {
+                store64(call + CALL_ITEMS, p + its);
+                store64(call + CALL_ITEMS + 8, _json_span_end(p, len, its) - its);
+            }
         }
         m = _json_member(p, len, _json_value_end(p, len, m), &key);
     }
@@ -327,8 +333,9 @@ fn _sb_add_quoted(sb, span) {
     return 0;
 }
 
-# The tool_calls of `t` as the client sent them, without the `extra_content` hoosh put there for Gemini.
-fn _calls_without_extra(sb, t) {
+# The tool_calls of `t` as the client sent them, without the `extra_content` hoosh put there for Gemini, or for
+# OpenAI's Responses API. `google` = 1, for Google's own server, leaves Gemini's (2.14.1: and no other).
+fn _calls_without_extra(sb, t, google) {
     var p = load64(t);
     var len = load64(t + TURN_LEN);
     var call[CALL_SIZE];
@@ -344,7 +351,9 @@ fn _calls_without_extra(sb, t) {
         var m = _json_member(p, len, load64(&call + CALL_AT) + 1, &key);
         while (m >= 0) {
             var e = _json_value_end(p, len, m);
-            if (_key_is(&key, "extra_content") == 0) { some = _sb_add_member(sb, some, &key, p + m, e - m); }
+            if (_key_is(&key, "extra_content") == 0 || (google == 1 && load64(&call + CALL_SIG + 8) > 0)) {
+                some = _sb_add_member(sb, some, &key, p + m, e - m);
+            }
             m = _json_member(p, len, e, &key);
         }
         str_builder_putc(sb, '}');
@@ -402,10 +411,10 @@ fn _openai_message(sb, t, mode, keep_extra) {
             # left out here, and written below when the provider takes it
         } elif (mode == THINK_PART && thinks == 1 && _key_is(&key, "content") == 1) {
             # with the thinking, below
-        } elif (keep_extra == 0 && load64(t + TURN_CALLS) == i) {
+        } elif (load64(t + TURN_CALLS) == i) {
             if (some == 1) { str_builder_putc(sb, ','); }
             str_builder_add_cstr(sb, "\"tool_calls\":");
-            _calls_without_extra(sb, t);
+            _calls_without_extra(sb, t, keep_extra);
             some = 1;
         } else {
             some = _sb_add_member(sb, some, &key, p + i, e - i);
@@ -425,12 +434,13 @@ fn _openai_message(sb, t, mode, keep_extra) {
 }
 
 # The messages for an OpenAI-shaped provider, or 0 when they go as the client sent them, which is nearly always: they do
-# when no message has any thinking or a Gemini signature in it, found by one look for their keys.
+# when no message has any thinking or an `extra_content` in it, found by one look for their keys.
 fn _openai_messages_convert_a(a, raw, len, mode, keep_extra) {
     var thinks = 0;
     if (mode != THINK_AS_IS) { thinks = _cmp_substr(raw, len, "\"reasoning", 10) >= 0; }
     var extra = 0;
     if (keep_extra == 0) { extra = _cmp_substr(raw, len, "\"extra_content\"", 15) >= 0; }
+    else { extra = _cmp_substr(raw, len, "\"encrypted_content\"", 19) >= 0; }           # 2.14.1: OpenAI's, to Google
     if (thinks == 0 && extra == 0) { return 0; }
     var sb = sb_room_a(a, len + 1024);
     var t[TURN_SIZE];
@@ -549,6 +559,35 @@ fn _ollama_calls(sb, t) {
     }
     str_builder_putc(sb, ']');
     return 0;
+}
+
+# ── what kind of tools a request has (2.14.1) ──
+
+enum ToolsKind {
+    TOOLS_NONE      = 0;
+    TOOLS_FUNCTIONS = 1;
+    TOOLS_OTHER     = 2;      # one of them is no function, or the tool_choice is of a kind hoosh does not know
+}
+
+# What `gen` and the client's tools p[0..n), a JSON array, come to. A provider that is given them as the client wrote
+# them may take any; one whose shape hoosh writes itself is given functions.
+fn tools_kind(p, n, gen) {
+    if (p == 0 || n <= 0) { return TOOLS_NONE; }
+    var s[16];
+    var i = _json_ws(p, n, turns_open(p, n));
+    if (i >= n || load8(p + i) != 123) { return TOOLS_NONE; }
+    while (i < n && load8(p + i) == 123) {
+        store64(&s + 8, 0);
+        var t = _json_own_value(p, n, i, "type", 4);
+        if (t >= 0) { _oc_str_at(p, n, t, &s); }
+        if (load64(&s + 8) > 0 && _span_is(&s, "function") == 0) { return TOOLS_OTHER; }
+        i = _json_next(p, n, i);
+    }
+    var choice = gen_tool_choice(gen);
+    if (choice != 0 && load8(choice) == 123) {
+        if (tool_choice_kind(choice, gen_tool_choice_len(gen), &s) == CHOICE_AUTO) { return TOOLS_OTHER; }
+    }
+    return TOOLS_FUNCTIONS;
 }
 
 # ── tool_choice (2.13.2: read by nothing until then) ──

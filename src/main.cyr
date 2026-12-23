@@ -97,6 +97,7 @@ include "src/lib/images.cyr"        # 2.13.2: a request's images, set aside whil
 include "src/lib/toolsig.cyr"       # 2.13.2: Gemini's signatures, for a client that does not return them (ADR 020)
 include "src/lib/gemini.cyr"        # 2.13.2: Google's shape, split from provider.cyr
 include "src/lib/provider.cyr"
+include "src/lib/responses.cyr"     # 2.14.1: OpenAI's Responses API (ADR 022)
 # 2.8.0: the live catalog's I/O half — asks each route for its models on a pool worker.
 include "src/lib/catalog_fetch.cyr"
 include "src/lib/models.cyr"        # 2.9.22: the model listings, split from handlers.cyr so the tests run them

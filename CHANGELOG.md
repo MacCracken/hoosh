@@ -5,6 +5,71 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.14.1] — 2026-12-22
+
+**An agent on a current OpenAI model has its tools and its reasoning together. hoosh asks for such a request on OpenAI's Responses
+API (`/v1/responses`) and answers as before, in chat completions, streamed or not. The `-pro` and `-codex` models, which are only
+there, are served too.**
+
+**4107 assertions** in 261 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(683/1256, 54%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1069 checks, 975 in
+2.14.0). The x86_64, aarch64 and AGNOS builds compile.
+
+⚠ **Not checked on the real OpenAI API.** The stub refuses what OpenAI's documentation says it refuses, and 113 bodies that hoosh sent
+it fit OpenAI's published schema. Try one tool loop on a real key before relying on it. The aarch64 and AGNOS builds were not run.
+
+⚠ **What changes for a client.**
+- **A request with tools reasons, and costs more,** on gpt-5.6 and later, and on gpt-5.4 and 5.5 when it names a `reasoning_effort`.
+  Since 2.12.5 hoosh turned reasoning off for it. Its `temperature` and `top_p` are left out then, as the model refuses them.
+  `reasoning_effort: "none"` keeps what 2.14.0 did, as does `responses = false` on the route.
+- **A tool call can carry `extra_content.openai`,** the reasoning that came before it, sealed by OpenAI. Send it back with the call, as
+  Gemini's signature. hoosh has a copy for a client that does not.
+- **gpt-6-astra, gpt-6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra take tools.** hoosh answered 400.
+
+### Added — OpenAI's Responses API (`responses.cyr`, new, [ADR 022](docs/decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md))
+
+- **A request goes there only when it has to:** with function tools for a model that would reason, or for a model that is nowhere else,
+  known by its name or by its 404, which hoosh remembers.
+- **It has what the chat shape had:** the tool history, images, `tool_choice`, `reasoning_effort`, `max_tokens`, thinking as
+  `reasoning_content`, cached tokens, and refusals as text.
+- **`[[providers]] responses = true`** says that another server of type `openai` has the API. OpenAI's own address needs nothing.
+- **Nothing is stored at OpenAI:** each request says `"store": false`. The default there is to keep a reply for 30 days.
+- **Reasoning that OpenAI refuses,** as when another organization's key sealed it, is left out and the request sent again.
+- **Not carried:** the reasoning of a reply without a tool call, built-in and custom tools, and background mode. A request with a
+  tool that is not a function stays on `/v1/chat/completions`, or is a 400 for a model that is not there.
+- `/v1/cost/recommend` and the catalog offer these models, with tools, where the route has the API.
+
+### Fixed
+
+- **`-pro` models were priced as the model they are named after:** gpt-5.5-pro at a sixth of its cost, gpt-5.4-pro and 5.2-pro at a
+  twelfth. They have prices of their own now, as gpt-5.3-codex does.
+- **A streamed tool call of Claude's kept memory for good** when its arguments came in pieces longer than some 470 bytes: 1120 bytes for a
+  piece of 1000.
+- **A reply over 128 KB from a provider on plain `http://` was a 502.** It may have 8 MB, as one over `https://` may.
+
+### Changed
+
+- **The memory of tool calls (`toolsig.cyr`) holds OpenAI's reasoning beside Gemini's signatures,** up to 256 KB for a call (32) and 32 MB for all.
+  The call longest unused makes room, not the oldest
+  ([ADR 020](docs/decisions/020-gemini-gets-its-tool-calls-back-signed.md#update-2141-the-memory-is-openais-too)).
+- **The DLP scan passes over sealed reasoning:** a value under `encrypted_content` that is 256 or more characters of base64url and
+  nothing else. By chance one in ten long ones has what looks like an API key in it, and the request would be refused.
+
+### Memory
+
+Nothing is kept per request on the new path, buffered or streamed, with 6 KB or 200 KB of reasoning in each reply
+(`scripts/memory-growth.py --responses N`, new), nor for a streamed call of Claude's with 1000 bytes of arguments
+(`--tool-args N`, new).
+
+### Benchmarks
+
+64 rows, three new: a history with a 4 KB tool call as a `/v1/responses` body (`responses_body_tool_call_4k`, 62 µs), 20 KB of
+reasoning kept for a call and returned (`toolsig_keep_and_return_20k`, 7.1 µs), and one event of the stream
+(`stream_line_responses`, 2.5 µs, where one of a chat completion takes 3.1). Against 2.14.0's, built again and run in turn twice on a
+quiet machine, the median of the other 61 is unchanged, and of those that take a microsecond or more two are over 5% slower: the
+same history as Gemini's body, 53 µs (48), and as Anthropic's, 51 (48). Those two were run in turn three times more: the medians were 52.4
+(50.7) and 49.7 (50.0).
+
 ## [2.14.0] — 2026-12-22
 
 **Local models get two settings that hoosh used to drop: `reasoning_effort` on Ollama, and `temperature` and `top_p` on a tentib

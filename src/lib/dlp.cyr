@@ -537,6 +537,60 @@ fn dlp_json_decode(t, len, out_len) {
     return buf;
 }
 
+# ── what a provider sealed (2.14.1) ──
+# The reasoning OpenAI gives with a tool call comes back from the client encrypted, in base64 with `-` for `+`
+# (responses.cyr): `-sk-` is in one 800 KB long by chance one time in ten, and an operator's own short word more often.
+# It is nothing anybody wrote, so it is not read. Only a value of this name that is DLP_SEALED_LEAST bytes or longer,
+# more than any key is, and nothing but such base64 counts as one.
+const DLP_SEALED_LEAST = 256;
+
+# The length of the sealed value that opens at t[i], just past the quote before it, or 0.
+fn _dlp_sealed_len(t, i, len) {
+    var n = 0;
+    while (i + n < len) {
+        var c = load8(t + i + n) & 255;
+        if (c == 34) {
+            if (n < DLP_SEALED_LEAST) { return 0; }
+            return n;
+        }
+        if (_dlp_is_alnum(c) == 0 && c != 45 && c != 95 && c != 61) { return 0; }
+        n = n + 1;
+    }
+    return 0;
+}
+
+# The body without its sealed values, in the request arena, and its length in *out_len; the body itself when there is
+# none in it, which is nearly always.
+fn dlp_unsealed(t, len, out_len) {
+    var key = "\"encrypted_content\":";
+    var kn = 20;
+    store64(out_len, len);
+    var at = _cmp_substr(t, len, key, kn);
+    if (at < 0) { return t; }
+    var buf = alloc_via(req_arena(), len + 1);
+    if (buf == 0) { return t; }
+    var from = 0;
+    var o = 0;
+    while (at >= 0) {
+        var v = from + at + kn;
+        while (v < len && load8(t + v) == 32) { v = v + 1; }
+        var n = 0;
+        if (v < len && load8(t + v) == 34) {
+            v = v + 1;
+            n = _dlp_sealed_len(t, v, len);
+        }
+        mem_copy_words(buf + o, t + from, v - from);
+        o = o + v - from;
+        from = v + n;
+        at = _cmp_substr(t + from, len - from, key, kn);
+    }
+    mem_copy_words(buf + o, t + from, len - from);
+    o = o + len - from;
+    store8(buf + o, 0);
+    store64(out_len, o);
+    return buf;
+}
+
 # Classify a JSON request body. Scans the raw bytes AND the escape-decoded
 # form, taking the higher classification, so a payload written with JSON
 # escapes classifies the same as the plain text the provider will actually see.
@@ -546,6 +600,9 @@ fn dlp_json_decode(t, len, out_len) {
 fn dlp_scan_level_json(t, len) {
     if (_dlp_enabled == 0) { return _dlp_default_level; }
     if (len == 0) { return _dlp_default_level; }
+    var ul[8];
+    t = dlp_unsealed(t, len, &ul);           # 2.14.1
+    len = load64(&ul);
     var raw = dlp_scan_level(t, len);
     if (raw >= CLASS_RESTRICTED) { return raw; }
     var dl = alloc(8);
