@@ -1230,6 +1230,48 @@ fn main() {
     }
     _otlp_endpoint = 0;
 
+    # ── 2.15.1: the semantic cache's lookup and index (semantic.cyr) ────────────
+    # An embedding of 768 numbers read into the request arena, then put in the index and dropped again, as a full one does.
+    var se_sb = str_builder_new();
+    str_builder_add_cstr(se_sb, "{\"data\":[{\"embedding\":[");
+    i = 0;
+    while (i < 768) {
+        if (i > 0) { str_builder_add_cstr(se_sb, ","); }
+        if (i % 2 == 1) { str_builder_add_cstr(se_sb, "-"); }
+        str_builder_add_cstr(se_sb, "0.0");
+        str_builder_add_int(se_sb, 100000 + i * 7919 % 800000);
+        i = i + 1;
+    }
+    str_builder_add_cstr(se_sb, "]}]}");
+    var se_doc = to_cstr(str_builder_build(se_sb));
+    var se_len = strlen(se_doc);
+    var se_n[8];
+    var se_vec = 0;
+    b = bench_new("semantic_parse_768");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 2000) {
+        req_arena_begin();
+        se_vec = semantic_parse_embedding_a(ra, se_doc, se_len, &se_n);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 2000);
+    bench_report(b);
+    semantic_configure(1, 850, 0, 0);
+    var se_key = _b_s("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    var se_scope = _b_s("0\nllama3.2:1b");
+    b = bench_new("semantic_keep_768");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 10000) {
+        semantic_insert_model(se_key, se_vec, 768, se_scope);
+        semantic_remove(se_key);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 10000);
+    bench_report(b);
+    semantic_configure(0, 850, 0, 0);
+
     # ── 2.12.2: speech (svara_local.cyr) ──────────────────────────
     # A plan: shabda's conversion of one sentence and the layout of its reply. A render: that reply's 2.4 s of
     # 24 kHz audio, phoneme by phoneme, crossfaded and written as 16-bit PCM (to /dev/null).

@@ -73,6 +73,11 @@ fn _cache_entry_new(c, key, value, owned) {
 }
 
 # ttl_secs <= 0 disables expiry (entries live until evicted for capacity).
+fn _cache_ttl_of(ttl_secs) {
+    if (ttl_secs > 0) { return ttl_secs * 1000; }
+    return 0;
+}
+
 fn cache_new(max_entries, enabled, ttl_secs) {
     var c = alloc(CACHE_SIZE);
     store64(c + CACHE_ENTRIES, map_new());
@@ -81,9 +86,7 @@ fn cache_new(max_entries, enabled, ttl_secs) {
     store64(c + CACHE_MISSES, 0);
     store64(c + CACHE_EVICTIONS, 0);
     store64(c + CACHE_ENABLED, enabled);
-    var ttl_ms = 0;
-    if (ttl_secs > 0) { ttl_ms = ttl_secs * 1000; }
-    store64(c + CACHE_TTL_MS, ttl_ms);
+    store64(c + CACHE_TTL_MS, _cache_ttl_of(ttl_secs));
     store64(c + CACHE_A_HEAD, 0);
     store64(c + CACHE_A_TAIL, 0);
     store64(c + CACHE_C_HEAD, 0);
@@ -91,6 +94,22 @@ fn cache_new(max_entries, enabled, ttl_secs) {
     store64(c + CACHE_POOL, keep_pool_new());
     store64(c + CACHE_FREE_E, 0);
     return c;
+}
+
+# `c` as cache_new would make it, with nothing in it and its counts at 0 (2.15.1): a reload's [cache]. What it held is
+# recycled, and the semantic index emptied with it. Through 2.15.0 a reload made a new cache. The old one's memory was
+# never used again, and the index went on finding its keys: a request closest to one from before the reload matched that
+# entry, whose answer was gone, and not one kept since. Under _chat_lock.
+fn cache_reconfigure(c, max_entries, enabled, ttl_secs) {
+    semantic_clear();                     # all at once: _cache_remove looks each key up in it
+    while (load64(c + CACHE_A_HEAD) != 0) { _cache_remove(c, load64(c + CACHE_A_HEAD)); }
+    store64(c + CACHE_MAX, max_entries);
+    store64(c + CACHE_HITS, 0);
+    store64(c + CACHE_MISSES, 0);
+    store64(c + CACHE_EVICTIONS, 0);
+    store64(c + CACHE_ENABLED, enabled);
+    store64(c + CACHE_TTL_MS, _cache_ttl_of(ttl_secs));
+    return 0;
 }
 
 # The cache's keep pool (keep.cyr), for its stats and the tests.

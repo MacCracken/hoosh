@@ -4,7 +4,8 @@
 - 2.10.0 and 2.10.2 ship the fixes in their "Done" sections.
 - 2.10.3 ships decision 1 for the chat path, with decision 2's boundary for the keepers it reaches.
 - 2.11.2 ships the rest of decisions 1–3: every other path a chat reaches, and the recycling.
-- What is left (the semantic index, the endpoints not yet measured) is on the roadmap.
+- 2.15.1 ships the semantic index, the last keeper: its section is below.
+- What is left (the endpoints not yet measured) is on the roadmap.
 **Date:** 2026-11-05
 
 ## Context
@@ -167,6 +168,21 @@ request after 200 warm-up requests):
 The target this ADR set, request memory under 1 KiB per request, is met with room to spare: request memory is now 0 for
 every shape measured, and what remains is process memory the keepers bound.
 
+## Done in 2.15.1: the semantic index
+
+It was put off as a 32-byte entry, a vector and a string for each answer. Measured, a lookup kept 45 KB with 768 numbers and 58 KB with
+1536, whether or not its answer was cached: the parser took room for the most numbers there could be, 32 KB, and a 16-byte record for
+each one it read.
+
+- **Decision 1:** a lookup's vector and its scope are in the request arena, and a number is returned as two values.
+- **Decision 2:** the index copies both. The key stays the cache's own copy, which outlives the entry.
+- **Decision 3:** an entry is one block of the index's own keep pool, given back when the cache drops the answer. The index is bounded
+  by the cache's `max_entries`.
+- **A reload** with a `[cache]` section empties the cache it has (`cache_reconfigure`), and the index with it. It used to make a new
+  one, and leave the old one's memory and its entries in the index.
+
+With the cache full, a request that looks something up keeps what any other does.
+
 ## Decision
 
 Treat the two kinds separately.
@@ -191,7 +207,7 @@ A request-arena pointer must never be stored where it outlives the job. The plac
 | keeper | what it keeps | rule |
 |---|---|---|
 | `cache_insert` | the response envelope and the cache key | copy both to process memory |
-| semantic index (`semantic_insert_model`) | the key, the scope string and the embedding vector | copy |
+| semantic index (`semantic_insert_model`) | the key, the scope string and the embedding vector | copy (the key is the cache's copy; the rest since 2.15.1) |
 | events (`event_emit`) | the event JSON in the recent-events ring | copy |
 | audit (`audit_record`) | event, level, message, provider, model strings | copy (the model since 2.11.2; the rest are literals) |
 | async batch (`batch_submit`) | the response descriptors a later `GET /v1/batch/{id}` reads | allocate from process memory |
@@ -236,5 +252,5 @@ made. It stays an option for later, behind an audit of every lazy initialization
 ## References
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
-  recycling), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  recycling), 2.15.1 (the semantic index), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
 - ADR 011 (the worker pool and its jobs).

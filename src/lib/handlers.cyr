@@ -1689,12 +1689,13 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
 # on vector similarity, so the exact cache key's identity does NOT protect it —
 # a near-identical prompt from another tenant would still score above the
 # threshold. Entries are compared on this string before scoring.
+# 2.15.1: in the request arena; the index copies what it keeps.
 fn _sem_scope(model) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), strlen(model) + 32);
     str_builder_add_int(sb, auth_identity());
     str_builder_add_cstr(sb, "\n");
     str_builder_add_cstr(sb, model);
-    return to_cstr(str_builder_build(sb));
+    return sb_cstr(sb);
 }
 
 # Embed a query (the request body) via the configured embedding model's provider.
@@ -1706,8 +1707,8 @@ fn _embed_query_body(body_ptr, body_len) {
     var route = router_select(_router, model);
     if (route == 0) { return 0; }
     if (route_provider(route) == PROV_TENTIB) { return 0; }     # 2.11.0: a tentib model embeds nothing
-    # 2.11.2 (ADR 013): the query, the remote answer's copy and the result record are in the request arena. The vector
-    # stays on the heap: the semantic index keeps it when the answer is cached.
+    # 2.11.2 (ADR 013): the query, the remote answer's copy and the result record are in the request arena; 2.15.1: so
+    # is the vector, which the semantic index copies when the answer is cached.
     var a = req_arena();
     var sb = sb_room_a(a, body_len * 2 + strlen(model) + 64);   # _json_escape_into at most doubles a byte
     str_builder_add_cstr(sb, "{\"model\":\"");
@@ -1758,7 +1759,7 @@ fn _embed_query_body(body_ptr, body_len) {
     var nb[8];
     var nptr = &nb;
     store64(nptr, 0);
-    var vec = semantic_parse_embedding(rb, rbl, nptr);
+    var vec = semantic_parse_embedding_a(a, rb, rbl, nptr);
     if (load64(nptr) == 0) { return 0; }
     var r = alloc_via(a, 16);
     if (r == 0) { return 0; }
@@ -1776,8 +1777,8 @@ fn _embed_query_body(body_ptr, body_len) {
 # The deferred response descriptor (_resp_new, _resp_err and the rest) is http_server.cyr's since 2.10.2.
 
 # The cache's answer to a request, a descriptor, or 0 (2.15.0: from _chat_prep, for its span). prep + 80 is given the
-# key an answer is kept under, prep + 88 and + 96 the request's embedding when one was made, and prep + 112 how the
-# cache answered.
+# key an answer is kept under, prep + 88 and + 96 the request's embedding when one was made, prep + 120 the era of its
+# model (2.15.1, semantic.cyr), and prep + 112 how the cache answered.
 #
 # CONFIDENTIAL content must not be embedded remotely (`embed` = 0). _chat_prep has just re-routed such a request to a
 # LOCAL provider, but _embed_query_body then handed the SAME raw body to a route chosen by a plain router_select, with
@@ -1800,6 +1801,7 @@ fn _chat_cached(a, prep, model, body_ptr, body_len, digests, embed) {
         if (emb != 0) {
             store64(prep + 88, load64(emb));
             store64(prep + 96, load64(emb + 8));
+            store64(prep + 120, semantic_era());
             found = _cache_copy(a, semantic_find_model(load64(emb), load64(emb + 8), _sem_scope(model)));
             if (found != 0) { how = "semantic"; }
         }
@@ -1830,13 +1832,13 @@ fn _cache_copy(a, key) {
 # ── Chat request preparation (shared by streaming + non-streaming) ─────
 # Runs validation, routing, DLP, response/semantic cache, rate limiting,
 # budget reservation, and message extraction/compression/compaction. Returns
-# a prep record (alloc 104):
+# a prep record (128 bytes):
 #   +0  kind   0 = terminal (a finished _resp descriptor sits at +8),
 #              1 = ready (the request should be forwarded; fields below)
 #   +8  route / terminal-descriptor   +16 model_cstr   +24 msg_raw
 #   +32 msg_raw_len   +40 tools_raw    +48 tools_len    +56 bpool
 #   +64 est_tokens    +72 prompt_cstr  +80 ckey         +88 sem_vec  +96 sem_n
-#   +104 thinking_budget (2.5.0)
+#   +104 thinking_budget (2.5.0)      +112 how the cache answered (2.15.0)   +120 semantic_era (2.15.1)
 # Cache lookups are skipped when is_stream != 0 (matches the prior behavior:
 # streaming responses are never cache-served).
 #
@@ -1853,13 +1855,14 @@ fn _chat_prep(req, is_stream) {
     var body_len = load64(req + CR_LEN);
     var pics = images_count(load64(req + CR_IMAGES));
     splice_warn_begin();           # 2.12.4: a tool call sent as {} is logged once per request (provider.cyr)
-    var out = alloc_via(a, 120);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
+    var out = alloc_via(a, 128);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
     store64(out, 0);
     store64(out + 80, 0);    # what the cache would keep the answer under (_chat_cached)
     store64(out + 88, 0);
     store64(out + 96, 0);
     store64(out + 104, 0);   # default: thinking off (set below from reasoning_effort)
     store64(out + 112, 0);   # 2.15.0: how the cache answered, "hit" or "semantic"
+    store64(out + 120, 0);   # 2.15.1: which embedding model +88 is of (semantic_era)
     if (body_len == 0) {
         store64(out + 8, _resp_err("400", "Bad Request", "empty request body", "invalid_request_error"));
         return out;
@@ -2298,7 +2301,9 @@ fn _chat_assemble(prep, result) {
     # ADR 013's boundary: the cache keeps its key and its value, and the semantic index the key, so they are copied
     # out of the arena (cache.cyr), and only when the cache will keep them.
     var kept_key = cache_insert_kept(_cache, ckey, body_cstr, body_clen);
-    if (kept_key != 0 && sem_vec != 0) { semantic_insert_model(kept_key, sem_vec, sem_n, _sem_scope(model_cstr)); }
+    if (kept_key != 0 && sem_vec != 0 && load64(prep + 120) == semantic_era()) {
+        semantic_insert_model(kept_key, sem_vec, sem_n, _sem_scope(model_cstr));
+    }
     # MISS: this response was produced by a real forward, not replayed. A later
     # hit on it replays the body verbatim — including this cost — which is why
     # the header, not the body, is what a consumer must bill on.

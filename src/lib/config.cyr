@@ -240,8 +240,8 @@ fn load_config(path) {
         var sthr_str = bayan_toml_get_by_cstr(sp, "threshold");
         if (sthr_str != 0) {
             var ts = to_cstr(sthr_str);
-            var fr = _sem_parse_num(ts, 0, strlen(ts));
-            sthr = load64(fr) / 10;
+            var tval, tend = _sem_parse_num(ts, 0, strlen(ts));
+            sthr = tval / 10;
         }
         var smodel = 0;
         var smodel_str = bayan_toml_get_by_cstr(sp, "embedding_model");
@@ -295,7 +295,9 @@ fn load_config(path) {
         var ttl_secs = 300;
         var ttl_str = bayan_toml_get_by_cstr(cache_p, "ttl_secs");
         if (ttl_str != 0) { ttl_secs = str_to_int(ttl_str); }
-        _cache = cache_new(max_e, enabled, ttl_secs);
+        # 2.15.1: a reload empties the cache it has; through 2.15.0 it made another and left the old one's memory.
+        if (_cache == 0) { _cache = cache_new(max_e, enabled, ttl_secs); }
+        else { cache_reconfigure(_cache, max_e, enabled, ttl_secs); }
     }
 
     # Parse [[providers]] sections
@@ -507,8 +509,8 @@ fn load_config(path) {
         var jf_str = bayan_toml_get_by_cstr(rp, "jitter_factor");
         if (jf_str != 0) {
             var js = to_cstr(jf_str);
-            var jr = _sem_parse_num(js, 0, strlen(js));
-            jf = load64(jr) / 100;
+            var jval, jend = _sem_parse_num(js, 0, strlen(js));
+            jf = jval / 100;
             if (jf < 0) { jf = 0; }
         }
         _retry_cfg = retry_config_new_x(mr, bd, md, jf);
@@ -563,8 +565,8 @@ fn load_config(path) {
         var cthr_str = bayan_toml_get_by_cstr(cp, "compaction_threshold");
         if (cthr_str != 0) {
             var ts2 = to_cstr(cthr_str);
-            var tr2 = _sem_parse_num(ts2, 0, strlen(ts2));
-            cthr = load64(tr2) / 100;
+            var cval, cend = _sem_parse_num(ts2, 0, strlen(ts2));
+            cthr = cval / 100;
         }
         var ckeep = 10;
         var ckeep_str = bayan_toml_get_by_cstr(cp, "keep_last_messages");

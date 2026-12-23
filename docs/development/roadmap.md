@@ -8,7 +8,7 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.15.0 (cyrius 6.7.24). A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
+**Current**: v2.15.1 (cyrius 6.7.24). The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
 ([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
 A client's `reasoning_effort` reaches Ollama as the model takes it
@@ -42,13 +42,13 @@ The bands are a plan, not a promise. Every item was checked against the code and
 ## Patches *(any release; none gates a minor)*
 
 Fixes that change nothing a client sees. Each ships as a patch on whatever minor is current when it is ready, and no
-band waits for one. Two of them wait on an upstream fix; the first is hoosh's own and can go at any time.
+band waits for one. Two of them wait on an upstream fix; the first two are hoosh's own and can go at any time.
 
+- **The semantic cache's embedding request is made under `_chat_lock`.** With `[semantic_cache]` on, every chat waits for each embedding
+  asked for, streams too, which look nothing up. Measured at 2.15.1 with embeddings that take 150 ms: eight chats at once take 1.2 s
+  (0.06 s without the semantic cache), and a stream sent beside them 1.2 s. Ask for it between the exact lookup and the semantic one,
+  with the lock released: `_chat_prep` has to become two parts for that.
 - **ADR 013 — what is left.**
-  - **The semantic index.** An insert keeps a 32-byte entry, the embedding vector and a scope string, and a removal
-    frees none of them; a lookup that inserts nothing leaves its query vector and scope string on the heap. It is
-    opt-in (`[semantic]`, an embedding model). Recycle the entries and vectors as the cache does (`keep.cyr`), and
-    build the lookup's in the request arena.
   - **Paths not measured yet:** the hardware endpoints (ai-hwaccel allocates for each answer), the token-pool
     endpoints and the batch handler's own bodies. Measure each with `scripts/memory-growth.py` (`--get`, or a POST
     mode to add) before converting it.

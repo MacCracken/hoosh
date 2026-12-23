@@ -178,8 +178,10 @@ enabled = true
 # Semantic cache — on an exact-cache miss, compare the query's embedding to
 # stored ones (cosine similarity); a match above `threshold` reuses that
 # response. Off by default. `embedding_model` names the model used to embed
-# queries; `max_search` caps the scan (0 = unlimited). The chat-path embedding
-# round-trip is wired separately; the core (cosine + store + parsing) ships now.
+# queries; `max_search` caps the scan (0 = unlimited). Each cached answer keeps
+# its embedding, 8 bytes a number: about 7 KB with 768 numbers and 14 KB with
+# 1536, so up to 72 or 143 MB at [cache] max_entries = 10000. A reload that
+# changes `embedding_model` forgets them.
 # [semantic_cache]
 # enabled = true
 # threshold = 0.85

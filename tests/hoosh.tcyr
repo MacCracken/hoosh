@@ -3481,6 +3481,154 @@ fn _t2112_cache_recycle() {
     return 0;
 }
 
+# 2.15.1: the semantic index owns what it keeps and gives it back; a lookup's vector is the request's.
+fn _t2151_vec(a, n, axis) {
+    var v = alloc_via(a, n * 8);
+    memset(v, 0, n * 8);
+    store64(v + axis * 8, 10000);
+    return v;
+}
+
+fn _t2151_semantic() {
+    test_group("semantic recycling (2.15.1)");
+    var ra = req_arena();
+    _sem_entries = 0;
+    semantic_configure(1, 850, 0, 0);
+    KEEP_POISON = 1;
+    REQ_ARENA_POISON = 1;
+    # What a request made, its vector and its scope, is gone when the next job starts. The entry has copies.
+    req_arena_begin();
+    var sc = sb_room_a(ra, 32);
+    str_builder_add_cstr(sc, "7\nmodel-a");
+    semantic_insert_model("k-a", _t2151_vec(ra, 300, 5), 300, sb_cstr(sc));
+    req_arena_begin();
+    alloc_via(ra, 4096);
+    assert_streq(semantic_find_model(_t2151_vec(ra, 300, 5), 300, "7\nmodel-a"), "k-a",
+      "semantic: an entry outlives the request that made it");
+    assert_eq(semantic_find_model(_t2151_vec(ra, 300, 5), 300, "7\nmodel-b"), 0, "semantic: ... with its scope");
+    assert_eq(semantic_find_model(_t2151_vec(ra, 300, 299), 300, "7\nmodel-a"), 0, "semantic: ... and all of its vector");
+    semantic_insert_model("k-last", _t2151_vec(ra, 300, 299), 300, "7\nmodel-a");
+    assert_streq(semantic_find_model(_t2151_vec(ra, 300, 299), 300, "7\nmodel-a"), "k-last",
+      "semantic: the last number of a vector is kept");
+    semantic_insert_model("k-0", _t2151_vec(ra, 300, 7), 300, 0);
+    assert_streq(semantic_find_model(_t2151_vec(ra, 300, 7), 300, 0), "k-0", "semantic: an entry without a scope");
+    # A full index takes nothing more from the heap: the block of what goes is what comes next.
+    assert_eq(semantic_remove("k-a") + semantic_remove("k-0") + semantic_remove("k-last"), 3, "semantic: three removed");
+    var held = keep_held_bytes(_sem_pool);
+    var u0 = alloc_used();
+    var i = 0;
+    while (i < 500) {
+        req_arena_begin();
+        semantic_insert_model("k-x", _t2151_vec(ra, 300, i % 300), 300, "7\nmodel-a");
+        semantic_insert_model("k-y", _t2151_vec(ra, 300, (i + 1) % 300), 300, "7\nmodel-a");
+        if (i == 499) {
+            assert_streq(semantic_find_model(_t2151_vec(ra, 300, i % 300), 300, "7\nmodel-a"), "k-x",
+              "semantic: a block used again holds its new vector");
+        }
+        semantic_remove("k-x");
+        semantic_remove("k-y");
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - u0, 0, "semantic: 1000 entries that come and go take nothing from the heap");
+    assert_eq(keep_held_bytes(_sem_pool), held, "semantic: ... and every block came back");
+    # A block has room for the scope too: 27 numbers fill a size class to its last byte, so without it the next block
+    # would lie over the first one's scope.
+    var pool_was = _sem_pool;
+    _sem_pool = 0;
+    semantic_insert_model("n-1", _t2151_vec(ra, 27, 3), 27, "7\na-model-with-a-long-name-of-its-own-1");
+    semantic_insert_model("n-2", _t2151_vec(ra, 27, 3), 27, "7\na-model-with-a-long-name-of-its-own-2");
+    assert_streq(semantic_find_model(_t2151_vec(ra, 27, 3), 27, "7\na-model-with-a-long-name-of-its-own-1"), "n-1",
+      "semantic: the next entry leaves the scope before it alone");
+    semantic_clear();
+    _sem_pool = pool_was;
+    # Two under one key among others: both blocks come back, and the others are as they were.
+    semantic_insert("p", _vec2(10000, 0), 2);
+    semantic_insert("q", _vec2(0, 10000), 2);
+    semantic_insert("p", _vec2(10000, 1), 2);
+    var f0 = keep_freed_count(_sem_pool);
+    assert_eq(semantic_remove("p"), 2, "semantic: both entries of a key go");
+    assert_eq(keep_freed_count(_sem_pool) - f0, 2, "semantic: ... and both blocks come back");
+    assert_streq(semantic_find(_vec2(0, 10000), 2), "q", "semantic: ... the other is as it was");
+    # An index that is emptied.
+    semantic_insert("r", _vec2(10000, 0), 2);
+    f0 = keep_freed_count(_sem_pool);
+    semantic_clear();
+    assert_eq(semantic_count(), 0, "semantic: clear leaves nothing");
+    assert_eq(keep_freed_count(_sem_pool) - f0, 2, "semantic: ... and gives every block back");
+    assert_eq(semantic_find(_vec2(0, 10000), 2), 0, "semantic: ... nor finds anything");
+    # Another embedding model empties it, since its numbers mean something else; the same by another pointer does not.
+    semantic_configure(1, 850, "vec-a", 0);
+    semantic_insert("s", _vec2(10000, 0), 2);
+    var era = semantic_era();
+    semantic_configure(1, 900, cstr_keep("vec-a"), 5);
+    assert_eq(semantic_count(), 1, "semantic: a reload with the same embedding model keeps the index");
+    assert_eq(semantic_era(), era, "semantic: ... and what is being answered may still go in it");
+    semantic_configure(1, 900, "vec-b", 5);
+    assert_eq(semantic_count(), 0, "semantic: one with another empties it");
+    assert_eq(semantic_era() != era, 1, "semantic: ... and what is being answered may not go in it");
+    semantic_insert("s", _vec2(10000, 0), 2);
+    semantic_configure(0, 850, 0, 0);
+    assert_eq(semantic_count(), 0, "semantic: and so does one with none");
+
+    # A lookup's vector is in the arena it is given, and its numbers nowhere.
+    req_arena_begin();
+    alloc_via(ra, 4096 * 8 + 64);                     # the arena's own growth, first
+    req_arena_begin();
+    var doc = "{\"embedding\":[0.5,-0.25,1e-1,3,0.00012,-7.5e1]}";
+    var nb[8];
+    u0 = alloc_used();
+    var v = semantic_parse_embedding_a(ra, doc, strlen(doc), &nb);
+    assert_eq(alloc_used() - u0, 0, "embedding: a lookup takes nothing from the heap (2.15.0: 32 KB, and 16 bytes a number)");
+    assert_eq(load64(&nb), 6, "embedding: six numbers");
+    assert_eq(load64(v + 16), 1000, "embedding: 1e-1");
+    assert_eq(load64(v + 32), 1, "embedding: 0.00012");
+    assert_eq(load64(v + 40), 0 - 750000, "embedding: -7.5e1");
+    var num, next = _sem_parse_num("-12.5,", 0, 6);
+    assert_eq(num, 0 - 125000, "embedding: a number's value");
+    assert_eq(next, 5, "embedding: ... and where it ends");
+    var none, at = _sem_parse_num("null", 0, 4);
+    assert_eq(at + none, 0, "embedding: what is no number takes nothing");
+
+    test_group("a reload's cache (2.15.1)");
+    # The cache a reload configures is the one there was, emptied, and the index with it.
+    semantic_configure(1, 850, 0, 0);
+    var c = cache_new(4, 1, 0);
+    semantic_insert(cache_insert_kept(c, "one", "1", 1), _vec2(10000, 0), 2);
+    semantic_insert(cache_insert_kept(c, "two", "2", 1), _vec2(0, 10000), 2);
+    cache_insert(c, "own", "the caller's");
+    cache_get(c, "one");
+    cache_get(c, "nope");
+    cache_reconfigure(c, 2, 1, 60);
+    assert_eq(cache_len(c), 0, "reload: the cache is empty");
+    assert_eq(cache_get(c, "one") + cache_get(c, "own"), 0, "reload: ... of what it copied and of the caller's");
+    assert_eq(semantic_count(), 0, "reload: ... and the index too");
+    assert_eq(keep_freed_count(cache_pool(c)), 4, "reload: what it had copied is recycled");
+    assert_eq(cache_max_entries(c), 2, "reload: the new size");
+    assert_eq(cache_ttl_ms(c), 60000, "reload: the new time to live");
+    assert_eq(cache_evictions(c), 0, "reload: nothing counts as evicted");
+    assert_eq(load64(c + CACHE_HITS), 0, "reload: no hits yet");
+    assert_eq(load64(c + CACHE_MISSES), 2, "reload: the misses since");
+    cache_insert_kept(c, "a", "1", 1); cache_insert_kept(c, "b", "2", 1); cache_insert_kept(c, "c", "3", 1);
+    assert_eq(cache_len(c), 2, "reload: the new size holds");
+    assert_streq(cache_get(c, "c"), "3", "reload: it serves what came since");
+    assert_eq(cache_get(c, "a"), 0, "reload: ... and dropped the oldest");
+    u0 = alloc_used();
+    i = 0;
+    while (i < 100) {
+        cache_reconfigure(c, 2, 1, 0);
+        cache_insert_kept(c, "a", "1", 1); cache_insert_kept(c, "b", "2", 1);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - u0, 0, "reload: 100 of them take nothing from the heap (2.15.0: a new cache each)");
+    cache_reconfigure(c, 2, 0, 0 - 5);
+    assert_eq(cache_insert_kept(c, "a", "1", 1), 0, "reload: one that turns the cache off");
+    assert_eq(cache_enabled(c) + cache_ttl_ms(c), 0, "reload: ... with no time to live");
+    KEEP_POISON = 0;
+    REQ_ARENA_POISON = 0;
+    semantic_configure(0, 850, 0, 0);
+    return 0;
+}
+
 # 2.11.2: ADR 013's first three items, through the real functions.
 fn _t2112_request_paths() {
     test_group("request memory: connection, forward, prep (2.11.2)");
@@ -9723,7 +9871,7 @@ fn main() {
     var emb_n = alloc(8);
     var emb_buf = alloc(strlen(emb_json) + 1);
     memcpy(emb_buf, emb_json, strlen(emb_json));
-    var emb_vec = semantic_parse_embedding(emb_buf, strlen(emb_json), emb_n);
+    var emb_vec = semantic_parse_embedding_a(default_alloc(), emb_buf, strlen(emb_json), emb_n);
     assert_eq(load64(emb_n), 4, "embedding: parsed 4 dims");
     assert_eq(load64(emb_vec), 5000, "embedding: 0.5 → 5000");
     assert_eq(load64(emb_vec + 8), 0 - 2500, "embedding: -0.25 → -2500");
@@ -9734,7 +9882,7 @@ fn main() {
     var sci_n = alloc(8);
     var sci_buf = alloc(strlen(emb_sci) + 1);
     memcpy(sci_buf, emb_sci, strlen(emb_sci));
-    var sci_vec = semantic_parse_embedding(sci_buf, strlen(emb_sci), sci_n);
+    var sci_vec = semantic_parse_embedding_a(default_alloc(), sci_buf, strlen(emb_sci), sci_n);
     assert_eq(load64(sci_n), 2, "embedding: 2 dims (scientific)");
     assert_eq(load64(sci_vec), 150, "embedding: 1.5e-2 → 0.015 → 150");
     assert_eq(load64(sci_vec + 8), 0 - 200000, "embedding: -2e1 → -20 → -200000");
@@ -9744,14 +9892,14 @@ fn main() {
     var nan_n = alloc(8);
     var nan_buf = alloc(strlen(emb_nan) + 1);
     memcpy(nan_buf, emb_nan, strlen(emb_nan));
-    semantic_parse_embedding(nan_buf, strlen(emb_nan), nan_n);
+    semantic_parse_embedding_a(default_alloc(), nan_buf, strlen(emb_nan), nan_n);
     assert_eq(load64(nan_n), 0, "embedding: a NaN component abandons the parse");
     # An absurd exponent is clamped to 40 decades. The copy applied it one decade per loop, ~9e15 iterations.
     var emb_exp = "{\"embedding\":[1e9223372036854775]}";
     var exp_n = alloc(8);
     var exp_buf = alloc(strlen(emb_exp) + 1);
     memcpy(exp_buf, emb_exp, strlen(emb_exp));
-    semantic_parse_embedding(exp_buf, strlen(emb_exp), exp_n);
+    semantic_parse_embedding_a(default_alloc(), exp_buf, strlen(emb_exp), exp_n);
     assert_eq(load64(exp_n), 1, "embedding: a huge exponent is clamped and the parse completes");
 
     # ================================================================
@@ -12666,14 +12814,14 @@ fn main() {
     memcpy(sob, soe, strlen(soe) + 1);
     var snorm = to_cstr(_ollama_embed_to_openai("nomic", sob, strlen(soe)));
     var sn = alloc(8);
-    var svec = semantic_parse_embedding(snorm, strlen(snorm), sn);
+    var svec = semantic_parse_embedding_a(default_alloc(), snorm, strlen(snorm), sn);
     assert_eq(load64(sn), 3, "semantic: three components from the normalized answer");
     assert_eq(svec != 0, 1, "semantic: a vector came back");
     # The legacy /api/embeddings answer to an `input` body had nothing to parse.
     var sleg = "{\"embedding\":[]}";
     var slb = alloc(strlen(sleg) + 1);
     memcpy(slb, sleg, strlen(sleg) + 1);
-    semantic_parse_embedding(slb, strlen(sleg), sn);
+    semantic_parse_embedding_a(default_alloc(), slb, strlen(sleg), sn);
     assert_eq(load64(sn), 0, "semantic: the old empty answer gave no vector");
 
     test_group("hardware_available_vram");
@@ -13586,6 +13734,7 @@ fn main() {
     _t2112_tentib_serving();
     _t2112_keep_pool();
     _t2112_cache_recycle();
+    _t2151_semantic();
     _t2112_request_paths();
     _t2112_provider_paths();
     _t2112_audit_recycle();

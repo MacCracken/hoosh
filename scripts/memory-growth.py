@@ -47,6 +47,9 @@ long (default 60) and different from the last, so shabda converts and svara rend
 of arguments come in one piece. 1100 go first, so that hoosh's memory of calls (1024 of them) is full. Use it with
 --cache-max. --tool-args N has the fake of --provider anthropic stream a call with N bytes of arguments in one piece.
 
+2.15.1: --semantic N turns on the semantic cache, whose lookup embeds each chat; the fake answers with N numbers that are
+unlike any before. With --cache-max it measures a full index.
+
 Usage: scripts/memory-growth.py [build/hoosh] [requests]   (defaults: build/hoosh, 3000)
        scripts/memory-growth.py build/hoosh-probe 500 --stream-only --chunks 100
        scripts/memory-growth.py build/hoosh 3000 --get /v1/models/catalog --tags 200 --shape claude
@@ -54,11 +57,13 @@ Usage: scripts/memory-growth.py [build/hoosh] [requests]   (defaults: build/hoos
        scripts/memory-growth.py build/hoosh-probe 2000 --hits
        scripts/memory-growth.py build/hoosh-probe 500 --speech --input-bytes 400
        scripts/memory-growth.py build/hoosh-probe 2000 --responses 6000 --cache-max 100
+       scripts/memory-growth.py build/hoosh-probe 1000 --semantic 768 --cache-max 100
 """
 import argparse
 import http.server
 import json
 import os
+import random
 import socketserver
 import subprocess
 import sys
@@ -88,6 +93,7 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
     provider = "ollama"   # 2.11.2: the shape a chat is answered in (--provider)
     sealed = 0            # 2.14.1: bytes of reasoning in a /v1/responses reply (--responses)
     calls = 0
+    semantic = 0          # 2.15.1: numbers in an embedding (--semantic)
     tool_args = 0         # 2.14.1: bytes of arguments in one piece of a streamed Anthropic call (--tool-args)
 
     def log_message(self, *args):
@@ -127,6 +133,11 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         reply = "A reply of moderate length to exercise the path."
         if self.path.startswith("/v1/traces"):
             self._send({})
+            return
+        if self.path in ("/api/embed", "/v1/embeddings"):
+            vec = [round(random.gauss(0, 0.05), 7) for _ in range(self.semantic)]
+            self._send({"embeddings": [vec]} if self.path == "/api/embed" else
+                       {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": vec}]})
             return
         if self.provider == "anthropic" and req.get("stream") and self.tool_args:
             self._events([{"type": "message_start", "message": {"usage": {"input_tokens": 42, "output_tokens": 1}}},
@@ -264,6 +275,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
            f'priority = 1\nmodels = ["{pattern}"]\n' + ('responses = true\n' if FakeOllama.sealed else ""))
     if cache_max > 0:
         cfg += f'\n[cache]\nmax_entries = {cache_max}\n'
+    if FakeOllama.semantic > 0:
+        cfg += '\n[semantic_cache]\nenabled = true\nembedding_model = "llama-embed"\n'
     if audit > 0:
         cfg += f'\n[audit]\nenabled = true\nmax_entries = {audit}\n'
     if speech > 0:
@@ -368,6 +381,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
                 what = f"{what} (/v1/responses, {FakeOllama.sealed} bytes sealed)"
             if cache_max > 0:
                 what += f" (cache max {cache_max})"
+            if FakeOllama.semantic > 0:
+                what += f" (semantic, {FakeOllama.semantic} numbers)"
             if audit > 0:
                 what += f" (audit max {audit})"
             if otlp:
@@ -406,8 +421,10 @@ if __name__ == "__main__":
     ap.add_argument("--input-bytes", type=int, default=60, help="the length of each --speech input")
     ap.add_argument("--responses", type=int, default=0, help="tool calls on /v1/responses, with this much reasoning (2.14.1)")
     ap.add_argument("--tool-args", type=int, default=0, help="stream a call with this many bytes of arguments (2.14.1)")
+    ap.add_argument("--semantic", type=int, default=0, help="the semantic cache on, embeddings of this many numbers (2.15.1)")
     args = ap.parse_args()
     FakeOllama.tool_args = args.tool_args
+    FakeOllama.semantic = args.semantic
     if args.responses:
         args.provider, args.prefill, FakeOllama.sealed = "openai", max(args.prefill, 1100), args.responses
     FakeOllama.provider = args.provider

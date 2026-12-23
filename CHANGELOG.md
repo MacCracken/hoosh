@@ -5,6 +5,54 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.1] — 2026-12-23
+
+**The semantic cache keeps only what it can answer with.** Each request that looked something up in it left some 45 KB behind for
+good (with 768 numbers to an embedding), and a reload could leave it with entries that were of no use, or wrong. Nothing changes for a
+gateway without `[semantic_cache] enabled = true`, except that a reload no longer leaves the old response cache's memory behind.
+
+**4484 assertions** in 277 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(709/1313, 53%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1495 checks, 1478 in
+2.15.0). The x86_64, aarch64 and AGNOS builds compile. The new tests were tried on 15 deliberate faults, and each was caught.
+
+⚠ **Not run against a real embedding model.** The embeddings of these tests and measurements came from a stub that speaks Ollama's
+`/api/embed`. A remote provider's go through the same code from the reply on, and were not measured. The aarch64 and AGNOS builds were
+not run.
+
+### Fixed
+
+- **A lookup in the semantic cache left its vector on the heap,** kept or not: 32 KB for the most numbers it could have, and 16 bytes
+  for each it had. It is in the request arena now ([ADR 013](docs/decisions/013-request-memory.md)). An entry of the index is one
+  block with the vector and the scope in it, and the block is used again when the cache drops the answer. What a request keeps
+  (`scripts/memory-growth.py --semantic N`, 400 requests):
+
+  | | 2.15.0 | 2.15.1 |
+  |---|---:|---:|
+  | 768 numbers, the cache full | 45,407 bytes | 31 |
+  | 1536 numbers, the cache full | 57,695 | 31 |
+  | 768 numbers, the cache filling | 46,004 | 7,796: the entry, held until it is dropped |
+  | no semantic cache, the cache full | 31 | 31 |
+
+- **After a reload that changed only `embedding_model`,** the new model's numbers were compared with the old one's. Where both models
+  give as many, a request could be answered with the reply to an unrelated one. Another model empties the index now, and a chat that
+  was looked up before the change and answered after it is not put in it.
+- **After a reload with a `[cache]` section,** the index still had the entries of the cache before it. A request closest to one of
+  those was asked again, though the cache had an answer to one like it. The reload empties the index too.
+- **Such a reload left the old cache's memory behind,** up to `max_entries` answers each time. The cache is emptied and used again.
+
+### Added
+
+- **`scripts/memory-growth.py --semantic N`** and the wire smoke test's `semantic` group.
+
+### Benchmarks
+
+69 rows, two of them new, for an embedding of 768 numbers. With 2.15.0's code under the same rows, run in turn three times:
+- **`semantic_parse_768`,** reading it: 31 µs (40).
+- **`semantic_keep_768`,** keeping it and dropping it again: 1.1 µs (0.06, when nothing was copied or given back).
+
+Against 2.15.0's, run in turn three times more after these were recorded, the median of the other 67 is unchanged and 60 are within
+3%. None is over 6% slower: `latency_bucket_find` takes 38 ns (36), and its code did not change.
+
 ## [2.15.0] — 2026-12-23
 
 **A trace shows what a request waited for: the cache, each time a provider was asked, and the waits between.** Streams, embeddings and

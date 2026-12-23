@@ -35,6 +35,8 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             more request that says what was asked for, buffered and streamed, and the client gets the reply. A server
             that knows only max_tokens is sent only that. A model that takes no tools is refused by hoosh itself. Over
             plain HTTP and over TLS, where a stream stays one (2.13.1), and a temperature refused once is not sent again.
+  semantic  (2.15.1) the semantic cache, from a stub whose embeddings say what a prompt is about: one like another is
+            answered with the other's reply, from a full cache too and with many clients at once, and after a reload.
   cache     (2.13.0) a provider's prompt cache, from a stub that keeps one by Anthropic's rules: a client that asks is
             read from it from the second request on, is told the whole prompt and what of it was cached, and is billed
             for that. One that does not ask is sent as it was. OpenAI's own caching is counted, buffered and streamed.
@@ -1732,6 +1734,119 @@ def run_cache(binary):
               "GET /v1/costs has them, by provider")
         st, raw = gw.raw("/metrics", None)
         check(b'hoosh_tokens_cached_total{op="read"} ' + str(costs["total_cached_tokens"]).encode() in raw, "and /metrics")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+class MeaningStub(http.server.BaseHTTPRequestHandler):
+    """Ollama, for prompts "<topic> ~ <anything>": a reply names its topic and how many came before, and an embedding points
+    along an axis that the topic has for that embedding model, with a little of the rest of the prompt in it."""
+    protocol_version = "HTTP/1.0"
+    chats = []
+    DIMS = 96
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        if self.path == "/api/embed":
+            topic, rest = re.search(r"(\d+) ~ (\w+)", doc["input"]).groups()
+            vec = [0.0] * self.DIMS
+            vec[(int(topic) + (1 if doc["model"] == "vec-b" else 0)) % self.DIMS] = 0.98
+            vec[-1 - sum(rest.encode()) % 8] += 0.1
+            body = {"model": doc["model"], "embeddings": [vec], "prompt_eval_count": 3}
+        else:
+            topic = doc["messages"][-1]["content"].split()[0]
+            MeaningStub.chats.append(topic)
+            if "slow" in doc["messages"][-1]["content"]:
+                time.sleep(0.8)
+            body = {"model": doc["model"], "message": {"role": "assistant", "content": f"about {topic} no. {len(MeaningStub.chats)}"},
+                    "done": True, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4}
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def run_semantic(binary):
+    print("semantic")
+    MeaningStub.chats.clear()
+    stub = serve(MeaningStub)
+
+    def config(model="vec-a", cache=0):
+        return (f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\nmodels = ["*"]\n\n'
+                f'[semantic_cache]\nenabled = true\nthreshold = 0.9\nembedding_model = "{model}"\n'
+                + (f'\n[cache]\nmax_entries = {cache}\n' if cache else ""))
+    gw = Gateway(binary, config(cache=4))
+
+    def ask(topic, rest, model="m"):
+        """(how the cache answered, the reply)."""
+        body = {"model": model, "messages": [{"role": "user", "content": f"{topic} ~ {rest}"}]}
+        r = urllib.request.Request(gw.url + "/v1/chat/completions", data=json.dumps(body).encode(), method="POST")
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.headers.get("X-Hoosh-Cache"), json.loads(resp.read())["choices"][0]["message"]["content"]
+
+    def reload(cfg):
+        gw.write_config(cfg)
+        return gw.req("/v1/admin/reload", {})[0] == 200
+    try:
+        how, first = ask(1, "one")
+        check(how == "MISS" and first.startswith("about 1 "), f"a prompt that is new is asked ({how}, {first})")
+        check(ask(1, "one") == ("HIT", first), "the same again is a hit")
+        check(ask(1, "two") == ("SEMANTIC", first), "one like it has its answer")
+        how, other = ask(1, "one", "a-model-with-a-longer-name")
+        check(how == "MISS" and other != first, f"but not for another model ({how})")
+        how, two = ask(2, "one")
+        check(how == "MISS" and two.startswith("about 2 "), f"nor one about something else ({how}, {two})")
+        for t in range(10, 40):                       # the cache holds four: each of these drops one
+            ask(t, "one", "m" * (1 + t % 7))
+        check(ask(1, "three")[0] == "MISS", "what the cache dropped answers nothing")
+        last = {t: ask(t, "one") for t in range(50, 53)}
+        check(all(ask(t, "again") == ("SEMANTIC", last[t][1]) for t in last), "what it still has answers, each with its own")
+        # Many at once, over more topics than the cache holds: an answer is always about what was asked.
+        wrong, hows = [], collections.Counter()
+
+        def client(k):
+            for i in range(60):
+                t = 60 + (i // 3 + k) % 9
+                how, text = ask(t, f"w{k}x{i}")
+                hows[how] += 1
+                if not text.startswith(f"about {t} "):
+                    wrong.append((t, how, text))
+        ts = [threading.Thread(target=client, args=(k,)) for k in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(not wrong and sum(hows.values()) == 360 and hows["SEMANTIC"] > 0 and hows["MISS"] > 0,
+              f"six clients at once, 60 prompts each: each answer is about what was asked ({dict(hows)}, {wrong[:2]})")
+        # A reload with a [cache] empties it. What is asked after it is kept and found as before.
+        ask(3, "one")
+        check(reload(config(cache=4)), "a reload")
+        how, again = ask(3, "fresh")
+        check(how == "MISS", f"empties the cache ({how})")
+        check(ask(3, "one") == ("SEMANTIC", again), "and what was asked before it is answered with one like it, asked since")
+        stats = json.loads(gw.req("/v1/cache/stats")[1])
+        check(stats["entries"] == 1, f"the cache has that one entry ({stats})")
+        # Another embedding model has other axes: 4's under vec-b is 5's under vec-a.
+        ask(5, "one")
+        late = threading.Thread(target=ask, args=(7, "slow"))        # looked up under vec-a, and answered under vec-b
+        late.start()
+        time.sleep(0.4)
+        check(reload(config(model="vec-b")), "a reload that changes the embedding model alone")
+        late.join()
+        how, four = ask(4, "one")
+        check(how == "MISS" and four.startswith("about 4 "), f"compares nothing with the old one's numbers ({how}, {four})")
+        check(ask(4, "two") == ("SEMANTIC", four), "and finds what the new one made")
+        how, six = ask(6, "one")
+        check(how == "MISS" and six.startswith("about 6 "), f"nor with those of a chat that was waiting for its answer meanwhile ({how}, {six})")
         check(gw.proc.poll() is None, "the gateway stayed up")
     finally:
         gw.stop()
@@ -3939,6 +4054,7 @@ if __name__ == "__main__":
     run_splice(bin_path)
     run_openai(bin_path)
     run_cache(bin_path)
+    run_semantic(bin_path)
     run_thinking(bin_path)
     run_ends(bin_path)
     run_sampling(bin_path)

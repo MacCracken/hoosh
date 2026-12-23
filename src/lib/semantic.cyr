@@ -11,14 +11,32 @@
 # (×10000) and cosine is returned ×1000. cosine = dot / (|a|·|b|); magnitudes
 # are taken with integer sqrt *first* (then multiplied) so the products stay
 # within i64 even for 1500-dim vectors.
+#
+# 2.15.1 (ADR 013): the index owns what it keeps, and gives it back. An entry is one block of the index's keep pool
+# (keep.cyr), with copies of the vector and the scope in it, and a removal returns the block. A lookup's own vector is
+# in the request arena. Through 2.15.0 each lookup left 32 KB on the heap for the vector and 16 bytes for every number
+# in it, whether or not anything was kept: about 45 KB a request with 768 numbers, 58 KB with 1536. Every caller holds
+# _chat_lock, as the cache's do, so the pool has no lock of its own.
 
 var _sem_enabled = 0;
 var _sem_threshold = 850;   # ×1000 (0.85)
 var _sem_model = 0;          # embedding model id (cstr) or 0
 var _sem_max_search = 0;     # 0 = unlimited
-var _sem_entries = 0;        # vec of entries (key, vec_ptr, n)
+var _sem_entries = 0;        # vec of entries (semantic_insert_model)
+var _sem_pool = 0;           # the keep pool their blocks are from (2.15.1)
 
+var _sem_era = 0;            # how often the embedding model has changed (2.15.1)
+
+# 2.15.1: another embedding model empties the index: the numbers of two models cannot be compared. A chat that was
+# looked up before the change and answered after it has numbers of the model before, and so does not index its answer:
+# semantic_era is no longer what it was at its lookup.
 fn semantic_configure(enabled, threshold_x1000, model, max_search) {
+    var same = model == _sem_model;
+    if (same == 0 && model != 0 && _sem_model != 0) { same = streq(model, _sem_model); }
+    if (same == 0) {
+        semantic_clear();
+        _sem_era = _sem_era + 1;
+    }
     _sem_enabled = enabled;
     _sem_threshold = threshold_x1000;
     _sem_model = model;
@@ -28,6 +46,7 @@ fn semantic_configure(enabled, threshold_x1000, model, max_search) {
 
 fn semantic_is_enabled() { return _sem_enabled; }
 fn semantic_model() { return _sem_model; }
+fn semantic_era() { return _sem_era; }
 fn semantic_threshold() { return _sem_threshold; }
 
 fn semantic_count() {
@@ -69,7 +88,9 @@ fn cosine_x1000(a, b, n) {
     return dot * 1000 / denom;
 }
 
-# Store an embedding under a cache key. entry: key(0) vec_ptr(8) n(16) model(24).
+# Store an embedding under a cache key. entry: key(0) vec_ptr(8) n(16) model(24), and since 2.15.1 the vector and the
+# model's text after them, in the same block. The key alone is the caller's: the cache's own copy, which outlives the
+# entry (cache.cyr _cache_remove drops the entry first).
 #
 # The model is part of the entry as of 2.6.8. The exact cache key hashes
 # model+body, but the semantic index stored neither — semantic_find matched on
@@ -77,15 +98,25 @@ fn cosine_x1000(a, b, n) {
 # their "model" field are near-identical strings that score far above the
 # shipped 0.85 threshold. A claude-opus-4-1 request was therefore served the
 # gpt-4o-mini answer, labelled X-Hoosh-Cache: SEMANTIC.
+const SEM_ENTRY = 32;
 fn semantic_insert_model(key, vec_ptr, n, model) {
     if (_sem_enabled == 0) { return 0; }
     if (_sem_entries == 0) { _sem_entries = vec_new(); }
-    var e = alloc(32);
+    if (_sem_pool == 0) { _sem_pool = keep_pool_new(); }
+    if (_sem_entries == 0 || _sem_pool == 0) { return 0; }
+    var mlen = 0;
+    if (model != 0) { mlen = strlen(model) + 1; }
+    var e = keep_alloc(_sem_pool, SEM_ENTRY + n * 8 + mlen);
     if (e == 0) { return 0; }
     store64(e, key);
-    store64(e + 8, vec_ptr);
+    store64(e + 8, e + SEM_ENTRY);
     store64(e + 16, n);
-    store64(e + 24, model);
+    store64(e + 24, 0);
+    mem_copy_words(e + SEM_ENTRY, vec_ptr, n * 8);
+    if (model != 0) {
+        store64(e + 24, e + SEM_ENTRY + n * 8);
+        mem_copy_words(e + SEM_ENTRY + n * 8, model, mlen);
+    }
     vec_push(_sem_entries, e);
     return 0;
 }
@@ -117,12 +148,21 @@ fn semantic_remove(key) {
         if (streq(load64(e), key) == 0) {
             if (w != i) { vec_set(_sem_entries, w, e); }
             w = w + 1;
+        } else {
+            keep_free(_sem_pool, e);
         }
         i = i + 1;
     }
     var removed = count - w;
     while (vec_len(_sem_entries) > w) { vec_pop(_sem_entries); }
     return removed;
+}
+
+# Drop every entry (2.15.1): the cache was emptied (cache.cyr cache_reconfigure), or the embedding model changed.
+fn semantic_clear() {
+    if (_sem_entries == 0) { return 0; }
+    while (vec_len(_sem_entries) > 0) { keep_free(_sem_pool, vec_pop(_sem_entries)); }
+    return 0;
 }
 
 # Find the cache key of the best match above threshold, or 0 if none.
@@ -169,8 +209,9 @@ fn _sem_is_digit(c) {
     return 0;
 }
 
-# Parse one JSON number at buf[start..] into a ×10000 fixed-point int. Returns a
-# 16-byte (value, next_index). Handles sign, decimal, and e/E exponent.
+# Parse one JSON number at buf[start..] into a ×10000 fixed-point int. Returns
+# (value, next_index). Handles sign, decimal, and e/E exponent. 2.15.1: as two
+# values; they were a 16-byte record on the heap, one for each number.
 fn _sem_parse_num(buf, start, len) {
     var i = start;
     var neg = 0;
@@ -218,10 +259,7 @@ fn _sem_parse_num(buf, start, len) {
         }
     }
     if (neg == 1) { val = 0 - val; }
-    var r = alloc(16);
-    store64(r, val);
-    store64(r + 8, i);
-    return r;
+    return (val, i);
 }
 
 # Find the first occurrence of needle in buf, or -1.
@@ -236,9 +274,9 @@ fn _sem_find(buf, len, needle, nlen) {
 }
 
 # Parse the first "embedding":[...] float array from an embeddings response into
-# a ×10000 int vector. Writes the dimension count to out_n; returns the vec ptr
-# (or 0 if not found). Caps at 4096 dims.
-fn semantic_parse_embedding(buf, len, out_n) {
+# a ×10000 int vector in `a`. Writes the dimension count to out_n; returns the vec
+# ptr (or 0 if not found). Caps at 4096 dims.
+fn semantic_parse_embedding_a(a, buf, len, out_n) {
     var pos = _sem_find(buf, len, "\"embedding\"", 11);
     if (pos < 0) {
         store64(out_n, 0);
@@ -252,7 +290,11 @@ fn semantic_parse_embedding(buf, len, out_n) {
     }
     i = i + 1;
     var cap = 4096;
-    var vec = alloc(cap * 8);
+    var vec = alloc_via(a, cap * 8);
+    if (vec == 0) {
+        store64(out_n, 0);
+        return 0;
+    }
     var n = 0;
     while (i < len) {
         var c = load8(buf + i);
@@ -262,14 +304,13 @@ fn semantic_parse_embedding(buf, len, out_n) {
             if (c == 93) {
                 i = len;
             } else {
-                var fr = _sem_parse_num(buf, i, len);
-                var ni = load64(fr + 8);
+                var num, ni = _sem_parse_num(buf, i, len);
                 # _sem_parse_num consumes nothing for a non-numeric token
                 # (`NaN`, `Infinity`, `null`, `true`, a nested `[`/`{`/`"`),
                 # returning its start index unchanged. The caller then spun on
                 # the same byte forever, allocating 16 bytes per iteration
-                # against a never-freeing arena until alloc returned 0 and the
-                # store went to address 0. Python's json.dumps emits bare NaN /
+                # (until 2.15.1) against a never-freeing arena until alloc
+                # returned 0 and the store went to address 0. Python's json.dumps emits bare NaN /
                 # Infinity by default, so this is reachable without malice.
                 # No progress means this is not an embedding: abandon the parse.
                 if (ni <= i) {
@@ -277,7 +318,7 @@ fn semantic_parse_embedding(buf, len, out_n) {
                     return vec;
                 }
                 if (n < cap) {
-                    store64(vec + n * 8, load64(fr));
+                    store64(vec + n * 8, num);
                     n = n + 1;
                 }
                 i = ni;
