@@ -110,6 +110,38 @@ harness. Use it for relative comparisons only.
 timer quantization reads as a >10% swing. Check a flagged result across repeated
 runs before treating it as a regression.
 
+### Comparing two builds
+
+For a toolchain or a release, build both bench binaries and alternate them for at least
+7 rounds. To attribute a row that moved, compare the symbol maps
+(`CYRIUS_SYMS=<path>`): unchanged function bytes at another offset within 64 bytes are
+placement, not a change in the code.
+
+---
+
+## What a request keeps in memory
+
+hoosh's allocator never frees, so memory is measured and not guessed
+([ADR 013](../decisions/013-request-memory.md)). `scripts/memory-growth.py` against a
+`-D HOOSH_ALLOC_PROBE` build reports `alloc_used()` per request. Run any new path or keeper
+through it before and after.
+
+| Option | What it measures |
+|---|---|
+| `--sweep` | every endpoint in turn |
+| `--post`, `--get` | one endpoint with a body, one listing |
+| `--chunks N` | a stream N tokens long |
+| `--cache-max`, `--hits`, `--audit`, `--otlp` | the keepers |
+| `--provider` | each provider's shape |
+
+## What a new TLS connection costs
+
+Measured in 2.9.3 with sandhi's pool against a CDN at a ~6 ms round trip: a fresh HTTPS request
+takes a median 40.0 ms and a reused connection 6.7 ms, so **33 ms a request**, and more for a
+distant provider. About 12 ms of it is the two extra round trips and about 20 ms the handshake's
+own work. hoosh opens a new connection for each request. The [roadmap](roadmap.md) has reuse for
+buffered requests in 2.15.5, and for streams when sandhi can.
+
 ---
 
 ## Test environment

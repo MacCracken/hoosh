@@ -44,8 +44,23 @@ $CYR test tests/hoosh.tcyr
 ./scripts/bench-history.sh bench-history.csv benchmarks.md
 ```
 
-After a toolchain pin bump, wipe `lib/` and re-sync (`cyrius lib sync` +
-`cyrius deps`) before trusting a local build — stale `lib/` masks stdlib renames.
+CI runs the benchmarks too, and fails the build if the suite does not run. How to
+compare two builds, and how to measure what a request keeps in memory, is in
+[docs/development/performance.md](docs/development/performance.md).
+
+## Toolchain and dependency bumps
+
+1. Remove `lib/*.cyr`, but not `lib/unicode/`, which is tracked (`unicode` in
+   `[deps].stdlib` refreshes it, and its new files are to be added). A stale `lib/`
+   hides stdlib renames: 6.1.27 merged `bigint`/`toml`/`json` into `bayan`.
+2. Run a clean `cyrius lib sync` + `cyrius deps`, then CI's full step order, before
+   trusting a local build.
+3. When a git dependency's tag changes, regenerate `cyrius.lock` from empty. 6.6.20+
+   keeps the old tag's `commit` line beside the new one.
+4. Grep the build for `undefined` and `deprecated`. CI fails on neither, and an
+   undefined function compiles to a trap.
+5. Expect new compiler and linter strictness with a pin: 6.2.11 brought duplicate
+   `var`s, 6.7.3 the lone `!`, 6.7.18 the write-length lint.
 
 ## Code Style
 

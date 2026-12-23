@@ -5,7 +5,7 @@
 - 2.10.3 ships decision 1 for the chat path, with decision 2's boundary for the keepers it reaches.
 - 2.11.2 ships the rest of decisions 1–3: every other path a chat reaches, and the recycling.
 - 2.15.1 ships the semantic index, the last keeper: its section is below.
-- What is left (the endpoints not yet measured) is on the roadmap.
+- 2.15.2 ships every other endpoint. What is left is in the libraries, and the roadmap has it as gated on them.
 **Date:** 2026-11-05
 
 ## Context
@@ -212,8 +212,15 @@ releases:
   gives them back when it has answered, an async one when it is dropped from the 64 that are held. So its readers take the registry's
   lock, and its submitter pins it until it has answered with the id. A batch's memory was never given back before, dropped or not.
 - **The model catalogue** (`data/models.json`) is read once per config load. Each request read the file.
-- **What is left is a library's.** The rest of the hardware rows is ai-hwaccel's own, and speech's is svara's synthesis context. The
-  roadmap has both, upstream-gated.
+
+<a id="what-is-left-is-a-librarys"></a>
+
+- **What is left is a library's** (the same bytes at 2.15.4):
+  - **ai-hwaccel:** the rest of the hardware rows. Its planner and its cost table allocate on the heap.
+  - **svara:** speech's 5,440 bytes, whatever the length: a synthesis context and its filters. `svara_synthctx_save` and `_restore`
+    keep a voice's state; they do not clear it.
+  - **An MCP tool's own allocations** ([ADR 005](005-mcp-via-bote.md)): `szal_math_eval` keeps about 1.6 KB a call, and bote keeps its
+    copy of a call's arguments, since a handler may keep it. bote's handler ABI (`fn(args, claims)`) passes no allocator.
 
 **2.15.3: and with what is off by default.** The sweep ran with `[dlp]` off, and so did not see that the scan's copy of the body, with its
 escapes decoded, was on the heap: every request scanned kept as many bytes as its body had. It is in the request arena, and the sweep runs

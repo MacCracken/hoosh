@@ -78,24 +78,17 @@ once the code was actually exercised:
 
 Twice the self-contained test mirror was **correct** while `src/` had drifted
 (2.5.6 pricing, 2.5.7 audit linkage) and the suite stayed green. That failure mode
-is unguarded and is the top structural item in the roadmap.
+was unguarded then. The test file has included the real modules since 2.9.22.
 
 ## Open
 
-See [roadmap.md](roadmap.md), banded by release (re-checked 2026-11-11):
-- **2.12.x is done:** the command line (cmdit, 2.12.0), szál's MCP tools (2.12.1) and speech through shabda and
-  svara (2.12.2).
-- **2.13.x is done:** the prompt cache, recommendations over the live catalog and a configurable worker pool.
-- **2.14.x is done:** thinking on Ollama, sampling on a tentib route and OpenAI's Responses API.
-- **2.15.x is done:** nested spans, OTLP as protobuf and an AGNOS build in CI. No minor is banded after it.
-- **Patches, on whichever minor is current (none gates a band):** a long text read in one pass instead of ten; what is left of
-  ADR 013, the libraries' own; and remote TLS connection pooling, measured at −33 ms per request and waiting on two sandhi
-  preconditions.
-- **2.x.x:** tentib's next releases (a model's own vocabulary, the 2-bit store, model handles) and demand-gated items.
-- **3.0.0 backlog:** the compatibility forms a major would drop (`queued`/`pending`, `rate_limit_rpm`, the bare
-  `serve` port).
-- **Memory:** ~170–190 KB per new TLS connection remains, in sandhi, which opens TLS on the global heap even when given
-  an arena (upstream-gated). A speech request keeps 5.4 KB inside svara, whatever its length (upstream-gated).
+What is planned is in [roadmap.md](roadmap.md): 2.15.5 closes 2.x with a P(-1) audit, and 3.0.0 follows. What waits on an upstream or on
+demand is there too.
+
+**Not run for real,** and so known only from tests and stand-ins:
+- the provider shapes added since 2.13.0, OpenAI's `/v1/responses` (2.14.1) among them;
+- the semantic cache on a real embedding model (2.15.1), and OTLP export to a real collector (2.15.0);
+- the aarch64 and AGNOS builds since 2.13.2, which CI compiles.
 
 > **Handoff (2026-07-23):** 2.5.11 closes the arc. Two hot-path wins worth
 > knowing: a coarse clock ticker replaced `clock_now_ms` in the cache and rate

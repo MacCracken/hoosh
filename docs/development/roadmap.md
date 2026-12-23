@@ -3,148 +3,124 @@
 > **Principle**: Local inference first, remote APIs as fallback. Model-agnostic
 > API — backends are swappable without consumer changes.
 
-This roadmap is **forward-looking**: open and planned work only. Shipped releases
-live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions live
-in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
-ships, it moves to the CHANGELOG and leaves this file.
+**Forward-looking only.** What shipped is in the [CHANGELOG](../../CHANGELOG.md), what hoosh is today in
+[state.md](state.md), and why it is so in the [ADRs](../decisions/). An item that ships leaves this file.
 
-**Current**: v2.15.4 (cyrius 6.7.24). A chat's settings are found in one pass over its body. What a reload replaces is replaced whole, a chat waits for no other's text or embedding, and a
-request leaves nothing of hoosh's own behind, whatever it asks for. The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
-([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
-a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
-A client's `reasoning_effort` reaches Ollama as the model takes it
-([ADR 012](../decisions/012-live-model-catalog.md#addendum-2140-what-an-ollama-models-thinking-takes)), and a tentib route applies
-`temperature` and `top_p` ([ADR 014](../decisions/014-in-process-ternary-inference.md#update-2140-temperature-and-top_p)).
-`/v1/cost/recommend` ranks every model the gateway offers
-([ADR 012](../decisions/012-live-model-catalog.md#addendum-2133-recommending-from-the-catalog)), and the pool is as large as the
-operator says ([ADR 011](../decisions/011-multithreaded-accept-loop.md#update-2133-as-many-workers-as-the-operator-says)).
-A client that left is seen while a provider is silent
-([ADR 018](../decisions/018-a-client-is-watched-while-a-provider-is-silent.md)); images, tool history and thinking reach each
-provider in its own shape ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md),
-[ADR 020](../decisions/020-gemini-gets-its-tool-calls-back-signed.md)); Cyrius programs have a client bundle
-([ADR 021](../decisions/021-a-client-bundle-behind-an-optional-gateway.md)); a client can ask for a provider's prompt cache, and what was
-cached is counted and priced ([ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)); `POST /v1/audio/speech` is rendered in hoosh's own process through shabda 3.2.0
-and svara 3.14.0 ([ADR 016](../decisions/016-in-process-speech-through-svara.md)); szál's MCP tools are served behind
-an allow-list, on AGNOS too since szál 2.3.3 ([ADR 005](../decisions/005-mcp-via-bote.md)'s 2.12.1 update); the
-command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-through-cmdit.md)); a packed ternary
-model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
-request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
-See the CHANGELOG.
-**Next**: nothing below is hoosh's own to start. Both patches wait on an upstream change, and no minor is planned until one of the
-items in 2.x.x is ready.
+| | Release | What it is |
+|---|---|---|
+| **Next** | [2.15.5](#2155--closeout-p-1-over-2x) | the closeout of 2.x: a P(-1) audit over all of it, with reused connections for buffered requests |
+| **Then** | [3.0.0](#300--what-2x-kept-for-compatibility) | what 2.x kept for compatibility is removed |
+| **Not in a release** | [gated on upstream](#gated-on-upstream), [on demand](#on-demand) | each waits until its gate opens |
 
-The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
-- **A minor** takes one theme: it adds features or changes answers, compatibly.
-- **Patches** fix things without changing what a client sees, and ship on whichever minor is current when ready.
-- **2.x.x** holds what waits on an upstream release or on demand, to be banded when it is ready.
-- **3.0.0** collects what would break a client or an operator's config. Nothing there ships in a 2.x.
+- No other 2.x is planned. A fix that cannot wait takes the next patch number, and the closeout moves up by one.
+- **Gated work stays gated.** Neither release waits for it or takes it in. When a gate opens, the item gets a release on the line that is
+  current then: a patch if no client can see it, a minor if one can.
+- The gates were checked against each upstream's source on 2026-12-23.
 
 ---
 
-## Patches *(any release; none gates a minor)*
+## 2.15.5 — closeout P(-1) over 2.x
 
-Fixes that change nothing a client sees. Each ships as a patch on whatever minor is current when it is ready, and no
-band waits for one. Both wait on an upstream change.
+The P(-1) pass in [CLAUDE.md](../../CLAUDE.md), over the whole of `src/` and not only what 2.15 changed. Findings go in
+`docs/audit/YYYY-MM-DD-audit.md`, and what they call for is fixed here or given a place in this file. No feature, and nothing that
+3.0.0 is for.
 
-- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.4 (`scripts/memory-growth.py --sweep`):
-  - **ai-hwaccel:** `/v1/hardware/cost` 2,640, `placement` 1,200 to 1,576, `model-format` 208, `simulate` 184,
-    `training-estimate` 32. Its planner and its cost table allocate on the heap; it would need `_a` forms, as shabda has.
-  - **svara:** a speech request keeps 5.4 KB, whatever its length: a synthesis context and its filters. A way to use a
-    context again as if it were new would end that (`svara_synthctx_save` and `_restore` keep a voice's state, they do not
-    clear it).
-  - **An MCP tool's own allocations.** Since 2.12.1 bote's bytes for a message are on the request arena, so
-    `GET /v1/tools/list` keeps nothing. A szál tool allocates on the heap: `szal_math_eval` keeps about 1.6 KB a call,
-    and bote keeps its copy of a call's arguments, since a handler may keep it. Both are upstream: szál would need
-    allocator-taking handlers, which bote's handler ABI (`fn(args, claims)`) does not pass.
-- **Connection pooling for remote TLS.**
-  - **Measured in 2.9.3:** a fresh HTTPS request takes a median 40 ms, a reused connection 6.7 ms, so −33 ms per
-    request at a ~6 ms RTT, and more for distant providers.
-  - **Two preconditions before adopting it:**
-    1. Pooled connections must outlive the request, so they cannot live in a per-thread arena. They need sandhi to
-       allocate them from the pool's own allocator.
-    2. sandhi returns a failed send or read on a pooled connection to the caller rather than retrying it on a fresh
-       one (`_sandhi_http_exchange_keepalive_a`), so a stale socket would become a retried POST. Keep the pool's
-       idle timeout well under the providers' keep-alive, or get sandhi to retry stale connections internally.
-  - A policy-bound route (`tls_pinned_certs`, mTLS) bypasses the pool by design.
+**Before the pass, so that it covers it:**
 
----
+- **Reuse the TLS connection of a buffered request.** A chat that is not streamed and an embedding each open a new one. A reused connection
+  saves about 33 ms a request ([measured](performance.md#what-a-new-tls-connection-costs)), and since sandhi 1.14.0 a pooled one outlives the
+  request that opened it. The answers stay the same.
+  - One pool for the process, given to sandhi by `_remote_http_opts_for`. A route with pinned certificates or mTLS does not use it: sandhi
+    sees to that.
+  - **Decide what a stale connection is.** sandhi sends a request again by itself only if it is idempotent or none of it was written, so a
+    failed POST comes back. hoosh would take that for a provider it cannot reach. It must not count against the provider's health, and a
+    prompt must not be paid for twice more often than today. Keep the pool's idle timeout well under the providers' own.
+  - Measure it again against a real provider, with what the pool keeps in memory, and test a server that closes while a connection is idle.
 
-## 2.x.x — waiting on upstream or on demand
+**Beside the pass's own steps:**
 
-Each gets a band when its gate opens.
-
-- **tentib's next releases.** Each waits on tentib (`docs/development/roadmap.md` there), then is a pin bump and a
-  change here.
-  - **A model's own vocabulary.** A file can declare the byte vocabulary (tentib 1.4.0), but not another one, so
-    hoosh still requires V = 256 and reads bytes as tokens. When the artifact can carry a tokenizer (tentib's 1.4.x
-    token table), read it and lift the byte rule.
-  - **The 2-bit store.** A load of a model of another shape keeps the one it replaces, `tx_serve_alloc_bytes` since
-    2.11.2: 190,168 bytes at T = 30, C = 16. tentib 1.5.1's 2-bit store, internal there, would cut the weights to a
-    quarter, at 2–3× the decode cost until cyrius has a vector byte shuffle. Adopt it when tentib makes it public, as
-    an opt-in for large models.
-  - **Model handles** (tentib 2.0.0) end the kept memory, and allow more than one tentib route per process and a
-    decode cache per reply.
-- **The model-load seam stays in hoosh.** There is no murti port to adopt: the Rust repo was deleted 2026-11-10.
-  Per agnosticos `docs/development/planning/murti.md`, the load → place → dispatch → pool seam grows inside hoosh's
-  local providers, and the tentib provider is its first piece, the svara provider (2.12.2) its second. It moves to its own repo
-  only if a second consumer needs it outside hoosh. Whether ternary models would then move behind that repo is a new
-  decision, not ADR 014's.
-- **Speech, beyond 2.12.2** (ADR 016).
-  - **Recognition** (`POST /v1/audio/transcriptions`). AGNOS has no speech-recognition engine in Cyrius. The
-    `whisper` provider type (`PROV_WHISPER`) names a server hoosh could forward to, and no endpoint uses it. It gets
-    an item when there is an engine, or when someone asks for the forward.
-  - **Other languages.** shabda converts Spanish, German, Hindi, Arabic and Sanskrit by rules alone (their
-    dictionaries are empty), and OpenAI's request names no language. A route key (`language`) when shabda has them.
-  - **Forwarding speech to a remote provider** (OpenAI's own `tts-1`) is not done: only svara routes serve it. On
-    demand.
-  - Mixing, playback and capture stay dhvani's.
-- **Fields hoosh does not carry.** On demand:
-  - **`arguments` that is already an object**, which is not OpenAI's shape, goes to Ollama as it is and to Anthropic as
-    `{}` (logged since 2.12.4).
-  - **Anthropic's signed thinking blocks.** They have to come back unchanged, so they need a field a client returns unread,
-    as Gemini's signature has in `extra_content` (2.13.2). A client's `reasoning_content` is left out for Claude meanwhile;
-    another server with this API is given it, unsigned (2.13.4).
-  - **On OpenAI's `/v1/responses`** ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)): the reasoning
-    of a reply without a tool call, OpenAI's built-in tools, custom tools, and background mode.
-- **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (3510 assertions
-  in one file at 2.13.2).
-- **Threaded hardware detector** *(parked)*.
-  - **Why hoosh stays serial:** the threaded path lists sysfs backends (ROCm, Intel NPU, AMD XDNA, TPU, …) before
-    the CLI ones (CUDA, Gaudi, Neuron, Vulkan, oneAPI, Apple). `requirement-match` reports the *first* matching
-    profile, and `simulate`'s `remove_count` drops the *first* N accelerators, so their answers would change on
-    mixed hosts.
-  - **Little to gain:** serial takes 22.5 ms and threaded 21.2 ms on the dev host, and since ai-hwaccel 2.5.x the
-    threaded path runs the vendor tools one at a time.
-  - **When to revisit:** only if startup time matters. Make those two consumers order-independent first.
-    `_hw_detect` in `src/lib/hardware.cyr` has the details.
+- **Warn of what 3.0.0 removes.** Nothing does yet. A line in the log for each `[[providers]]` block with `rate_limit_rpm`, at startup
+  and on a reload, and one when `serve` is given a bare port. Whether a client reads `queued` or `pending` cannot be seen, so the
+  README's endpoint table has to say which one goes.
+- **Close the 3.0.0 list.** Look through `src/` for whatever else is kept only for an older client or config. What is missed stays until 4.0.0.
+- **Run what 2.x never ran,** as far as keys and hardware allow. What cannot be run is listed in state.md.
+  - The provider shapes added since 2.13.0, which only stubs have answered. First, one tool loop over OpenAI's `/v1/responses` (2.14.1).
+  - A real embedding model behind the semantic cache (2.15.1), and a real OpenTelemetry collector (2.15.0).
+  - The aarch64 and AGNOS builds, which CI compiles and which no release since 2.13.2 was run on.
+- **Measure what a remote TLS connection keeps.** It was about 175 KB a request until sandhi 1.14.0, which says that it is none. hoosh has
+  that sandhi and has not measured it since.
+- **File what hoosh waits for.** The asks to ai-hwaccel and svara [below](#gated-on-upstream) are in no issue there, so nobody is
+  working on them.
+- **Documents known to be behind:**
+  - ADR 002 describes the audit chain as it was before 2.5.7.
+  - `CONTRIBUTING.md` counts 29 modules, leaves out the szál bundle and calls the test file self-contained.
+  - `CLAUDE.md` links the first-party standards where they no longer are, and its tree has `docs/adr/` for `docs/decisions/` and a
+    roadmap of completed work.
+  - [doc-health.md](../doc-health.md)'s table is from the last full sweep, at 2.5.11.
+  - Comments that point to roadmap items long done: `storage.cyr` (concurrency), `catalog.cyr` and `tests/hoosh.tcyr` (mirror drift).
 
 ---
 
-## 3.0.0 — backlog *(breaking changes, collected)*
+## 3.0.0 — what 2.x kept for compatibility
 
-What a client or an operator's config relies on and should go, gathered here so one major takes them together. Each
-keeps working through 2.x, and the release before 3.0.0 logs a warning where an operator still uses one.
+The breaking changes, taken together. Each form works through 2.x, and 2.15.5 warns of it.
 
-- **`GET /v1/queue/status` answers one count twice:** `queued` (rust-old's key) and `pending` (the port's 2.x key)
-  (`wq_status_json`). Keep one.
-- **`rate_limit_rpm`**, rust-old's provider key, is accepted beside `rate_limit` (`_config_rate_limit_str`). Drop the
-  alias.
-- **`hoosh serve <port>`**, the bare positional port of before 2.5.8, beside `--port` (cli.cyr's `_cli_serve`). 2.12.0
-  checks it as cmdit checks `-p`; drop it once the flag form has had a release of its own.
+| Goes | Stays | Where | Who is known to use it |
+|---|---|---|---|
+| one of `queued` (rust-old's key) and `pending` (the port's) in `GET /v1/queue/status`, which are the same count | the other; which is to be decided | `wq_status_json` | nobody found |
+| `rate_limit_rpm` in `[[providers]]` | `rate_limit` | `_config_rate_limit_str` | nobody found |
+| `hoosh serve <port>` | `hoosh serve -p <port>` | `_cli_serve` | agnosai (`src/llm/hoosh.cyr`) and thoth (`docs/examples/README.md`) write it in comments and docs: tell them |
 
-Add to this list only what removes or changes something a client or a config can see. Internal renames ship in any
-release.
+Only what a client or a config can see belongs here. An internal rename ships in any release.
 
 ---
 
-## Upstream-gated
+## Gated on upstream
 
-- **cyrius — `clock_now_ms()` has no vDSO path.** It is a raw clock syscall, measured at 1.351 µs. That dominated
-  every hot path until 2.5.11 worked around it with a coarse ticker. A vDSO route would let the ticker go.
-  `lib/chrono.cyr` at 6.7.24 still has none.
-- **svara — a render cannot be stopped by its sink.** `svara_sequence_render_into` (3.14.0) ignores what the sink answers, so a
-  client that has left would have the rest of its reply rendered, up to minutes of it. hoosh keeps its own loop over svara's
-  per-event helpers meanwhile (`spk_render_with`). With a sink that can stop, and a way to say `speed`, the loop could go.
+- **Reused TLS connections for streamed chats** (sandhi). The same saving that 2.15.5 brings to buffered requests, about 33 ms each.
+  *Waits for* sandhi's stream verbs to take a connection from a pool, as its buffered ones do.
+- **What a request still keeps in a library** ([ADR 013](../decisions/013-request-memory.md#what-is-left-is-a-librarys) has the bytes).
+  - *ai-hwaccel:* its planner and cost table need forms that take an allocator, as shabda's have.
+  - *svara:* a way to use a synthesis context again as if it were new.
+  - *szál and bote:* tool handlers that are given an allocator. bote's handler ABI passes none, and it counts that change as its 4.0.
+- **tentib's next releases** ([ADR 014](../decisions/014-in-process-ternary-inference.md)). Each is then a pin bump and a change here.
+  - *A model's own vocabulary:* a token table in the model file. hoosh takes only byte-level models until then. tentib waits in turn for a
+    model that somebody wants served.
+  - *The 2-bit store,* when tentib makes it public: a quarter of the memory for weights at 2 to 3 times the decode cost, as an opt-in for
+    large models.
+  - *Model handles* (tentib 2.0.0): more than one tentib route in a process, a decode cache for each reply, and no memory kept by a model
+    that was replaced.
+- **svara's own render loop** (svara). `svara_sequence_render_into` ignores what its sink answers, so a client that left would have the rest
+  of its reply rendered. With a sink that can stop it, and a way to give `speed`, hoosh's copy of the loop (`spk_render_with`) can go. svara's
+  roadmap has a change to the timing that this copy is held equal to: if it comes, the two change together.
+- **Speech in other languages** (shabda). Its dictionaries for Spanish, German, Hindi, Arabic and Sanskrit are empty. Then a `language` key
+  on the route, since OpenAI's request names none.
+- **A clock without a syscall** (cyrius). `clock_now_ms()` has no vDSO path, so hoosh keeps a coarse ticker (2.5.11). cyrius measured one:
+  about 64 times faster on a Raspberry Pi or with a usable TSC, no faster on the development machine. It is not scheduled there.
+
+---
+
+## On demand
+
+Each waits for somebody who needs it.
+
+- **Fields that hoosh does not carry:**
+  - **Anthropic's signed thinking blocks.** They have to come back unchanged, so they need a field that a client returns unread, as Gemini's
+    signature has in `extra_content`. A client's `reasoning_content` is left out for Claude meanwhile.
+  - **On OpenAI's `/v1/responses`** ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)): the reasoning of a
+    reply without a tool call, OpenAI's built-in tools, custom tools, and background mode.
+  - **`arguments` that is already an object,** which is not OpenAI's shape. It goes to Ollama as it is and to Anthropic as `{}`, with a line
+    in the log.
+- **Speech** ([ADR 016](../decisions/016-in-process-speech-through-svara.md)):
+  - **Recognition** (`POST /v1/audio/transcriptions`). AGNOS has no engine for it in Cyrius. The `whisper` provider type names a server that
+    hoosh could forward to, and no endpoint uses it.
+  - **Forwarding speech to a remote provider,** such as OpenAI's `tts-1`. Only svara routes serve it.
+- **The model-load seam in a repository of its own,** if a second consumer needs it outside hoosh
+  ([ADR 014](../decisions/014-in-process-ternary-inference.md#update-2026-11-10-there-is-no-murti-port)).
+- **The threaded hardware detector,** if startup time matters to somebody: it saves about 1 ms on the development machine, and since
+  ai-hwaccel 2.5 it runs the vendor tools one at a time anyway. Two endpoints depend on the order of the devices and have to stop first
+  (`_hw_detect` in `src/lib/hardware.cyr` says which).
+- **`tests/hoosh.tcyr` and `hoosh.bcyr` split by topic,** if one file of 4616 assertions gets in somebody's way.
 
 ---
 
@@ -154,41 +130,5 @@ release.
 - **Model storage** — hoosh doesn't manage model files.
 - **Direct GPU compute** — delegated to backends; ai-hwaccel handles detection.
 - **Web UI** — hoosh is an API gateway; a dashboard is separate.
-- **Audio DSP** — hoosh serves the speech API over the AGNOS libraries (2.12.2); synthesis is svara's, text to
-  phonemes shabda's, and mixing, playback and capture dhvani's.
+- **Audio DSP** — synthesis is svara's, text to phonemes shabda's, and mixing, playback and capture dhvani's.
 - **WASM target** — Cyrius doesn't target WASM.
-
----
-
-<a id="toolchain"></a>
-
-## Process notes
-
-**Toolchain bumps.**
-- Remove `lib/*.cyr`, but not `lib/unicode/`, which is tracked (`unicode` in `[deps].stdlib` refreshes it, and its new
-  files are to be added). Then run a clean `cyrius lib sync` + `cyrius deps`
-  and CI's full step order before trusting a local build. A stale `lib/` hides stdlib renames: 6.1.27 merged
-  `bigint`/`toml`/`json` into `bayan`.
-- When a git dependency's tag changes, regenerate `cyrius.lock` from empty. 6.6.20+ keeps the old tag's `commit`
-  line beside the new one.
-- Grep the build for `undefined` and `deprecated`. CI fails on neither: an undefined function compiles to a trap.
-- New compiler and linter strictness lands with pins: 6.2.11 duplicate `var`s, 6.7.3's lone `!`, 6.7.18's
-  write-length lint.
-
-**Benchmarks are a release gate.**
-- CI runs `./scripts/bench-history.sh` and fails the build if the suite does not run. `bench-history.csv` is the
-  record.
-- Two benchmarks (`estimate_tokens_per_provider`, `pool_available`) sit at single-digit nanoseconds, where 1 ns of
-  timer quantization reads as a >10% swing.
-- For a toolchain A/B, build both bench binaries and alternate them for at least 7 rounds. To attribute a moved row,
-  compare symbol maps (`CYRIUS_SYMS=<path>`): unchanged function bytes with a shifted 64-byte offset is placement.
-
-**Memory is measured, not guessed.** `scripts/memory-growth.py` against a `-D HOOSH_ALLOC_PROBE` build reports
-`alloc_used()` per request. `--chunks N` makes a stream N tokens long, `--get` measures a listing, `--cache-max`,
-`--hits`, `--audit` and `--otlp` exercise the keepers, `--provider` each provider's shape, `--post` any endpoint with a body, and
-`--sweep` asks every endpoint in turn. Run any new path or
-keeper through it before and after (ADR 013).
-
-**Live verification.** `scripts/bench-live.sh` (opt-in, needs a running gateway and
-backend) measures end-to-end; its ~5 ms floor is `curl` process startup, not the
-gateway, so use it for relative comparisons only.

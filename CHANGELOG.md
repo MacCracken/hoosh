@@ -43,9 +43,22 @@ The aarch64 and AGNOS builds were not run, and the providers were stand-ins.
 - **The `inference_request` fuzz target runs hoosh's own code.** It had tested copies of readers that 2.6.9 replaced. It now checks the
   real ones against plain versions that read a byte at a time.
 
+### Changed — docs
+
+- **The roadmap is a plan and nothing else:** 2.15.5 closes 2.x with a P(-1) audit, 3.0.0 follows, and the rest waits on an upstream or on
+  demand. Its process notes are in `CONTRIBUTING.md` and `docs/development/performance.md`.
+
 ### Benchmarks
 
-**TODO:** 73 rows, three of them new (`req_index_short`, `req_index_1mb`, `compress_ws_1mb`); to be recorded on a quiet machine.
+73 rows, three of them new: `req_index_short` (388 ns for a short chat's settings), `req_index_1mb` (0.48 ms) and `compress_ws_1mb`
+(2.0 ms). The other 70 were run in turn with 2.15.3's five times, on an idle machine. They are compared by their fastest runs, because
+code that did not change took up to 10% longer in some runs than in others. The median is 1.1% lower and 42 are within 3%.
+
+- **Faster, where long text is read:** `image_1mb_to_anthropic`, 2.14 ms (3.35), `images_none_4k`, 3.4 µs (4.6), and the four provider
+  bodies of 4 KB, by 15 to 22%.
+- **Slower: `thinking_back_renamed`,** 2.38 µs (2.26). Its strings are all short. The new reader does a little more for each of those, and
+  its eight bytes at a time are for long ones.
+- **`latency_bucket_find`** is 32 ns (31). Its code did not change.
 
 ## [2.15.3] — 2026-12-23
 

@@ -132,7 +132,7 @@ The Context and the "Wait for murti" alternative describe murti as a Rust tree t
 Cyrius port. No port is coming: the Rust repo (`MacCracken/murti` 0.1.0) was deleted on 2026-11-10. agnosticos
 `docs/development/planning/murti.md` (2026-07-01) had already homed the model-load seam in hoosh: load a sovereign
 weight file, place it, dispatch to rosnet or tentib, and keep the resident models. This provider is the first piece of
-that seam. A murti repo comes back only if a second consumer needs the seam outside hoosh. Whether ternary models would
+that seam, and the svara provider (2.12.2) the second. A murti repo comes back only if a second consumer needs the seam outside hoosh. Whether ternary models would
 then move behind it is still a new decision. The decisions above stand.
 
 ## Update (2.11.2): tentib 1.5.1 — a load for serving only
