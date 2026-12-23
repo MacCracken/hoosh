@@ -48,7 +48,7 @@ of arguments come in one piece. 1100 go first, so that hoosh's memory of calls (
 --cache-max. --tool-args N has the fake of --provider anthropic stream a call with N bytes of arguments in one piece.
 
 2.15.2: --sweep asks every endpoint in turn, 100 times each on one gateway, and prints what each request kept by
-alloc_used(), so it needs a probe build. --get PATH --post BODY sends BODY to PATH instead, a JSON text in which every @ is the request's number.
+alloc_used(), so it needs a probe build (2.15.3: with [dlp] and [compression] on). --get PATH --post BODY sends BODY to PATH instead, a JSON text in which every @ is the request's number.
 
 2.15.1: --semantic N turns on the semantic cache, whose lookup embeds each chat; the fake answers with N numbers that are
 unlike any before. With --cache-max it measures a full index.
@@ -334,6 +334,8 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
         cfg += f'\n[cache]\nmax_entries = {cache_max}\n'
     if args.sweep:                                # ai-hwaccel's data files, for the hardware endpoints
         cfg += f'\n[hardware]\ndata_dir = "{pathlib.Path(__file__).resolve().parent.parent}"\n'
+        # and what is off unless it is asked for (2.15.3: with [dlp] on, each request kept as many bytes as its body)
+        cfg += '\n[dlp]\nenabled = true\n\n[[dlp_pattern]]\nname = "x"\npattern = "zebra"\nlevel = "internal"\n\n[compression]\nenabled = true\n'
     if FakeOllama.semantic > 0 and not args.sweep:
         cfg += '\n[semantic_cache]\nenabled = true\nembedding_model = "llama-embed"\n'
     if audit > 0:

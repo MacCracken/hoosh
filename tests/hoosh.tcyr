@@ -1913,6 +1913,117 @@ fn _t2926_lookup_worker(n) {
     return 0;
 }
 
+# ── 2.15.3: what is read without _chat_lock is whole ──
+# Scans one body until told to stop, and counts each time the word only a custom pattern knows was let by.
+var _t2153_stop = 0;
+var _t2153_bad = 0;
+var _t2153_scans = 0;
+fn _t2153_scan_worker(n) {
+    var body = "{\"input\":\"the bluejay\\nflies\"}";
+    var len = strlen(body);
+    while (atomic_load(&_t2153_stop) == 0) {
+        req_arena_begin();
+        if (dlp_request_level(body, len) != CLASS_RESTRICTED) { atomic_fetch_add(&_t2153_bad, 1); }
+        atomic_fetch_add(&_t2153_scans, 1);
+    }
+    return 0;
+}
+
+var _t2153_given = 0;
+fn _t2153_limit_worker(rl) {
+    var i = 0;
+    while (i < 20000) {
+        if (hoosh_ratelimit_check(rl) == 1) { atomic_fetch_add(&_t2153_given, 1); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _t2153_turn_worker(rt) {
+    var i = 0;
+    while (i < 20000) { router_select(rt, "llama3"); i = i + 1; }
+    return 0;
+}
+
+# `n` threads of `f(arg)`, joined.
+fn _t2153_all(f, arg, n) {
+    var ths = vec_new();
+    var i = 0;
+    while (i < n) { vec_push(ths, thread_create(f, arg)); i = i + 1; }
+    i = 0;
+    while (i < n) { thread_join(vec_get(ths, i)); i = i + 1; }
+    return 0;
+}
+
+fn _t2153_rules(n) {
+    var v = vec_new();
+    var i = 0;
+    while (i < n) { dlp_pattern_add(v, "other", "nobody-says-this", CLASS_INTERNAL); i = i + 1; }
+    dlp_pattern_add(v, "codename", "bluejay", CLASS_RESTRICTED);
+    return v;
+}
+
+fn _t2153_unlocked() {
+    test_group("dlp: a reload beside a scan (2.15.3)");
+    dlp_configure(1, CLASS_PUBLIC, _t2153_rules(9));
+    var ths = vec_new();
+    var i = 0;
+    while (i < 4) { vec_push(ths, thread_create(&_t2153_scan_worker, 0)); i = i + 1; }
+    while (atomic_load(&_t2153_scans) < 100) { sleep_ms(1); }
+    i = 0;
+    while (i < 3000) { dlp_configure(1, CLASS_PUBLIC, _t2153_rules(i % 10)); i = i + 1; }
+    var seen = atomic_load(&_t2153_scans);
+    while (atomic_load(&_t2153_scans) < seen + 100) { sleep_ms(1); }
+    atomic_store(&_t2153_stop, 1);
+    i = 0;
+    while (i < 4) { thread_join(vec_get(ths, i)); i = i + 1; }
+    assert_eq(atomic_load(&_t2153_bad), 0, "dlp reload: 3000 of them let nothing by that every one of them forbids");
+
+    test_group("dlp: what a request is asked (2.15.3)");
+    var esc = "{\"input\":\"the blue\\u006aay\"}";
+    assert_eq(dlp_request_level(esc, strlen(esc)), CLASS_RESTRICTED, "dlp request: the body is read as JSON");
+    var u0 = alloc_used();
+    i = 0;
+    while (i < 50) { req_arena_begin(); dlp_request_level(esc, strlen(esc)); i = i + 1; }
+    assert_eq(alloc_used() - u0, 0, "dlp request: a scan leaves nothing on the heap (2.15.2: the body, each time)");
+    dlp_configure(0, CLASS_RESTRICTED, _t2153_rules(0));
+    assert_eq(dlp_request_level(esc, strlen(esc)), CLASS_PUBLIC, "dlp request: off, nothing is held against it");
+    assert_eq(dlp_is_enabled(), 0, "dlp: off");
+    assert_eq(dlp_default_level(), CLASS_RESTRICTED, "dlp: the level it was given, for a reload that names none");
+    dlp_configure(1, CLASS_CONFIDENTIAL, 0);
+    assert_eq(dlp_request_level("{}", 2), CLASS_CONFIDENTIAL, "dlp request: on, clean text is of the default level");
+    dlp_configure(0, CLASS_PUBLIC, 0);
+
+    test_group("auth: a list of tokens is made whole (2.15.3)");
+    var tks: i64[2];
+    store64(&tks, "alpha-token");
+    store64(&tks + 8, "beta-token");
+    var made = auth_tokens_new(&tks, 2);
+    assert_eq(vec_len(made), 2, "auth list: each token");
+    var ab = "GET / HTTP/1.1\r\nAuthorization: Bearer beta-token\r\n\r\n";
+    assert_eq(auth_check(ab, strlen(ab), made), 1, "auth list: the last one is let in");
+    var an = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert_eq(auth_check(an, strlen(an), made), 0, "auth list: no token is not");
+    assert_eq(vec_len(auth_tokens_new(&tks, 0)), 0, "auth list: of none");
+
+    test_group("rate limit: checks at once (2.15.3)");
+    var rl = hoosh_ratelimit_new(50000);               # more than one thread uses up before the next has begun
+    store64(rl + 16, hoosh_now_ms() + 3600000);        # nothing is added while this runs
+    _t2153_all(&_t2153_limit_worker, rl, 4);
+    assert_eq(atomic_load(&_t2153_given), 50000, "rate limit: 80000 checks by four threads are given its 50000");
+
+    test_group("router: turns at once (2.15.3)");
+    var trs: i64[2];
+    store64(&trs, route_new(PROV_OLLAMA, 1, "http://a"));
+    store64(&trs + 8, route_new(PROV_LLAMACPP, 1, "http://b"));
+    var trt = router_new(&trs, 2, STRAT_ROUND_ROBIN);
+    _t2153_all(&_t2153_turn_worker, trt, 4);
+    assert_eq(load64(trt + ROUTER_RR_IDX), 80000, "round robin: 80000 selections by four threads are as many turns");
+    var tl = route_provider(router_select_local(trt, "llama3"));
+    assert_neq(tl, route_provider(router_select_local(trt, "llama3")), "round robin: the local ones take turns too");
+    return 0;
+}
+
 fn _t2926_request_path() {
     test_group("lookup_init_race");
     catalog_config_set(vec_new());
@@ -8562,6 +8673,7 @@ fn _t2141_sealed(name, val) {
 
 fn _t2141_dlp() {
     test_group("dlp: what a provider sealed is not read (2.14.1)");
+    dlp_configure(1, CLASS_PUBLIC, 0);
     var pad = "gAAAAABabcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     var key = "-sk-abcdefghijklmnopqrstuvwxyz-";
     var long = _t_cat(_t_cat(pad, _t_cat(pad, pad)), _t_cat(key, pad));
@@ -10726,7 +10838,7 @@ fn main() {
     # The real dlp.cyr defaults to DISABLED — config turns it on. The mirror
     # this replaced hard-coded it on, so these assertions used to exercise a
     # scanner that could never short-circuit. Enable it explicitly.
-    dlp_configure(1, CLASS_PUBLIC);
+    dlp_configure(1, CLASS_PUBLIC, 0);
     # Restricted patterns
     assert_eq(_dlp_test("SSN: 123-45-6789"), CLASS_RESTRICTED, "dlp: ssn");
     assert_eq(_dlp_test("Card: 4111 1111 1111 1111"), CLASS_RESTRICTED,
@@ -10767,11 +10879,10 @@ fn main() {
     assert_eq(CLASS_INTERNAL < CLASS_CONFIDENTIAL, 1, "dlp: internal < confidential");
     assert_eq(CLASS_CONFIDENTIAL < CLASS_RESTRICTED, 1, "dlp: confidential < restricted");
     # Disabled scanner returns the default level regardless of content
-    dlp_configure(0, CLASS_PUBLIC);
+    dlp_configure(0, CLASS_PUBLIC, 0);
     assert_eq(_dlp_test("SSN: 123-45-6789"), CLASS_PUBLIC,
       "dlp: disabled returns default");
-    dlp_configure(1, CLASS_PUBLIC);
-    _dlp_enabled = 1;
+    dlp_configure(1, CLASS_PUBLIC, 0);
 
     # ── Response cache key (exact-key) ────────────────────────────
     test_group("cache_key");
@@ -13507,7 +13618,7 @@ fn main() {
 
     # ── 2.6.9: DLP sees through JSON escapes ──
     test_group("dlp_json_escapes");
-    dlp_configure(1, CLASS_PUBLIC);
+    dlp_configure(1, CLASS_PUBLIC, 0);
     # The scanner was handed the UNDECODED body while _extract_messages forwards
     # that same span to the provider, which decodes it — so hoosh scanned one
     # string and shipped a different one. Every built-in pattern was defeated by
@@ -13553,10 +13664,10 @@ fn main() {
     var d4 = dlp_json_decode("a\\uZZZZb", 8, dlen);
     assert_eq(load64(dlen) > 0, 1, "dlp/json: malformed \\u is passed through");
     # Disabled scanner short-circuits both entry points.
-    dlp_configure(0, CLASS_PUBLIC);
+    dlp_configure(0, CLASS_PUBLIC, 0);
     assert_eq(dlp_scan_level_json(esc_ssn, strlen(esc_ssn)), CLASS_PUBLIC,
       "dlp/json: disabled returns the default level");
-    dlp_configure(1, CLASS_PUBLIC);
+    dlp_configure(1, CLASS_PUBLIC, 0);
 
     # ── 2.6.8: rate-limiter refill keeps its remainder ──
     test_group("ratelimit_refill_remainder");
@@ -13774,22 +13885,26 @@ fn main() {
     assert_eq(_dlp_find_ci("acme-1234", 9, "acme"), 0, "dlp: match at start");
     assert_eq(_dlp_find_ci("id-acme", 7, "acme"), 3, "dlp: match at end");
     # Custom levels raise the classification; the highest of several wins (2.9.3: dlp.cyr's own
-    # dlp_custom_add / dlp_custom_level / dlp_custom_hit_name, not a max() helper).
-    dlp_custom_clear();
-    assert_eq(dlp_custom_add("empty", "", CLASS_RESTRICTED), 0, "dlp: an empty pattern is not added");
-    assert_eq(dlp_custom_add("codename", "bluejay", CLASS_CONFIDENTIAL), 1, "dlp: a pattern is added");
-    assert_eq(dlp_custom_add("partner", "acme-", CLASS_RESTRICTED), 1, "dlp: a second pattern is added");
+    # dlp_pattern_add / dlp_custom_level / dlp_custom_hit_name, not a max() helper).
+    var dcp = vec_new();
+    assert_eq(dlp_pattern_add(dcp, "empty", "", CLASS_RESTRICTED), 0, "dlp: an empty pattern is not added");
+    assert_eq(dlp_pattern_add(dcp, "codename", "bluejay", CLASS_CONFIDENTIAL), 1, "dlp: a pattern is added");
+    assert_eq(dlp_pattern_add(dcp, "partner", "acme-", CLASS_RESTRICTED), 1, "dlp: a second pattern is added");
+    assert_eq(dlp_custom_count(), 0, "dlp: and none is in force yet (2.15.3)");
+    dlp_configure(1, CLASS_PUBLIC, dcp);
     assert_eq(dlp_custom_count(), 2, "dlp: two custom patterns");
     var dcb = "Project BLUEJAY for ACME-7";
     assert_eq(dlp_custom_level(dcb, strlen(dcb)), CLASS_RESTRICTED, "dlp: highest custom level wins");
     assert_eq(dlp_custom_level(cp, strlen(cp)), CLASS_CONFIDENTIAL, "dlp: only the matching pattern counts");
     assert_eq(dlp_custom_level("nothing here", 12), 0 - 1, "dlp: no match -> -1");
     assert_streq(dlp_custom_hit_name(dcb, strlen(dcb)), "codename", "dlp: the first matching rule is named");
-    dlp_custom_clear();
-    dlp_custom_add("partner", "acme-", CLASS_RESTRICTED);
-    dlp_custom_add("codename", "bluejay", CLASS_CONFIDENTIAL);
+    dcp = vec_new();
+    dlp_pattern_add(dcp, "partner", "acme-", CLASS_RESTRICTED);
+    dlp_pattern_add(dcp, "codename", "bluejay", CLASS_CONFIDENTIAL);
+    dlp_configure(1, CLASS_PUBLIC, dcp);
     assert_eq(dlp_custom_level(dcb, strlen(dcb)), CLASS_RESTRICTED, "dlp: order-independent");
-    dlp_custom_clear();
+    dlp_configure(1, CLASS_PUBLIC, 0);
+    assert_eq(dlp_custom_level(dcb, strlen(dcb)), 0 - 1, "dlp: rules without patterns have none of the old ones");
     # A custom pattern can reach restricted, same as a built-in.
     assert_eq(CLASS_RESTRICTED > CLASS_CONFIDENTIAL, 1, "dlp: restricted outranks confidential");
 
@@ -14010,6 +14125,7 @@ fn main() {
     _t281_catalog_out_cap();
     _t2925_lookup_index();
     _t2926_request_path();
+    _t2153_unlocked();
     _t2102_error_writers();
     _t2102_error_capture();
     _t2102_error_utf8();

@@ -37,7 +37,8 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             plain HTTP and over TLS, where a stream stays one (2.13.1), and a temperature refused once is not sent again.
   semantic  (2.15.1) the semantic cache, from a stub whose embeddings say what a prompt is about: one like another is
             answered with the other's reply, from a full cache too and with many clients at once, and after a reload; and
-            nobody waits for another's embedding (2.15.2).
+            nobody waits for another's embedding (2.15.2). No embedding is asked for of a confidential prompt or one with an
+            image, nor when either cache is off (2.15.3).
   batches   (2.15.2) many batches at once, polled and waited for, each with its own answers, while the memory of those that
             ended is used again; which are still held; a cancel.
   cache     (2.13.0) a provider's prompt cache, from a stub that keeps one by Anthropic's rules: a client that asks is
@@ -97,6 +98,11 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   client    (2.13.2) docs/examples/tool-loop.cyr, built on dist/hoosh-client.cyr, run through a gateway to each provider
             shape. Build it first: cyrius build docs/examples/tool-loop.cyr build/tool-loop
             docs/development/issues/archived/2026-11-15-pramana-no-client-bundle-for-tool-calling.md
+  long      (2.15.3) short chats beside one with megabytes of text do not wait while hoosh reads it: with the DLP scan on, with
+            compression, and for the cache's key alone.
+  budget    (2.15.3) a chat that its token pool has no room for, and twelve at once in one with room for three.
+  reload    (2.15.3) requests beside one reload after another: none without a token is let in, none with one is refused, none
+            gets past a [[dlp_pattern]], and no worker is lost.
   levels    (2.14.0) reasoning_effort on an Ollama route, against stubs that take and refuse `think` as four versions of
             Ollama do (0.9, 0.14, 0.22, 0.40), with the catalog and without, buffered and streamed, over plain HTTP and
             TLS: every request is answered, a model thinks as asked or as near as it can, and what was refused once is
@@ -1765,6 +1771,7 @@ class MeaningStub(http.server.BaseHTTPRequestHandler):
     along an axis that the topic has for that embedding model, with a little of the rest of the prompt in it."""
     protocol_version = "HTTP/1.0"
     chats = []
+    embeds = []
     DIMS = 96
 
     def log_message(self, *args):
@@ -1777,6 +1784,7 @@ class MeaningStub(http.server.BaseHTTPRequestHandler):
         doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         if self.path == "/api/embed":
             topic, rest = re.search(r"(\d+) ~ (\w+)", doc["input"]).groups()
+            MeaningStub.embeds.append(topic)
             vec = [0.0] * self.DIMS
             vec[(int(topic) + (1 if doc["model"] == "vec-b" else 0)) % self.DIMS] = 0.98
             vec[-1 - sum(rest.encode()) % 8] += 0.1
@@ -1802,9 +1810,9 @@ def run_semantic(binary):
     MeaningStub.chats.clear()
     stub = serve(MeaningStub)
 
-    def config(model="vec-a", cache=0):
+    def config(model="vec-a", cache=0, on="true"):
         return (f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\nmodels = ["*"]\n\n'
-                f'[semantic_cache]\nenabled = true\nthreshold = 0.9\nembedding_model = "{model}"\n'
+                f'[semantic_cache]\nenabled = {on}\nthreshold = 0.9\nembedding_model = "{model}"\n'
                 + (f'\n[cache]\nmax_entries = {cache}\n' if cache else ""))
     gw = Gateway(binary, config(cache=4))
 
@@ -1894,6 +1902,20 @@ def run_semantic(binary):
         took = time.time() - t0
         check(beside < 0.3, f"a request beside eight slow embeddings does not wait for them ({beside:.2f}s)")
         check(took < 2.4, f"nor do the eight for each other ({took:.2f}s, 4.8 one after another)")
+        # 2.15.3: when no embedding is asked for. The embedding model may be anybody's: a confidential prompt stays here.
+        check(reload(config() + "\n[dlp]\nenabled = true\n"), "a reload that turns the DLP scan on")
+        MeaningStub.embeds.clear()
+        how = [ask(t, r)[0] for t, r in ((30, "one"), (31, "one, call 555-123-4567"), (31, "one, call 555-123-4567"))]
+        check(how == ["MISS", "MISS", "HIT"] and MeaningStub.embeds == ["30"],
+              f"a confidential prompt is not sent to the embedding model ({how}, {MeaningStub.embeds})")
+        code, _ = gw.req("/v1/chat/completions", {"model": "m", "messages": [picture(png(7, 60000), "32 ~ what")]})
+        check(code == 200 and MeaningStub.embeds == ["30"], f"nor one with an image ({code}, {MeaningStub.embeds})")
+        check(reload(config(on="false")), "a reload that turns the semantic cache off")
+        how = [ask(33, "one")[0], ask(33, "two")[0], ask(33, "one")[0]]
+        check(how == ["MISS", "MISS", "HIT"] and MeaningStub.embeds == ["30"], f"asks for none ({how}, {MeaningStub.embeds})")
+        check(reload(config() + "\n[cache]\nenabled = false\n"), "a reload that turns the cache off")
+        how = [ask(34, "one")[0], ask(34, "one")[0]]
+        check(how == ["MISS", "MISS"] and MeaningStub.embeds == ["30"], f"nor does that ({how}, {MeaningStub.embeds})")
         check(gw.proc.poll() is None, "the gateway stayed up")
     finally:
         gw.stop()
@@ -3879,6 +3901,168 @@ def run_recommend(binary):
         stub.shutdown()
 
 
+class LongStub(http.server.BaseHTTPRequestHandler):
+    """An Ollama that notes when a request with a long body began to reach it."""
+    protocol_version = "HTTP/1.0"
+    came = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers["Content-Length"])
+        if n > 1 << 20:
+            LongStub.came.append(time.time())
+        while n > 0:
+            n -= len(self.rfile.read(min(n, 1 << 20)))
+        raw = json.dumps({"model": "m", "message": {"role": "assistant", "content": "ok"}, "embeddings": [[0.1, 0.2]],
+                          "done": True, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def run_long(binary):
+    """2.15.3: a chat with megabytes of text is read without the lock every other chat takes."""
+    print("long")
+    stub = serve(LongStub)
+    base = (f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["*"]\n\n'
+            '[[budgets]]\nname = "default"\ncapacity = 900000000\n\n')
+    text = "the quick brown fox jumps over the lazy dog and runs home again, then sleeps. " * 1200
+    for stream, what in ((False, "dlp"), (True, "compression"), (False, "cache")):      # which reads the most of it
+        gw = Gateway(binary, base + f"[{what}]\nenabled = true\n")
+        try:
+            shares, codes = [], set()
+            for r in range(3):
+                body = json.dumps({"model": "m", "stream": stream, "messages": [
+                    {"role": "assistant" if i % 2 else "user", "content": f"{stream} {r} {i} {text}"} for i in range(65)]}).encode()
+                LongStub.came.clear()
+                small, done = [], threading.Event()
+
+                def others(k):
+                    i = 0
+                    while not done.is_set():
+                        t0 = time.time()
+                        codes.add(gw.req("/v1/chat/completions", {"model": "m", "messages": [
+                            {"role": "user", "content": f"short {stream} {r} {k} {i}"}]})[0])
+                        small.append((t0, time.time()))
+                        i += 1
+                ts = [threading.Thread(target=others, args=(k,)) for k in range(2)]
+                for t in ts:
+                    t.start()
+                t0 = time.time()
+                codes.add(gw.raw("/v1/chat/completions", body)[0])
+                done.set()
+                for t in ts:
+                    t.join()
+                came = LongStub.came[0]
+                # the longest that a short chat took of the time hoosh had the long one to itself
+                shares.append(max(min(b, came) - a for a, b in small if a < came) / (came - t0))
+            check(codes == {200} and sorted(shares)[1] < 0.2,
+                  f"short chats do not wait while {len(body) >> 20} MB of text are read, "
+                  f"{'streamed' if stream else 'buffered'}, [{what}] on (the longest: {', '.join(f'{s:.0%}' for s in shares)} of the time it took)")
+        finally:
+            gw.stop()
+    stub.shutdown()
+
+
+def run_budget(binary):
+    """2.15.3: what a chat may hold of a token pool, asked and taken as one step."""
+    print("budget")
+    stub = serve(ListStub)
+    ListStub.ids, ListStub.wait = ["m"], 0.4
+    gw = Gateway(binary, f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["m"]\n\n'
+                         '[[budgets]]\nname = "some"\ncapacity = 450\n\n[[budgets]]\nname = "tiny"\ncapacity = 10\n')
+
+    def chat(pool, i=0, **more):
+        code, raw = gw.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": f"q{i:02}"}],
+                                                    "max_tokens": 100, "pool": pool, **more})
+        return code, (strict(raw) or {}).get("error", {}).get("message") if code != 200 else None
+
+    def pool(name):
+        return next(p for p in strict(gw.req("/v1/tokens/pools")[1])["pools"] if p["name"] == name)
+    try:
+        for more in ({}, {"stream": True}):
+            got = chat("tiny", **more)
+            check(got == (429, "token budget exceeded"), f"a chat that its pool has no room for is refused {more} ({got})")
+            got = chat("nope", **more)
+            check(got == (400, "Token pool 'nope' does not exist"), f"and one that names no pool there is {more} ({got})")
+        check(pool("tiny")["available"] == 10 and pool("tiny")["used"] == 0, f"which holds nothing for them ({pool('tiny')})")
+        codes = []
+        ts = [threading.Thread(target=lambda i=i: codes.append(chat("some", i)[0])) for i in range(12)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        check(sorted(codes) == [200] * 3 + [429] * 9, f"twelve at once in a pool with room for three: three ({sorted(codes)})")
+        now = pool("some")
+        check(0 < now["used"] < 450 and now["available"] == 450 - now["used"], f"and it is charged for those ({now})")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+def run_reload(binary):
+    """2.15.3: what a reload replaces is whole for every request beside it: the tokens and the DLP patterns."""
+    print("reload")
+    stub = serve(LongStub)
+    base = (f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["*"]\n\n'
+            '[cache]\nenabled = false\n\n')
+
+    def beside(gw, ask, token):
+        """The answers to `ask` from four threads beside reloads from two, for a while, and the threads the gateway lost."""
+        def threads():
+            return len(os.listdir(f"/proc/{gw.proc.pid}/task"))
+        was, seen, loads, until = threads(), collections.Counter(), collections.Counter(), time.time() + 3
+
+        def loop(into, path, body, tok):
+            while time.time() < until:
+                r = urllib.request.Request(gw.url + path, data=body, headers={"Authorization": f"Bearer {tok}"} if tok else {})
+                try:
+                    with urllib.request.urlopen(r, timeout=3) as resp:
+                        resp.read()
+                        into[resp.status] += 1
+                except urllib.error.HTTPError as e:
+                    e.read()
+                    into[e.code] += 1
+                except OSError as e:
+                    into[type(e).__name__] += 1
+        ts = [threading.Thread(target=loop, args=(seen, *ask)) for _ in range(4)]
+        ts += [threading.Thread(target=loop, args=(loads, "/v1/admin/reload", b"{}", token)) for _ in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return seen, loads, was - threads()
+
+    tokens = [f"token-{i}-" + "x" * 40 for i in range(16)]
+    gw = Gateway(binary, base + f"[[auth]]\ntokens = {json.dumps(tokens)}\n")
+    try:
+        seen, loads, lost = beside(gw, ("/v1/costs", None, None), tokens[-1])
+        check(set(seen) == {401} and set(loads) == {200} and loads[200] > 50 and lost <= 0,
+              f"no request without a token is let in during a reload ({dict(seen)} beside {dict(loads)} reloads)")
+        seen, loads, lost = beside(gw, ("/v1/costs", None, tokens[-1]), tokens[0])
+        check(set(seen) == {200} and set(loads) == {200} and lost <= 0,
+              f"and none with one is refused ({dict(seen)} beside {dict(loads)} reloads)")
+    finally:
+        gw.stop()
+
+    rules = "".join(f'[[dlp_pattern]]\nname = "p{i}"\npattern = "nobody-says-{i}"\nlevel = "internal"\n\n' for i in range(400))
+    gw = Gateway(binary, base + "[dlp]\nenabled = true\n\n" + rules
+                 + '[[dlp_pattern]]\nname = "x"\npattern = "bluejay"\nlevel = "restricted"\n')
+    try:
+        for path, body in (("/v1/embeddings", {"model": "m", "input": "the bluejay flies"}),
+                           ("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "the bluejay flies"}]})):
+            seen, loads, lost = beside(gw, (path, json.dumps(body).encode(), None), None)
+            check(set(seen) == {403} and set(loads) == {200} and loads[200] > 20 and lost <= 0,
+                  f"{path}: a word only a pattern forbids is not let by during a reload, and no thread is lost "
+                  f"({dict(seen)} beside {dict(loads)} reloads, {lost} lost)")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
 def run_workers(binary):
     print("workers")
     stub = serve(ListStub)
@@ -4220,6 +4404,9 @@ if __name__ == "__main__":
     run_client(bin_path)
     run_recommend(bin_path)
     run_workers(bin_path)
+    run_long(bin_path)
+    run_budget(bin_path)
+    run_reload(bin_path)
     run_levels(bin_path)
     run_tentib(bin_path)
     if FAILS:

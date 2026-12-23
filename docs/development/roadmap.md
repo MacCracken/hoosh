@@ -8,8 +8,8 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.15.2 (cyrius 6.7.24). A request leaves nothing of hoosh's own behind, whatever it asks for, and a chat does not wait for
-another's embedding. The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
+**Current**: v2.15.3 (cyrius 6.7.24). What a reload replaces is replaced whole, a chat waits for no other's text or embedding, and a
+request leaves nothing of hoosh's own behind, whatever it asks for. The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
 ([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
 A client's `reasoning_effort` reaches Ollama as the model takes it
@@ -30,8 +30,8 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: each patch below waits on an upstream change. What hoosh can do by itself is in 2.x.x: large text scanned outside
-`_chat_lock`. No minor is planned until one of the items there is ready.
+**Next**: a long text read in fewer passes, the one patch below that waits on nothing. No minor is planned until one of the items in
+2.x.x is ready.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
 - **A minor** takes one theme: it adds features or changes answers, compatibly.
@@ -44,9 +44,14 @@ The bands are a plan, not a promise. Every item was checked against the code and
 ## Patches *(any release; none gates a minor)*
 
 Fixes that change nothing a client sees. Each ships as a patch on whatever minor is current when it is ready, and no
-band waits for one. All three wait on an upstream change; what was hoosh's own to do is done (2.15.2).
+band waits for one. The first is hoosh's own to do; the other two wait on an upstream change.
 
-- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.2 (`scripts/memory-growth.py --sweep`):
+- **A long text is read ten times over.** Each setting hoosh looks for in a chat (`temperature`, `max_tokens`, `tools`, `stream` and
+  the rest) is a pass of its own over the whole body. Since 2.15.3 nobody else waits for them, but the chat itself does, and a core is
+  busy. For 7 MB, each pass takes 19 to 32 ms, ten of them about 0.27 s; then `[compression]` takes 0.22 s, compaction 0.15 s, and the
+  cache key 0.02 s (`bayan_json_parse_a` reads it all in 0.013 s). One pass that notes where each top-level key's value is would
+  replace the ten, and `compress_ws_json_a` adds its output byte by byte. No answer changes.
+- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.3 (`scripts/memory-growth.py --sweep`):
   - **ai-hwaccel:** `/v1/hardware/cost` 2,640, `placement` 1,200 to 1,576, `model-format` 208, `simulate` 184,
     `training-estimate` 32. Its planner and its cost table allocate on the heap; it would need `_a` forms, as shabda has.
   - **svara:** a speech request keeps 5.4 KB, whatever its length: a synthesis context and its filters. A way to use a
@@ -56,19 +61,6 @@ band waits for one. All three wait on an upstream change; what was hoosh's own t
     `GET /v1/tools/list` keeps nothing. A szál tool allocates on the heap: `szal_math_eval` keeps about 1.6 KB a call,
     and bote keeps its copy of a call's arguments, since a handler may keep it. Both are upstream: szál would need
     allocator-taking handlers, which bote's handler ABI (`fn(args, claims)`) does not pass.
-- **Layout-dependent string costs: waiting on upstream.** 2.9.11 found why 2.9.10's version string moved three
-  bench rows, and made the bench time aligned heap copies (CHANGELOG 2.9.11). The causes are filed upstream
-  (2026-11-04):
-  - **cyrius,** `docs/development/issues/2026-11-04-pkgver-declared-by-a-comment-mention.md`: the check that keeps
-    `CYRIUS_PKG_VERSION` matches the name in comments, so ai-hwaccel's comment declares it in every consumer, as
-    the first literal in `.rodata`.
-  - **cyrius,** `docs/development/issues/2026-11-04-unaligned-literals-make-strlen-cost-layout-dependent.md`, with
-    a repro: literals are packed unaligned, and `strlen` walks byte by byte to an 8-byte boundary (17 against 30 ns
-    for one 13-byte string).
-  - **ai-hwaccel,** `docs/development/issues/2026-11-04-comment-naming-cyrius-pkg-version-declares-it-in-consumers.md`:
-    reword the comment at `src/detect/command.cyr:222`.
-
-  When ai-hwaccel's fix ships, bump its tag here and check the version literal is gone from hoosh's binaries.
 - **Connection pooling for remote TLS.**
   - **Measured in 2.9.3:** a fresh HTTPS request takes a median 40 ms, a reused connection 6.7 ms, so −33 ms per
     request at a ~6 ms RTT, and more for distant providers.
@@ -119,10 +111,6 @@ Each gets a band when its gate opens.
     another server with this API is given it, unsigned (2.13.4).
   - **On OpenAI's `/v1/responses`** ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)): the reasoning
     of a reply without a tool call, OpenAI's built-in tools, custom tools, and background mode.
-- **Megabytes of text under `_chat_lock`.** Since the body limit is 8 MiB (2.13.2), 7 MB of plain text hold small requests for
-  up to 0.26 s. Images are set aside and do not
-  ([ADR 019](../decisions/019-images-are-set-aside-while-a-request-is-read.md)). The scans that need no shared state (DLP, the
-  token estimate, compaction) could run before the lock is taken.
 - **Split `tests/hoosh.tcyr` / `hoosh.bcyr` into per-topic units**, only if the suite keeps growing (3510 assertions
   in one file at 2.13.2).
 - **Threaded hardware detector** *(parked)*.
@@ -156,9 +144,6 @@ release.
 
 ## Upstream-gated
 
-- **cyrius — `cyrius coverage` reports on the vendored stdlib, not the local repo.** Still open:
-  `cyrius/docs/development/issues/2026-07-23-hoosh-coverage-reports-stdlib-not-local-repo.md`. hoosh gates on
-  `scripts/coverage.sh` meanwhile.
 - **cyrius — `clock_now_ms()` has no vDSO path.** It is a raw clock syscall, measured at 1.351 µs. That dominated
   every hot path until 2.5.11 worked around it with a coarse ticker. A vDSO route would let the ticker go.
   `lib/chrono.cyr` at 6.7.24 still has none.

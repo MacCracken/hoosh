@@ -6,8 +6,9 @@
 #   - it INCLUDES the src/lib modules whose own includes allow it and calls their real functions:
 #     the "included for real" line this script prints lists them (18 of 37 as of 2.9.5);
 #   - it MIRRORS the rest, re-implementing the logic under test with stdlib-only code.
-# `cyrius coverage` reports on the vendored stdlib rather than this repo (filed upstream), so there is no
-# line-coverage number. rust-old's codecov gate (project 85% / patch 80%) has no like-for-like port.
+# `cyrius coverage` reads this repo's src/ since cyrius 6.4.72, by names as this does, but counts the three vendored
+# bundles in src/vendor too (590 of 1647 functions at 2.15.3), so its number says little of hoosh's own code. rust-old's
+# codecov gate (project 85% / patch 80%) has no like-for-like port.
 #
 # WHAT THIS MEASURES INSTEAD. For every function defined in src/, is that name referenced anywhere in
 # tests/? A function nobody wrote a test, a call or a mirror for is invisible to the suite, and adding

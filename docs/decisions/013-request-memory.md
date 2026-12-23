@@ -215,6 +215,10 @@ releases:
 - **What is left is a library's.** The rest of the hardware rows is ai-hwaccel's own, and speech's is svara's synthesis context. The
   roadmap has both, upstream-gated.
 
+**2.15.3: and with what is off by default.** The sweep ran with `[dlp]` off, and so did not see that the scan's copy of the body, with its
+escapes decoded, was on the heap: every request scanned kept as many bytes as its body had. It is in the request arena, and the sweep runs
+with `[dlp]` and `[compression]` on.
+
 ## Decision
 
 Treat the two kinds separately.
@@ -284,5 +288,5 @@ made. It stays an option for later, behind an audit of every lazy initialization
 ## References
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
-  recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
 - ADR 011 (the worker pool and its jobs).

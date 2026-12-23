@@ -28,6 +28,10 @@ var _lat_lock = 0;
 # more routes than this still takes the heap, as before.
 const ROUTER_STACK_CANDIDATES = 64;
 
+# Whose turn it is, for the round-robin strategy. 2.15.3: atomic, since a chat's route is chosen without _chat_lock now,
+# as an embedding's always was: read and then written, two requests at once were given the same turn.
+fn _router_turn(rt) { return atomic_fetch_add(rt + ROUTER_RR_IDX, 1); }
+
 fn router_new(routes, count, strategy) {
     if (_lat_lock == 0) { _lat_lock = mutex_new(); }
     var rt = alloc(ROUTER_SIZE);
@@ -135,9 +139,7 @@ fn router_select(rt, model) {
     if (cn == 0) { return 0; }
     if (strategy == STRAT_PRIORITY || strategy == STRAT_DIRECT) { return load64(cand); }
     if (strategy == STRAT_ROUND_ROBIN) {
-        var idx = load64(rt + ROUTER_RR_IDX);
-        store64(rt + ROUTER_RR_IDX, idx + 1);
-        return load64(cand + (idx % cn) * 8);
+        return load64(cand + (_router_turn(rt) % cn) * 8);
     }
     if (strategy == STRAT_LOWEST_LATENCY) {
         var lat_map = load64(rt + ROUTER_LATENCIES);
@@ -238,9 +240,7 @@ fn _router_select_remote(rt, model) {
     }
     if (cn == 0) { return 0; }
     if (strategy == STRAT_ROUND_ROBIN) {
-        var idx = load64(rt + ROUTER_RR_IDX);
-        store64(rt + ROUTER_RR_IDX, idx + 1);
-        return load64(cand + (idx % cn) * 8);
+        return load64(cand + (_router_turn(rt) % cn) * 8);
     }
     return load64(cand);
 }
@@ -269,9 +269,7 @@ fn router_select_local(rt, model) {
     }
     if (cn == 0) { return 0; }
     if (strategy == STRAT_ROUND_ROBIN) {
-        var idx = load64(rt + ROUTER_RR_IDX);
-        store64(rt + ROUTER_RR_IDX, idx + 1);
-        return load64(cand + (idx % cn) * 8);
+        return load64(cand + (_router_turn(rt) % cn) * 8);
     }
     # Priority/direct/lowest-latency all fall back to the top priority local.
     return load64(cand);

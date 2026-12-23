@@ -35,9 +35,10 @@ drop the conversation to make room for it.
 
 - A request with a 5 MB image takes hoosh about 50 ms, and small requests beside it wait 4 ms at most (measured on the
   development machine).
-- **Seven megabytes of plain text are still read as text.** They hold `_chat_lock` for about a quarter of a second, and a
-  small request beside them waits that long. The old limit bounded it at a seventh of that. An operator who wants the old
-  bound back sets `max_body_bytes = 1048576`.
+- **Seven megabytes of plain text are still read as text,** which takes a core half a second or more. Through 2.15.2 that was under
+  `_chat_lock`, and a small request beside them waited that long. Since 2.15.3 it does not
+  ([ADR 011](011-multithreaded-accept-loop.md#update-2153-a-chat-is-read-without-the-lock)). An operator who wants the old bound
+  back sets `max_body_bytes = 1048576`.
 - Each connection's buffer is still 64 KiB. A larger one is allocated only for a request that says it needs it.
 - hoosh decodes nothing: a broken image is the provider's to refuse.
 - **The DLP scan does not see an image.** It never read what a picture shows. Now it does not read the base64 either, in

@@ -61,6 +61,12 @@ within 14 days of confirmation.
 - **Token contents** (2.9.23): `[auth] tokens` is read as TOML, so a token may
   hold any characters. Through 2.9.22 a `,`, `]` or `"` inside a token split it,
   and each piece authenticated on its own; rotate any token holding those.
+- **A config reload** (2.15.3) puts the bearer tokens and the DLP rules in force
+  whole. From 2.6.6 through 2.15.2 the token list was empty for a few
+  microseconds of each reload, and an empty list lets every request in; from
+  2.6.8 a `[[dlp_pattern]]` could be missed in the same way on
+  `/v1/embeddings`. Both need a reload to happen, which takes a token or a
+  signal.
 - **DLP patterns**: the built-in detectors (SSN, card numbers, API keys, AWS and
   GitHub tokens, phone numbers, IPv4 addresses, email) are byte scanners, and
   `[[dlp_pattern]]` entries are literal, case-insensitive substrings, not

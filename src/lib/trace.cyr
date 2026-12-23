@@ -1,7 +1,7 @@
 # trace.cyr — W3C Trace Context (`traceparent`) propagation.
 #
 # The traceparent arrives in the request headers, but the forward path is deep
-# (handle_chat → _chat_prep/_chat_finish → provider_forward → header builders)
+# (handle_chat → _chat_prep/_chat_forward → provider_forward → header builders)
 # and runs on pool workers. Rather than thread the header through every
 # signature, the current job's trace context is carried in **thread-local**
 # slots. Each job begins its own: http_route from the request's header

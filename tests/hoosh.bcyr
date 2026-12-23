@@ -316,7 +316,7 @@ fn main() {
 
     # ── Benchmark: dlp_scan_level on a clean prompt (per-request cost) ─
     # dlp.cyr is off by default; [dlp] enabled turns it on, as here.
-    dlp_configure(1, CLASS_PUBLIC);
+    dlp_configure(1, CLASS_PUBLIC, 0);
     var dlp_buf = _b_s("Explain how Rust ownership and borrowing interact with lifetimes, and give a short worked example with a function that returns a reference.");
     var dlp_len = strlen(dlp_buf);
     b = bench_new("dlp_scan_clean_prompt");

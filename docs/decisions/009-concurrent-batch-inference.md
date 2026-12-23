@@ -42,7 +42,8 @@ The throughput win is overlapping the slow network forwards. `_chat_produce`
 holds a global `_chat_lock` mutex around the shared-state phases — `_chat_prep`
 (cache/rate/budget reads + reservation) and `_chat_assemble` (budget commit,
 audit append, response/semantic cache insert) — and **releases it for
-`_chat_forward`** (the provider call). So forwards run concurrently while the
+`_chat_forward`** (the provider call; since 2.15.3 `_chat_prep` holds it only for the lookup and the reservation,
+[ADR 011](011-multithreaded-accept-loop.md#update-2153-a-chat-is-read-without-the-lock)). So forwards run concurrently while the
 mutations of `_cache`/`_budget`/`_audit_chain` stay serialized. `metrics_record`
 is the one shared write inside the unlocked forward, so it was made **atomic**
 (CAS adds). The allocator's own spinlock covers `alloc` underneath all of this.

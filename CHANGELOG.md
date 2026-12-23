@@ -5,6 +5,66 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.3] — 2026-12-23
+
+**Two gaps that a config reload opened are closed, and a chat no longer waits while another's text is read.** If you set `[[auth]]`
+tokens or `[[dlp_pattern]]` blocks, and reload the config of a running gateway, update.
+
+**4570 assertions** in 287 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(726/1333, 54%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1533 checks, 1512 in
+2.15.2). The x86_64, aarch64 and AGNOS builds compile. 1380 chats, with every mix of up to three faults out of twenty, were asked of
+2.15.2 and of this release: the answers are the same, and so is which fault is named first. The new tests were tried on 22 deliberate
+faults. They catch 20; the other two leave a gap of a few stores, too short for a test to hit.
+
+The aarch64 and AGNOS builds were not run.
+
+### Security
+
+- **A request without a token could be let in while the config was reloaded** (2.6.6 through 2.15.2, with `[[auth]]` tokens set). A
+  reload (`POST /v1/admin/reload`, `SIGHUP`) put an empty list of tokens in force and then filled it, and an empty list means that no
+  token is needed. The moment is a few microseconds long, once for each reload, and a stranger cannot cause it: a reload needs a token
+  or a signal. With reloads one after another, 530 of 21,850 requests without a token were answered. Now the list is made first, and
+  put in force by one store: none of 26,775.
+- **A request could get past a `[[dlp_pattern]]` while the config was reloaded, or take a worker with it** (`/v1/embeddings` since
+  2.6.8 and `/v1/audio/speech` since 2.12.2, through 2.15.2). The list of patterns was emptied and filled again under requests that were being scanned.
+  One that came to it too early was let by. One in the middle of the list read past its end, which ends the thread: that client never
+  got an answer, and the gateway had a worker less until it was restarted. In twelve seconds of reloads, 65 requests with a forbidden
+  word went through and 12 of 16 workers were gone. The rules are one record now, replaced whole. The built-in detectors were not
+  affected, nor were chats.
+
+### Fixed
+
+- **Every chat waited while another's text was read** ([ADR 011](docs/decisions/011-multithreaded-accept-loop.md)). Checking, scanning,
+  hashing, compressing and compacting a chat were done under the lock that all chats share. It is taken now for the cache's lookup and
+  for the token budget, and for nothing that reads the text. Short chats beside two clients that send 7 MB each time:
+
+  | | 2.15.2 | 2.15.3 |
+  |---|---:|---:|
+  | the slowest 1%, as configured by default | 743 to 864 ms | 41 to 45 ms |
+  | the same, with `[dlp]` and `[compression]` on | 1994 to 2205 ms | 10 to 11 ms |
+  | short chats answered in 4 s, by default | 174 to 203 | 1550 to 1606 |
+
+  A long chat takes hoosh as long as it did.
+- **With `[dlp]` on, each request scanned left as many bytes in memory for good as its body had**
+  ([ADR 013](docs/decisions/013-request-memory.md)): 4,080 for a prompt of 4 KB, 7 MB for one of 7 MB. It leaves none.
+- **`rate_limit` could let one request too many by,** when an embedding or a speech request was checked at the same moment as another on
+  its route. The limiter has a lock of its own.
+
+### Changed
+
+- **The round-robin turn is taken in one step,** since a chat's route is now chosen outside the lock, as an embedding's was.
+- **A cache that is off costs nothing:** no key is worked out for it.
+
+### Added
+
+- **The wire smoke test has `long`, `budget` and `reload` groups,** and its `semantic` group checks when no embedding may be asked for: a
+  confidential prompt, an image, a cache that is off. `scripts/memory-growth.py --sweep` runs with `[dlp]` and `[compression]` on,
+  which is how the bytes above were missed.
+
+### Benchmarks
+
+@BENCH@
+
 ## [2.15.2] — 2026-12-23
 
 **A chat no longer waits for another's embedding, speech is rendered as many at a time as there are workers, and no endpoint leaves

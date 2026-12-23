@@ -30,6 +30,18 @@ var AUTH_IDENT_SLOT = 4;
 
 fn auth_identity() { return thread_local_get(AUTH_IDENT_SLOT); }
 
+# The list auth_check takes, of the `n` tokens at `toks`, whole when it is returned: an empty one lets every request in,
+# so requests must never see one that is still being filled (2.15.3, config.cyr).
+fn auth_tokens_new(toks, n) {
+    var v = vec_new();
+    var i = 0;
+    while (i < n) {
+        vec_push(v, load64(toks + i * 8));
+        i = i + 1;
+    }
+    return v;
+}
+
 fn auth_check(req_buf, req_len, tokens) {
     thread_local_set(AUTH_IDENT_SLOT, 0);
     # If no auth tokens configured, allow all

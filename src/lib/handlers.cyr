@@ -69,20 +69,18 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     }
     # Same DLP policy as /v1/chat/completions: RESTRICTED is refused, and
     # CONFIDENTIAL may only go to a local provider.
-    if (dlp_is_enabled() == 1) {
-        var lvl = dlp_scan_level_json(body_ptr, body_len);
-        if (lvl == CLASS_RESTRICTED) {
-            hlog_warn("dlp: restricted content blocked (embeddings)");
-            return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
+    var lvl = dlp_request_level(body_ptr, body_len);
+    if (lvl == CLASS_RESTRICTED) {
+        hlog_warn("dlp: restricted content blocked (embeddings)");
+        return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
+    }
+    if (lvl == CLASS_CONFIDENTIAL && provider_is_local(route_provider(route)) == 0) {
+        var lr = router_select_local(_router, model);
+        if (lr == 0) {
+            return http_error(cfd, "403", "Forbidden",
+              "request blocked: confidential content requires a local provider");
         }
-        if (lvl == CLASS_CONFIDENTIAL && provider_is_local(route_provider(route)) == 0) {
-            var lr = router_select_local(_router, model);
-            if (lr == 0) {
-                return http_error(cfd, "403", "Forbidden",
-                  "request blocked: confidential content requires a local provider");
-            }
-            route = lr;
-        }
+        route = lr;
     }
     var prov = route_provider(route);
     if (prov == PROV_ANTHROPIC || prov == PROV_GOOGLE || prov == PROV_TENTIB) {
@@ -177,11 +175,9 @@ fn handle_audio_speech(cfd, body_ptr, body_len) {
         str_builder_add_cstr(nsb, "'");
         return http_error(cfd, "404", "Not Found", sb_cstr(nsb));
     }
-    if (dlp_is_enabled() == 1) {
-        if (dlp_scan_level_json(body_ptr, body_len) == CLASS_RESTRICTED) {
-            hlog_warn("dlp: restricted content blocked (speech)");
-            return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
-        }
+    if (dlp_request_level(body_ptr, body_len) == CLASS_RESTRICTED) {
+        hlog_warn("dlp: restricted content blocked (speech)");
+        return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
     }
     var rqs[8];
     var perr = spk_request_parse_a(a, body_ptr, body_len, &rqs);
@@ -1770,36 +1766,41 @@ fn _embed_query_body(model, route, body_ptr, body_len) {
 #
 # 2.13.2: nor is a request with images looked up by what it says: "what is this?" is the same of any picture.
 #
-# 2.15.2: _chat_lock, which the caller holds, is RELEASED while the embedding is asked for, and held again on return.
-# Through 2.15.1 every other chat waited for it, streams too, which look nothing up. Nothing of the request is reserved
-# yet, and what _chat_prep has read by then stays valid (a route is never freed). A reload may have come between: the
-# cache is read afresh, and numbers of the embedding model before it are not compared with those of the one after.
+# _chat_lock is held for the two lookups and no longer: not while the body is hashed (2.15.3), nor while the embedding
+# is asked for, which through 2.15.1 every other chat waited for, streams too, which look nothing up. A reload may come
+# between: the cache is read afresh, and numbers of the embedding model before it are not compared with those of the one
+# after.
 fn _chat_cached(a, prep, model, body_ptr, body_len, digests, embed) {
+    # A cache that is off is asked nothing: no embedding, which through 2.14.x was asked for, nor, since 2.15.3, a key.
+    if (cache_enabled(_cache) == 0) { return 0; }
     var key = _cache_key_a(a, model, body_ptr, body_len, digests);
     store64(prep + 80, key);
-    if (load64(_cache + CACHE_ENABLED) == 0) { return 0; }        # nor an embedding, which through 2.14.x was asked for
     var sp[SPAN_SIZE];
     span_child(&sp);
     var how = "miss";
+    var emodel = 0;
+    var era = 0;
+    mutex_lock(_chat_lock);
     var found = _cache_copy(a, key);
     if (found != 0) { how = "hit"; }
-    elif (embed != 0) {
-        var emodel = semantic_model();
-        var eroute = _embed_route(emodel);
-        var era = semantic_era();
-        var emb = 0;
-        if (eroute != 0) {
-            mutex_unlock(_chat_lock);
-            emb = _embed_query_body(emodel, eroute, body_ptr, body_len);
-            mutex_lock(_chat_lock);
-        }
-        if (emb != 0 && era == semantic_era()) {
+    elif (embed != 0 && semantic_is_enabled() == 1) {
+        emodel = semantic_model();
+        era = semantic_era();
+    }
+    mutex_unlock(_chat_lock);
+    var eroute = _embed_route(emodel);
+    var emb = 0;
+    if (eroute != 0) { emb = _embed_query_body(emodel, eroute, body_ptr, body_len); }
+    if (emb != 0) {
+        mutex_lock(_chat_lock);
+        if (era == semantic_era()) {
             store64(prep + 88, load64(emb));
             store64(prep + 96, load64(emb + 8));
             store64(prep + 120, era);
             found = _cache_copy(a, semantic_find_model(load64(emb), load64(emb + 8), _sem_scope(model)));
             if (found != 0) { how = "semantic"; }
         }
+        mutex_unlock(_chat_lock);
     }
     span_text(&sp, "cache", how);
     span_end(&sp, "cache.lookup", SPAN_INTERNAL, 1, 0);
@@ -1826,9 +1827,16 @@ fn _cache_copy(a, key) {
 
 # ── Chat request preparation (shared by streaming + non-streaming) ─────
 # Runs validation, routing, DLP, response/semantic cache, rate limiting,
-# budget reservation, and message extraction/compression/compaction. The caller holds _chat_lock, which is released
-# for as long as a semantic lookup waits for its embedding (_chat_cached, 2.15.2). Returns
-# a prep record (128 bytes):
+# budget reservation, and message extraction/compression/compaction.
+#
+# 2.15.3: called WITHOUT _chat_lock, which is taken here for the two things that are shared: the cache's lookup
+# (_chat_cached) and the reservation. Through 2.15.2 the caller held it for the whole of this, so every other chat
+# waited while one's text was read: with 7 MB of it, half a second or more. What the rest reads of the gateway's own is
+# whole whenever it is read, a reload or not: the router, the catalog's snapshot and the DLP rules are each replaced by
+# one store, a route is never freed, the limiter and the latencies have locks of their own, and what was learned of a
+# model is written with atomic_cas.
+#
+# Returns a prep record (128 bytes):
 #   +0  kind   0 = terminal (a finished _resp descriptor sits at +8),
 #              1 = ready (the request should be forwarded; fields below)
 #   +8  route / terminal-descriptor   +16 model_cstr   +24 msg_raw
@@ -1948,28 +1956,25 @@ fn _chat_prep(req, is_stream) {
     # DLP: Restricted -> block; Confidential -> local provider only.
     # Hoisted: the semantic-cache stage below must honour the same
     # classification, and it used to be scoped to this block.
-    var dlp_level = CLASS_PUBLIC;
-    if (dlp_is_enabled() == 1) {
-        dlp_level = dlp_scan_level_json(body_ptr, body_len);
-        if (dlp_level == CLASS_RESTRICTED) {
-            hlog_warn("dlp: restricted content blocked");
-            store64(out + 8, _resp_err("403", "Forbidden",
-                "request blocked: restricted content detected", "server_error"));
-            return out;
-        }
-        if (dlp_level == CLASS_CONFIDENTIAL) {
-            if (provider_is_local(route_provider(route)) == 0) {
-                var lroute = router_select_local(_router, model_cstr);
-                if (lroute == 0) {
-                    hlog_warn("dlp: confidential content, no local provider");
-                    store64(out + 8, _resp_err("403", "Forbidden",
-                        "request blocked: confidential content requires a local provider",
-                        "server_error"));
-                    return out;
-                }
-                hlog_info("dlp: confidential content routed to a local provider");
-                route = lroute;
+    var dlp_level = dlp_request_level(body_ptr, body_len);
+    if (dlp_level == CLASS_RESTRICTED) {
+        hlog_warn("dlp: restricted content blocked");
+        store64(out + 8, _resp_err("403", "Forbidden",
+            "request blocked: restricted content detected", "server_error"));
+        return out;
+    }
+    if (dlp_level == CLASS_CONFIDENTIAL) {
+        if (provider_is_local(route_provider(route)) == 0) {
+            var lroute = router_select_local(_router, model_cstr);
+            if (lroute == 0) {
+                hlog_warn("dlp: confidential content, no local provider");
+                store64(out + 8, _resp_err("403", "Forbidden",
+                    "request blocked: confidential content requires a local provider",
+                    "server_error"));
+                return out;
             }
+            hlog_info("dlp: confidential content routed to a local provider");
+            route = lroute;
         }
     }
 
@@ -1978,7 +1983,7 @@ fn _chat_prep(req, is_stream) {
     if (is_stream == 0) {
         store64(out + 16, model_cstr);
         var cached = _chat_cached(a, out, model_cstr, body_ptr, body_len, req + CR_DIGESTS,
-          semantic_is_enabled() == 1 && dlp_level < CLASS_CONFIDENTIAL && pics == 0);
+          dlp_level < CLASS_CONFIDENTIAL && pics == 0);
         if (cached != 0) {
             store64(out + 8, cached);
             return out;
@@ -2066,7 +2071,11 @@ fn _chat_prep(req, is_stream) {
         store64(out + 8, _resp_err("400", "Bad Request", no_tools, "invalid_request_error"));
         return out;
     }
+    mutex_lock(_chat_lock);
     var bpool = budget_get_pool(_budget, pool_name);
+    var held = 0;
+    if (bpool != 0) { held = pool_reserve(bpool, est_tokens); }
+    mutex_unlock(_chat_lock);
     # 2.5.8: an unknown pool is a 400, not a silent pass. Previously a request
     # naming a pool that does not exist got bpool == 0 and skipped budgeting
     # entirely — so `"pool": "typo"` was a way to bypass the token budget, and a
@@ -2076,11 +2085,10 @@ fn _chat_prep(req, is_stream) {
             _pool_err(pool_name), "invalid_request_error"));
         return out;
     }
-    if (pool_available(bpool) < est_tokens) {
+    if (held == 0) {
         store64(out + 8, _resp_err("429", "Too Many Requests", "token budget exceeded", "server_error"));
         return out;
     }
-    pool_reserve(bpool, est_tokens);
 
     # Extract messages + optional compression + compaction
     var msgs = vmsgs;
@@ -2156,8 +2164,8 @@ fn _chat_prep(req, is_stream) {
 }
 
 # ── a chat request, opened (2.13.2) ──
-# What can be done with the body before _chat_lock is taken: its images are set aside (images.cyr), so that nothing
-# under the lock reads megabytes of base64, and for a request the cache is asked about, each is hashed.
+# What is done with the body first: its images are set aside (images.cyr), so that nothing after it reads megabytes of
+# base64, and for a request the cache is asked about, each is hashed.
 const CR_BODY    = 0;      # the body without them, its length, and the table of them (0: none)
 const CR_LEN     = 8;
 const CR_IMAGES  = 16;
@@ -2180,12 +2188,9 @@ fn _least(x, y) {
     return y;
 }
 
-# Global chat bookkeeping lock. Held by batch workers around the shared-state
-# sections (prep + assemble) so the network forward in between runs concurrently
-# — that overlap is the batching throughput win. Initialized in cmd_serve
-# (mutex_new); the single-threaded accept path never contends it because the
-# batch handler joins all workers before the accept loop resumes, so workers are
-# the only concurrent actors. Uncontended elsewhere.
+# Global chat bookkeeping lock: the budget, the cache and the semantic index, the cost records, the audit chain, and a
+# reload. Every worker takes it, so it is held for those and never while a provider is asked or a body is read (2.15.3).
+# Initialized in cmd_serve (mutex_new).
 var _chat_lock = 0;
 
 # Forward a prepared (ready) request to its provider. Pure network I/O +
@@ -2307,15 +2312,8 @@ fn _chat_assemble(prep, result) {
       "X-Hoosh-Cache: MISS");
 }
 
-# Forward a prepared request and build its descriptor (single-threaded path).
-fn _chat_finish(prep) {
-    return _chat_assemble(prep, _chat_forward(prep));
-}
-
-# Produce a non-streaming chat response descriptor end-to-end, holding
-# _chat_lock around the shared-state phases (prep, assemble) and releasing it
-# for the network forward. Batch workers call this from their own threads; the
-# concurrency lives entirely in the unlocked forward.
+# Produce a non-streaming chat response descriptor end-to-end. _chat_prep takes _chat_lock for what it needs it for, and
+# it is held here around _chat_assemble. Batch workers call this from their own threads.
 #
 # The answer is in this thread's request arena: the job copies it for the batch (batch_answer_keep).
 fn _chat_produce(body_ptr, body_len) {
@@ -2323,10 +2321,8 @@ fn _chat_produce(body_ptr, body_len) {
     span_begin(&sp);
     var req[CR_SIZE];
     _chat_open(body_ptr, body_len, 0, &req);
-    mutex_lock(_chat_lock);
     var prep = _chat_prep(&req, 0);
     var kind = load64(prep);
-    mutex_unlock(_chat_lock);
     if (kind == 0) {
         _chat_cached_span_end(&sp, prep);
         return load64(prep + 8);
@@ -2341,21 +2337,15 @@ fn _chat_produce(body_ptr, body_len) {
     return desc;
 }
 
-# Accept-thread chat handler. Holds _chat_lock around the shared-state phases
-# (prep, assemble/commit) exactly like a batch worker, so a /v1/chat/completions
-# served on the accept loop is safe while a background async batch's workers run
-# concurrently. The network forward / SSE stream runs unlocked. Uncontended when
-# no batch is in flight.
+# The chat handler, on a pool worker. _chat_lock as in _chat_produce; the network forward / SSE stream runs unlocked.
 fn handle_chat(cfd, body_ptr, body_len) {
     client_watch(cfd);         # 2.13.2: a client that leaves lets go of this worker (clientwatch.cyr)
     var sp[SPAN_SIZE];         # 2.15.0: the request's span (span.cyr)
     span_begin(&sp);
     var req[CR_SIZE];
     var is_stream = _chat_open(body_ptr, body_len, 1, &req);
-    mutex_lock(_chat_lock);
     var prep = _chat_prep(&req, is_stream);
     var kind = load64(prep);
-    mutex_unlock(_chat_lock);
     if (kind == 0) {
         _chat_cached_span_end(&sp, prep);
         return _resp_write(cfd, load64(prep + 8));

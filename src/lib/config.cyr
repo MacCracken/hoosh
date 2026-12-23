@@ -187,26 +187,29 @@ fn load_config(path) {
     _otlp_endpoint = to;
 
     # Parse [dlp] section — Data Loss Prevention scanner (off by default).
+    # 2.15.3: put in force with the patterns below, all at once (dlp.cyr). A config without the section leaves both as
+    # they are.
     var dlp_secs = bayan_toml_get_sections_by_cstr(sections, "dlp");
+    var den = dlp_is_enabled();
+    var dlvl = dlp_default_level();
     if (vec_len(dlp_secs) > 0) {
         var dp = toml_section_pairs(vec_get(dlp_secs, 0));
         var den_str = bayan_toml_get_by_cstr(dp, "enabled");
         var dlvl_str = bayan_toml_get_by_cstr(dp, "default_level");
-        var den = 0;
+        den = 0;
         if (den_str != 0) {
             if (str_eq_cstr(den_str, "true") == 1) { den = 1; }
         }
-        var dlvl = CLASS_PUBLIC;
+        dlvl = CLASS_PUBLIC;
         if (dlvl_str != 0) {
             var parsed = dlp_class_from_str(to_cstr(dlvl_str));
             if (parsed >= 0) { dlvl = parsed; }
         }
-        dlp_configure(den, dlvl);
     }
 
     # Parse [[dlp_pattern]] sections (2.5.10) — caller-supplied patterns beyond
     # the eight built-ins: name + literal pattern + classification level.
-    dlp_custom_clear();
+    var dpats = vec_new();
     var dpat_secs = bayan_toml_get_sections_by_cstr(sections, "dlp_pattern");
     var dpi = 0;
     while (dpi < vec_len(dpat_secs)) {
@@ -222,10 +225,11 @@ fn load_config(path) {
             }
             var dp_nm = "custom";
             if (dp_name != 0) { dp_nm = to_cstr(dp_name); }
-            dlp_custom_add(dp_nm, to_cstr(dp_pat), dp_lvl);
+            dlp_pattern_add(dpats, dp_nm, to_cstr(dp_pat), dp_lvl);
         }
         dpi = dpi + 1;
     }
+    dlp_configure(den, dlvl, dpats);
 
     # Parse [semantic_cache] section — embedding-similarity cache (off by default).
     var sem_secs = bayan_toml_get_sections_by_cstr(sections, "semantic_cache");
@@ -610,14 +614,12 @@ fn load_config(path) {
             # Rebuilt only when the section is present: clearing unconditionally
             # would make a deleted [auth] section fail OPEN (auth.cyr allows all
             # on an empty vec).
-            _auth_tokens = vec_new();
+            # 2.15.3: the list is made whole and then put in force by one store. Through 2.15.2 the empty one was, and
+            # was filled while requests were being checked against it: for that moment of every reload a request with
+            # no token was let in.
             var toks = alloc(MAX_AUTH_TOKENS * 8);
             var tcount = _config_str_array(auth_p, "tokens", toks, MAX_AUTH_TOKENS);
-            var tj = 0;
-            while (tj < tcount) {
-                vec_push(_auth_tokens, load64(toks + tj * 8));
-                tj = tj + 1;
-            }
+            atomic_store(&_auth_tokens, auth_tokens_new(toks, tcount));
         }
     }
 

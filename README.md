@@ -19,8 +19,8 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~27,000 lines / 61 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4554 assertions, 282 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 69 operations |
+| **Tests** | 4570 assertions, 287 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 70 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -67,7 +67,7 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Observability** | Prometheus `/metrics` (incl. per-provider latency histograms), majra event bus + `GET /v1/events/recent`, W3C `traceparent` propagation, opt-in OpenTelemetry spans of each request, its attempts, waits and cache lookup (OTLP, JSON or protobuf), HMAC-SHA256 audit chain |
 | **Health checks & failover** | Background prober with a 3-strike circuit breaker; `router_select` routes around unhealthy backends. `GET /v1/health/providers` reports tracked state |
 | **Response caching** | Exact-key LRU cache with TTL expiry + opt-in semantic cache (embedding cosine similarity) + startup warming |
-| **Hot-reload** | `POST /v1/admin/reload` or `SIGHUP` — re-reads the config in place |
+| **Hot-reload** | `POST /v1/admin/reload` or `SIGHUP` — re-reads the config in place; a request beside it is checked by the old rules or the new ones, never by half of them (2.15.3) |
 | **Local-first** | Prefers on-device inference; remote APIs as fallback |
 
 ---
@@ -328,7 +328,7 @@ adding one, reload (`POST /v1/admin/reload`).
 ## Testing
 
 ```bash
-# Run tests (4554 assertions across 282 groups, and 74 for the client bundle)
+# Run tests (4570 assertions across 287 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

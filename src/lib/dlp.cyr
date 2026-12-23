@@ -27,13 +27,32 @@ enum DlpClass {
 }
 
 # Scanner state — configured from [dlp] in hoosh.cyml (off by default).
-var _dlp_enabled = 0;
-var _dlp_default_level = 0;
+#
+# 2.15.3: one record, made whole and then put in force by one store, since a request is scanned beside a reload: a scan
+# reads _dlp_rules once and is of the rules before it or of those after. Through 2.15.2 a reload emptied the list of
+# patterns and filled it again where it was. A request scanned meanwhile (/v1/embeddings and /v1/audio/speech, whose
+# scans hold no lock) was let by whatever only a custom pattern forbids, or read past the end of the shorter list, which
+# ends the thread: the client got no answer, and the gateway had a worker less until it was restarted.
+const DLP_R_ENABLED  = 0;
+const DLP_R_LEVEL    = 8;      # what text is when nothing in it is found
+const DLP_R_PATTERNS = 16;     # a vec of patterns (dlp_pattern_add), or 0
+const DLP_R_SIZE     = 24;
+var _dlp_rules = 0;            # 0: none yet, which is off
 
-fn dlp_configure(enabled, default_level) {
-    _dlp_enabled = enabled;
-    _dlp_default_level = default_level;
-    return 0;
+# `patterns` must not be added to after this.
+fn dlp_configure(enabled, default_level, patterns) {
+    var r = alloc(DLP_R_SIZE);
+    if (r == 0) { return 0; }
+    store64(r + DLP_R_ENABLED, enabled);
+    store64(r + DLP_R_LEVEL, default_level);
+    store64(r + DLP_R_PATTERNS, patterns);
+    atomic_store(&_dlp_rules, r);
+    return 1;
+}
+
+fn _dlp_rule(r, at) {
+    if (r == 0) { return 0; }
+    return load64(r + at);
 }
 
 # ── Custom patterns (2.5.10) ──
@@ -49,29 +68,22 @@ fn dlp_configure(enabled, default_level) {
 # operator-controlled patterns — a ReDoS surface on the request path. A literal
 # match is the capability that is safely portable here; documented as such.
 #
-# Entry: name(0) pattern(8) level(16) — 24 bytes.
-var _dlp_custom = 0;
-
-fn dlp_custom_clear() {
-    _dlp_custom = vec_new();
-    return 0;
-}
-
-fn dlp_custom_add(name, pattern, level) {
-    if (_dlp_custom == 0) { _dlp_custom = vec_new(); }
+# Entry: name(0) pattern(8) level(16) — 24 bytes, in a vec that dlp_configure is given once it is whole.
+fn dlp_pattern_add(patterns, name, pattern, level) {
     if (pattern == 0) { return 0; }
     if (strlen(pattern) == 0) { return 0; }
     var e = alloc(24);
     store64(e, name);
     store64(e + 8, pattern);
     store64(e + 16, level);
-    vec_push(_dlp_custom, e);
+    vec_push(patterns, e);
     return 1;
 }
 
 fn dlp_custom_count() {
-    if (_dlp_custom == 0) { return 0; }
-    return vec_len(_dlp_custom);
+    var v = _dlp_rule(_dlp_rules, DLP_R_PATTERNS);
+    if (v == 0) { return 0; }
+    return vec_len(v);
 }
 
 # Case-insensitive literal search. Returns the match offset, or -1.
@@ -96,13 +108,15 @@ fn _dlp_find_ci(t, len, pat) {
 }
 
 # Highest level among matching custom patterns; -1 when none match.
-fn dlp_custom_level(t, len) {
-    if (_dlp_custom == 0) { return 0 - 1; }
+fn dlp_custom_level(t, len) { return _dlp_custom_level(_dlp_rule(_dlp_rules, DLP_R_PATTERNS), t, len); }
+
+fn _dlp_custom_level(patterns, t, len) {
+    if (patterns == 0) { return 0 - 1; }
     var best = 0 - 1;
-    var n = vec_len(_dlp_custom);
+    var n = vec_len(patterns);
     var i = 0;
     while (i < n) {
-        var e = vec_get(_dlp_custom, i);
+        var e = vec_get(patterns, i);
         if (_dlp_find_ci(t, len, load64(e + 8)) >= 0) {
             if (load64(e + 16) > best) { best = load64(e + 16); }
         }
@@ -114,18 +128,20 @@ fn dlp_custom_level(t, len) {
 # Name of the first custom pattern that matched, or 0. For the audit trail —
 # "which rule fired" is the question an operator asks after a block.
 fn dlp_custom_hit_name(t, len) {
-    if (_dlp_custom == 0) { return 0; }
-    var n = vec_len(_dlp_custom);
+    var patterns = _dlp_rule(_dlp_rules, DLP_R_PATTERNS);
+    if (patterns == 0) { return 0; }
+    var n = vec_len(patterns);
     var i = 0;
     while (i < n) {
-        var e = vec_get(_dlp_custom, i);
+        var e = vec_get(patterns, i);
         if (_dlp_find_ci(t, len, load64(e + 8)) >= 0) { return load64(e); }
         i = i + 1;
     }
     return 0;
 }
 
-fn dlp_is_enabled() { return _dlp_enabled; }
+fn dlp_is_enabled() { return _dlp_rule(_dlp_rules, DLP_R_ENABLED); }
+fn dlp_default_level() { return _dlp_rule(_dlp_rules, DLP_R_LEVEL); }
 
 fn dlp_class_name(level) {
     if (level == CLASS_RESTRICTED) { return "restricted"; }
@@ -503,8 +519,11 @@ fn _dlp_utf8_put(buf, pos, cp) {
 # backslash outside a string is not valid JSON anyway, and decoding more can
 # only REVEAL a pattern, never hide one. Output is never longer than the input
 # (the shortest one is 6 bytes in and at most 3 out).
+#
+# 2.15.3: in the request arena. Through 2.15.2 it was on the heap, which nothing is given back to: with [dlp] on, every
+# request scanned left as many bytes there as its body had.
 fn dlp_json_decode(t, len, out_len) {
-    var buf = alloc(len + 1);
+    var buf = alloc_via(req_arena(), len + 1);
     if (buf == 0) { store64(out_len, 0); return 0; }
     var i = 0;
     var o = 0;
@@ -597,32 +616,41 @@ fn dlp_unsealed(t, len, out_len) {
 # The raw pass is kept because it is cheap and because a pattern could span
 # structural bytes that decoding does not change.
 #must_use
-fn dlp_scan_level_json(t, len) {
-    if (_dlp_enabled == 0) { return _dlp_default_level; }
-    if (len == 0) { return _dlp_default_level; }
+fn dlp_scan_level_json(t, len) { return _dlp_level_json(_dlp_rules, t, len); }
+
+# What a request's body is by the rules in force: public when scanning is off (2.15.3). The handlers ask once, of one
+# record: whether it is on and what the text is were two questions, with room for a reload between them.
+fn dlp_request_level(t, len) {
+    var r = _dlp_rules;
+    if (_dlp_rule(r, DLP_R_ENABLED) == 0) { return CLASS_PUBLIC; }
+    return _dlp_level_json(r, t, len);
+}
+
+fn _dlp_level_json(r, t, len) {
+    if (_dlp_rule(r, DLP_R_ENABLED) == 0 || len == 0) { return _dlp_rule(r, DLP_R_LEVEL); }
     var ul[8];
     t = dlp_unsealed(t, len, &ul);           # 2.14.1
     len = load64(&ul);
-    var raw = dlp_scan_level(t, len);
+    var raw = _dlp_level(r, t, len);
     if (raw >= CLASS_RESTRICTED) { return raw; }
-    var dl = alloc(8);
-    if (dl == 0) { return raw; }
-    store64(dl, 0);
-    var dec = dlp_json_decode(t, len, dl);
-    var dlen = load64(dl);
+    var dl[8];
+    store64(&dl, 0);
+    var dec = dlp_json_decode(t, len, &dl);
+    var dlen = load64(&dl);
     if (dec == 0 || dlen == 0) { return raw; }
     # Nothing was escaped — the decoded copy is byte-identical, so skip the
     # second scan entirely.
     if (dlen == len) { return raw; }
-    var decoded = dlp_scan_level(dec, dlen);
+    var decoded = _dlp_level(r, dec, dlen);
     if (decoded > raw) { return decoded; }
     return raw;
 }
 
-fn dlp_scan_level(t, len) {
-    if (_dlp_enabled == 0) { return _dlp_default_level; }
-    if (len == 0) { return _dlp_default_level; }
-    var level = _dlp_default_level;
+fn dlp_scan_level(t, len) { return _dlp_level(_dlp_rules, t, len); }
+
+fn _dlp_level(r, t, len) {
+    var level = _dlp_rule(r, DLP_R_LEVEL);
+    if (_dlp_rule(r, DLP_R_ENABLED) == 0 || len == 0) { return level; }
     var i = 0;
     while (i < len) {
         if (_dlp_bound_before(t, i) == 1) {
@@ -646,7 +674,7 @@ fn dlp_scan_level(t, len) {
     # 2.5.10: custom patterns are checked LAST but can raise the level to
     # anything, including restricted — a deployment that declares its own
     # identifier format sensitive gets the same enforcement as a built-in.
-    var custom = dlp_custom_level(t, len);
+    var custom = _dlp_custom_level(load64(r + DLP_R_PATTERNS), t, len);
     if (custom > level) { level = custom; }
     return level;
 }

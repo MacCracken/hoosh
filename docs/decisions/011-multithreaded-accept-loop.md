@@ -170,3 +170,28 @@ stdlib's channel now (`chan_recv`), whose receivers park on a futex. What the sh
 jobs pushed and not yet done, where it was two counts under the ring's lock.
 
 A serial target (the 2.10.1 addendum) ignores `workers`.
+
+## Update (2.15.3): a chat is read without the lock
+
+`_chat_prep` held `_chat_lock` from beginning to end. That was cheap while a body was at most 1 MiB. Since it may have 8 (2.13.2), one
+chat's text could hold every other chat, stream and token request for a second and more.
+
+**The lock is held for what is shared and changes, and never while a body is read or a provider is asked:** the cache and its semantic
+index, the token pools, the cost records, the audit chain, and a reload. `_chat_prep` takes it itself, for the cache's lookup and for the
+reservation, in which asking whether there is room and taking it are one step.
+
+What the rest reads of the gateway's own is read without a lock, beside a reload. So the rule for a reload is:
+
+**What a request can read is made whole and then put in force by one store.** A reader loads the pointer once and works with that. The
+router and the catalog were like that. Two were not, and requests outside the lock already read them:
+- **The bearer tokens.** An empty list was put in force and then filled, and an empty list lets every request in.
+- **The DLP patterns,** likewise, with the switch and the default level as words of their own. They are one record now
+  (`dlp_configure`), and a request asks one question of it (`dlp_request_level`).
+
+A single word that means something by itself (`[compression] enabled`, `max_body_bytes`) needs no record. A record that is replaced is
+not freed, since a request may still be reading it: a few hundred bytes for each reload.
+
+What a request changes outside the lock has its own way to be safe: the rate limiter a lock for each route, the round-robin turn an atomic
+add, what was learned of a model a compare-and-swap.
+
+The order in which a request is checked is the same, so a client with two faults is told of the same one first.
