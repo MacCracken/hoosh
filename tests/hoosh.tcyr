@@ -9291,7 +9291,9 @@ fn _t2150_otlp_protocol() {
     var doc = _otlp_batch_into(slot, _otlp_count);
     var o[16];
     assert_eq(_t_pb(doc, load64(slot + 16), 1, 0, &o), PB_WIRE_LEN, "protocol: the next batch has no JSON in it");
-    assert_eq(_t_count_n(doc, load64(slot + 16), "{"), 0, "protocol: ... at all");
+    # 2.15.2: a name that every span has in JSON. This looked for a '{', which an id or a time, any bytes at all, has in one
+    # run of eight.
+    assert_eq(_t_count_n(doc, load64(slot + 16), "\"spanId\""), 0, "protocol: ... at all");
     otlp_set_protocol("http/json");
     span_begin(sp);
     span_end(sp, "c", SPAN_SERVER, 1, 0);

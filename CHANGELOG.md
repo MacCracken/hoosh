@@ -51,6 +51,8 @@ of this release, and only the version differs. Two things to know when running i
   What is left is the libraries' own, ai-hwaccel's and svara's.
 - **More than 64 async batches could stay in the registry** after a burst, since a submit dropped one that had ended at most. It drops
   as many as it takes.
+- **A unit test failed in one run of eight,** since 2.15.0. It looked for a `{` in a protobuf batch, whose ids and times are any bytes at
+  all. It looks for a name that only JSON has now; the suite then ran 209 times without a failure. No code of hoosh's was wrong.
 
 ### Changed
 
