@@ -149,7 +149,11 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     var has_system = 0;
     var i = 0;
     while (i < msg_len - 8) {
-        if (_msg_role_is(msg_ptr, msg_len, i, "system", 6) == 1) {
+        # 2.15.4: from one "role" to the next, where every byte was asked about
+        var at = _cmp_substr(msg_ptr + i, msg_len - i, "\"role\"", 6);
+        if (at < 0) { break; }
+        i = i + at;
+        if (i < msg_len - 8 && _msg_role_is(msg_ptr, msg_len, i, "system", 6) == 1) {
             # Walk backwards to find the { for this message
             var j = i;
             while (j > 0) {
@@ -165,14 +169,7 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
                     if (depth == 0) { sys_end = j + 1; break; }
                     depth = depth - 1;
                 }
-                if (load8(msg_ptr + j) == 34) {
-                    j = j + 1;
-                    while (j < msg_len) {
-                        if (load8(msg_ptr + j) == 34) { break; }
-                        if (load8(msg_ptr + j) == 92) { j = j + 1; }
-                        j = j + 1;
-                    }
-                }
+                if (load8(msg_ptr + j) == 34) { j = _json_quote_at(msg_ptr, msg_len, j); }
                 j = j + 1;
             }
             has_system = 1;
@@ -205,27 +202,20 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     # `"role"` with no notion of nesting or string context, so it counted
     # `{"role":...}` objects NESTED inside a message (a structured `content`
     # array, a tool schema) as top-level messages. handlers.cyr guards the
-    # request with MAX_MESSAGES using _json_array_count, which counts only
-    # depth-1 elements — so the two disagreed, and one valid message could
+    # request with MAX_MESSAGES by req_index's count (reqparse.cyr), which is of
+    # depth-1 elements only — so the two disagreed, and one valid message could
     # drive msg_count into the thousands while passing the cap. The table was
     # a fixed alloc(1024) (128 slots) written without a bound check, so that
     # overflowed the heap; slots past the end were then read back after
     # str_builder_new() had reallocated over them.
     #
     # Counting only `{` at depth 1, and skipping string contents (honouring
-    # backslash escapes), makes this agree with _json_array_count exactly.
+    # backslash escapes), makes this agree with that count exactly.
     var depth = 0;
-    var in_str = 0;
     i = 0;
     while (i < msg_len) {
         var c = load8(msg_ptr + i);
-        if (in_str == 1) {
-            if (c == 92) { i = i + 2; continue; }
-            if (c == 34) { in_str = 0; }
-            i = i + 1;
-            continue;
-        }
-        if (c == 34) { in_str = 1; i = i + 1; continue; }
+        if (c == 34) { i = _json_quote_at(msg_ptr, msg_len, i) + 1; continue; }
         if (c == 91) { depth = depth + 1; i = i + 1; continue; }
         if (c == 93) { depth = depth - 1; i = i + 1; continue; }
         if (c == 125) { depth = depth - 1; i = i + 1; continue; }
@@ -323,14 +313,7 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
                 depth = depth - 1;
                 if (depth == 0) { end = j + 1; break; }
             }
-            if (load8(msg_ptr + j) == 34) {
-                j = j + 1;
-                while (j < msg_len) {
-                    if (load8(msg_ptr + j) == 34) { break; }
-                    if (load8(msg_ptr + j) == 92) { j = j + 1; }
-                    j = j + 1;
-                }
-            }
+            if (load8(msg_ptr + j) == 34) { j = _json_quote_at(msg_ptr, msg_len, j); }
             j = j + 1;
         }
         if (first == 0) { str_builder_add_cstr(sb, ","); }

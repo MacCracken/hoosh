@@ -457,7 +457,7 @@ fn _dlp_has_email(t, len) {
 # nothing matches. Restricted matches short-circuit (nothing outranks them).
 # ── JSON-escape-aware scanning (2.6.9) ─────────────────────
 #
-# dlp_scan_level was handed the UNDECODED request body while _extract_messages
+# dlp_scan_level was handed the UNDECODED request body while the chat path
 # forwards that same undecoded span to the provider, which then decodes it — so
 # hoosh scanned one string and shipped a different one. Every built-in pattern
 # was defeated by writing the payload with JSON escapes:

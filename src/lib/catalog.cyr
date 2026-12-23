@@ -1364,16 +1364,15 @@ fn catalog_add_openai_extras(sb, word, reasoning_ok, include_usage) {
 # ── what the client asked for: reasoning_effort and stream_options ──
 #
 # Both live here rather than in handlers.cyr so the test binary runs the real scanners (the 2.5.0 effort parser
-# was a mirror in tests/hoosh.tcyr). Raw scans of the TOP-LEVEL keys (_top_key_value, jsonlite.cyr), because
-# clients put these after the nested `messages` array, which the flat json_parse cannot reach.
+# was a mirror in tests/hoosh.tcyr). `j` is where the key's value is in the body, or -1 (2.15.4: req_index finds all of
+# them in one pass; each was a pass of its own).
 
 # The client's reasoning_effort as a level: none -> 0, minimal / low -> 1, medium -> 2, high -> 3, xhigh -> 4,
 # max -> 5; absent or unknown -> 0 (no thinking), as before. *word receives the recognised word itself (a
 # static cstr) or 0, so an OpenAI-compatible reasoning model gets exactly what the client sent — "minimal" and
 # "none" are OpenAI words that mean nothing to Anthropic.
-fn catalog_req_effort(body, len, word) {
+fn catalog_req_effort(body, len, j, word) {
     store64(word, 0);
-    var j = _top_key_value(body, len, "\"reasoning_effort\"", 18);
     if (j < 0) { return 0; }
     if (j >= len || load8(body + j) != 34) { return 0; }
     var p = body + j + 1;
@@ -1389,8 +1388,7 @@ fn catalog_req_effort(body, len, word) {
 }
 
 # 1 when the request carries stream_options.include_usage = true — the client wants the final usage chunk.
-fn catalog_req_include_usage(body, len) {
-    var j = _top_key_value(body, len, "\"stream_options\"", 16);
+fn catalog_req_include_usage(body, len, j) {
     if (j < 0) { return 0; }
     if (j >= len || load8(body + j) != 123) { return 0; }
     var e = _json_obj_end(body, len, j);
@@ -1404,8 +1402,7 @@ fn catalog_req_include_usage(body, len) {
 # "1h" for the longer life. That is Anthropic's own field for it, and the one OpenRouter takes on this endpoint. Any
 # other value asks for nothing. A cache write costs more than plain input, so nothing is cached for a client that did
 # not ask.
-fn catalog_req_cache(body, len) {
-    var j = _top_key_value(body, len, "\"cache_control\"", 15);
+fn catalog_req_cache(body, len, j) {
     if (j < 0 || j >= len) { return GEN_CACHE_OFF; }
     if (load8(body + j) != 123) { return GEN_CACHE_OFF; }
     var e = _json_obj_end(body, len, j);

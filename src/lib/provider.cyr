@@ -1757,7 +1757,7 @@ fn _ollama_tool_calls(rb, rbl, seq) {
 
 # Extract the raw "tool_calls":[...] array from an OpenAI-compatible response,
 # as a NUL-terminated cstr, or 0 if absent. Balanced-bracket scan with string
-# handling (mirrors _extract_messages).
+# handling.
 fn _extract_openai_tool_calls(rb, rbl) {
     var i = 0;
     while (i + 13 < rbl) {

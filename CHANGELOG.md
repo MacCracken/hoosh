@@ -5,6 +5,48 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.4] — 2026-12-23
+
+**A long chat reaches its provider in a fifth to a third of the time it took.** Nothing else changes: no setting, no endpoint and no
+answer.
+
+**4616 assertions** in 291 groups, and 74 more for the client. All gates are clean: fmt, lint, vet, deny, coverage
+(726/1332, 54%), the security scan, six fuzz targets, the shutdown smoke test and the wire smoke test (1533 checks, as in
+2.15.3). The x86_64, aarch64 and AGNOS builds compile. 12,000 random chats, some of them broken JSON, were sent to 2.15.3 and to this
+release under four configurations: each answer is the same, and so is each byte that the 6,885 which went on to a provider sent there.
+The new tests were tried on 22 deliberate faults, and each was caught.
+
+The aarch64 and AGNOS builds were not run, and the providers were stand-ins.
+
+### Changed
+
+- **A chat's settings are found in one pass over its body** (`req_index`, `src/lib/reqparse.cyr`). `temperature`, `max_tokens`, `tools`,
+  `stream` and the others were each looked for from the beginning of the body, and so were the messages and their number. For a chat of
+  7 MB, from its first byte sent until the provider hears of it:
+
+  | | 2.15.3 | 2.15.4 |
+  |---|---:|---:|
+  | long messages | 155 to 162 ms | 39 to 41 ms |
+  | the same, with `[compression]` on | 257 to 264 ms | 54 to 55 ms |
+  | an agent's history, with many tool calls | 206 to 209 ms | 63 to 64 ms |
+  | the same, with `[compression]` on | 311 to 315 ms | 106 ms |
+
+  The processor is busy for as long, so a gateway with many such chats has that much more room.
+- **Text inside a string is passed over eight bytes at a time** (`_json_quote_at`, `src/lib/jsonlite.cyr`), by compaction, the cache key,
+  the images and each provider's converter too.
+- **`[compression]` copies the words it keeps whole,** where it added its output a byte at a time.
+- **`messages` and `tools` end where their brackets close, counting `{}` as well as `[]`.** This can differ from 2.15.3 only in a body
+  that is not valid JSON.
+
+### Fixed
+
+- **The `inference_request` fuzz target runs hoosh's own code.** It had tested copies of readers that 2.6.9 replaced. It now checks the
+  real ones against plain versions that read a byte at a time.
+
+### Benchmarks
+
+**TODO:** 73 rows, three of them new (`req_index_short`, `req_index_1mb`, `compress_ws_1mb`); to be recorded on a quiet machine.
+
 ## [2.15.3] — 2026-12-23
 
 **Two gaps that a config reload opened are closed, and a chat no longer waits while another's text is read.** If you set `[[auth]]`

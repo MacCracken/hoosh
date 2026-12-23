@@ -38,7 +38,7 @@ cyrius bench tests/hoosh.bcyr
 
 ## What's benched
 
-54 CPU microbenchmarks over the per-request hot paths, each calling the gateway's own
+73 CPU microbenchmarks over the per-request hot paths, each calling the gateway's own
 function (no live backend — inference latency is backend-bound and not meaningful to
 micro-measure here). The clock-reading rows run on the production coarse clock, which
 the bench sets as the gateway's ticker would:
@@ -70,6 +70,8 @@ the bench sets as the gateway's ticker would:
   each released by the next job's start; `sse_chunk_send`, one streamed token from the reused chunk buffer to
   `/dev/null`; `event_completed_ring`, a completion's event built on the stack and copied into its recycled ring slot.
   Since 2.10.3 `event_publish_ring` includes that copy (it stored a pointer before), so it reads ~55 ns higher
+- **Reading a long chat** (2.15.4) — `req_index_short` and `req_index_1mb`, where every setting, the messages and the tools are,
+  found in one pass over a short body and over one with 1 MB of text; `compress_ws_1mb`, that text with its whitespace collapsed
 - **What a request keeps** (2.11.2) is not a bench row: the suite asserts it (`alloc_used()` deltas of 0 for each path and
   keeper), and `scripts/memory-growth.py` measures it on a real gateway against a `-D HOOSH_ALLOC_PROBE` build
   (`--cache-max`, `--hits`, `--audit`, `--otlp`, `--provider`). `cache_insert` times a replace of one key, which since

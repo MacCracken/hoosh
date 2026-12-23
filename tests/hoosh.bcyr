@@ -1320,6 +1320,55 @@ fn main() {
     bench_report(b);
     sys_close(sp_dn);
 
+    # 2.15.4: a chat's settings found in one pass (reqparse.cyr), for a short one and for a megabyte of text with the
+    # settings after it, and that text with its whitespace collapsed (compression.cyr).
+    var rx[RX_SIZE];
+    var rx_tail = "\"}],\"model\":\"gpt-4o\",\"temperature\":0.7,\"max_tokens\":300,\"stream\":true}";
+    var rx_sb = str_builder_new();
+    str_builder_add_cstr(rx_sb, "{\"messages\":[{\"role\":\"system\",\"content\":\"You are terse.\"},{\"role\":\"user\",\"content\":\"Explain borrowing in Rust.");
+    str_builder_add_cstr(rx_sb, rx_tail);
+    var rx_short = _b_s(sb_cstr(rx_sb));
+    b = bench_new("req_index_short");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100000) {
+        req_index(rx_short, sb_len(rx_sb), &rx);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100000);
+    bench_report(b);
+
+    rx_sb = str_builder_new();
+    str_builder_add_cstr(rx_sb, "{\"messages\":[{\"role\":\"user\",\"content\":\"");
+    i = 0;
+    while (i < 13107) {
+        str_builder_add_cstr(rx_sb, "The quick brown fox jumps over the lazy dog, and then runs home again to sleep.\\n");
+        i = i + 1;
+    }
+    str_builder_add_cstr(rx_sb, rx_tail);
+    var rx_long = _b_s(sb_cstr(rx_sb));
+    b = bench_new("req_index_1mb");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 200) {
+        req_index(rx_long, sb_len(rx_sb), &rx);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 200);
+    bench_report(b);
+
+    b = bench_new("compress_ws_1mb");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 100) {
+        req_arena_begin();
+        compress_ws_json_a(ra, load64(&rx + RX_MSGS), load64(&rx + RX_MSGS + 8));
+        i = i + 1;
+    }
+    bench_batch_stop(b, 100);
+    bench_report(b);
+    req_arena_begin();
+
     println("");
     println("done");
     return 0;

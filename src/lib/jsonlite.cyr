@@ -77,20 +77,7 @@ fn _json_str_span(body, len, key, keylen, out) {
     if (p >= len) { return 0; }
     if (load8(body + p) != 34) { return 0; }
     var start = p + 1;
-    var j = start;
-    # Forward scan: on a backslash, skip the next byte unconditionally. The
-    # previous test — "is the byte before this quote a backslash?" — is wrong
-    # when that backslash is itself escaped, so a value ending in `\\` (a
-    # Windows path, LaTeX, a regex — ordinary model output) read its real
-    # closing quote as escaped and ran past it, splicing structural JSON into
-    # the text handed to the client.
-    while (j < len) {
-        if (load8(body + j) == 34) { break; }
-        if (load8(body + j) == 92) { j = j + 1; }
-        j = j + 1;
-    }
-    # A trailing backslash can step j past len; the value ends at the body's end.
-    if (j > len) { j = len; }
+    var j = _json_quote_at(body, len, p);
     store64(out, body + start);
     store64(out + 8, j - start);
     return 1;
@@ -194,13 +181,8 @@ fn _json_obj_str_field_in(p, len, key, keylen, out) {
                     }
                     if (j >= len) { return 0; }
                     if (load8(p + j) != 34) { return 0; }
-                    j = j + 1;
-                    var vs = j;
-                    while (j < len) {
-                        if (load8(p + j) == 34) { break; }
-                        if (load8(p + j) == 92) { j = j + 1; }
-                        j = j + 1;
-                    }
+                    var vs = j + 1;
+                    j = _json_quote_at(p, len, j);
                     store64(out, p + vs);
                     store64(out + 8, j - vs);
                     return out;
@@ -220,14 +202,7 @@ fn _json_obj_end(p, len, start) {
     while (i < len) {
         var ch = load8(p + i);
         if (ch == 34) {
-            i = i + 1;
-            # Forward scan (see _json_extract_str): a backslash consumes the
-            # next byte, so an escaped backslash cannot hide the terminator.
-            while (i < len) {
-                if (load8(p + i) == 34) { break; }
-                if (load8(p + i) == 92) { i = i + 1; }
-                i = i + 1;
-            }
+            i = _json_quote_at(p, len, i);
         } else {
             if (ch == 123) { depth = depth + 1; }
             if (ch == 91) { depth = depth + 1; }
@@ -250,7 +225,7 @@ fn _json_obj_end(p, len, start) {
 # ordinary property names — shadowed the caller's real value whenever it
 # appeared first. A tools array precedes the trailing parameters in every
 # OpenAI client that sends one. A nested `"messages"` was worse: the validator
-# saw one, so the request passed, and _extract_messages then took the NESTED
+# saw one, so the request passed, and the forwarding then took the NESTED
 # span, forwarding a schema fragment as the conversation.
 #
 # `key` includes its quotes but not the colon, e.g. "\"max_tokens\"".
@@ -280,13 +255,7 @@ fn _top_key_value(body, len, key, keylen) {
                 }
             }
             # Not a key we want (or a string VALUE): skip the whole string.
-            i = i + 1;
-            while (i < len) {
-                if (load8(body + i) == 34) { break; }
-                if (load8(body + i) == 92) { i = i + 1; }
-                i = i + 1;
-            }
-            i = i + 1;
+            i = _json_quote_at(body, len, i) + 1;
         }
         else {
             if (c == 123 || c == 91) { depth = depth + 1; }
@@ -299,20 +268,12 @@ fn _top_key_value(body, len, key, keylen) {
 
 # Index just past the close matching the `{`/`[` at `start` (string-aware).
 fn _json_span_end(p, len, start) {
-    var close_open = load8(p + start);
     var depth = 0;
     var i = start;
     while (i < len) {
         var ch = load8(p + i);
         if (ch == 34) {
-            i = i + 1;
-            # Forward scan (see _json_extract_str): a backslash consumes the
-            # next byte, so an escaped backslash cannot hide the terminator.
-            while (i < len) {
-                if (load8(p + i) == 34) { break; }
-                if (load8(p + i) == 92) { i = i + 1; }
-                i = i + 1;
-            }
+            i = _json_quote_at(p, len, i);
         } else {
             if (ch == 123 || ch == 91) { depth = depth + 1; }
             if (ch == 125 || ch == 93) {
@@ -340,14 +301,40 @@ fn _json_ws(p, len, i) {
     return i;
 }
 
-# The index of the closing quote of the string that opens at p[i], or len when it never closes.
+# The index of the closing quote of the string that opens at p[i], or len when it never closes. Every reader here skips
+# a string through it (2.15.4; each had a loop of its own).
+#
+# A backslash takes the next byte with it, whatever that is. To ask instead whether the byte before a quote is a
+# backslash is wrong when that one is escaped itself: a value that ends in `\\` (a Windows path, LaTeX, a regex) then
+# runs past its end, and structural JSON is read as its text.
+#
+# 2.15.4: the first bytes one at a time, since most strings are short, and then eight at once while none of them is a
+# quote or a backslash. A byte equal to the one looked for is zero in w ^ (that byte in each place), and the usual test
+# for a zero byte flags it. A flag above a true one may be false, so only the lowest is read. A chat is nearly all text,
+# and every pass over it took 1.2 ns a byte. x86_64 and aarch64 take the unaligned load (mem_copy_words).
 fn _json_quote_at(p, len, i) {
     i = i + 1;
+    var near = i + 12;
     while (i < len) {
         var c = load8(p + i);
         if (c == 34) { return i; }
         if (c == 92) { i = i + 1; }
         i = i + 1;
+        if (i < near) { continue; }
+        var lo = 0x0101010101010101;
+        var hi = 0x8080808080808080;
+        while (i + 8 <= len) {
+            var w = load64(p + i);
+            var q = w ^ 0x2222222222222222;
+            var b = w ^ 0x5C5C5C5C5C5C5C5C;
+            var z = (((q - lo) & ~q) | ((b - lo) & ~b)) & hi;
+            if (z != 0) {
+                # the lowest flag is bit 8k + 7; the multiply puts k in the top byte (the stdlib's strlen)
+                i = i + ((((z & (0 - z)) >> 7) * 0x0001020304050607) >> 56);
+                break;
+            }
+            i = i + 8;
+        }
     }
     return len;
 }
@@ -411,12 +398,7 @@ fn _json_raw_value(body, len, key, keylen, out) {
     if (c == 91 || c == 123) {
         e = _json_span_end(body, len, s);
     } elif (c == 34) {
-        var i = s + 1;
-        while (i < len) {
-            if (load8(body + i) == 34) { break; }
-            if (load8(body + i) == 92) { i = i + 1; }
-            i = i + 1;
-        }
+        var i = _json_quote_at(body, len, s);
         if (i < len) { e = i + 1; }
     }
     if (e <= s || e > len) { return 0; }
@@ -425,10 +407,9 @@ fn _json_raw_value(body, len, key, keylen, out) {
     return 1;
 }
 
-# The request's own value of `key` (in its quotes, as _top_key_value has it), a string or an object, as a span of its
-# raw JSON. Returns 1, or 0 when it has none, or it is something else (2.13.2).
-fn _json_top_value(body, len, key, keylen, out) {
-    var v = _top_key_value(body, len, key, keylen);
+# The value at body[v], a string or an object, as a span of its raw JSON. Returns 1, or 0 when v is -1 (the request has
+# no such key) or it is something else (2.13.2; 2.15.4: from where the value is, which the caller has by then).
+fn _json_span_at(body, len, v, out) {
     if (v < 0 || v >= len) { return 0; }
     if (load8(body + v) != 34 && load8(body + v) != 123) { return 0; }
     var e = _json_value_end(body, len, v);

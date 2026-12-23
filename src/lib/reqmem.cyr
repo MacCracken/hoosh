@@ -101,11 +101,11 @@ fn sb_cstr(sb) {
 # The builder's length (sb_cstr leaves it unchanged).
 fn sb_len(sb) { return load64(sb + 8); }
 
-# Append p[0..n) up to its first NUL, with no copy of its own.
+# Append p[0..n) up to its first NUL, with no copy of its own. 2.15.4: the NUL is looked for a word at a time.
 fn sb_add_bytes(sb, p, n) {
-    var k = 0;
-    while (k < n && load8(p + k) != 0) { k = k + 1; }
-    if (k == 0) { return 0; }
+    var k = memchr(p, 0, n);
+    if (k < 0) { k = n; }
+    if (k <= 0) { return 0; }
     var s[16];
     store64(&s, p);
     store64(&s + 8, k);

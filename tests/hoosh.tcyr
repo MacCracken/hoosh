@@ -191,15 +191,33 @@ fn _vec2(x, y) {
     return v;
 }
 
+# Where the value of `key` (RK_*) is in a request's body, or -1, as the chat handler has it (2.15.4).
+fn _t_req_at(body, key) {
+    var x[RX_SIZE];
+    req_index(body, strlen(body), &x);
+    return req_at(&x, key);
+}
+
+fn _t_effort(body) {
+    var w[8];
+    return catalog_req_effort(body, strlen(body), _t_req_at(body, RK_EFFORT), &w);
+}
+
+# The messages in a request with this array of them.
+fn _t_msgs_in(list) {
+    var body = _t_cat(_t_cat("{\"messages\":", list), "}");
+    var x[RX_SIZE];
+    req_index(body, strlen(body), &x);
+    return load64(&x + RX_COUNT);
+}
+
 # Extract tools from a cstr body literal, return the span as a cstr (or 0).
 fn _etools(s) {
-    var n = strlen(s);
-    var b = alloc(n + 1);
-    memcpy(b, s, n);
-    var r = _extract_tools(b, n);
-    if (r == 0) { return 0; }
-    var p = load64(r);
-    var l = load64(r + 8);
+    var x[RX_SIZE];
+    req_index(s, strlen(s), &x);
+    var p = load64(&x + RX_TOOLS);
+    if (p == 0) { return 0; }
+    var l = load64(&x + RX_TOOLS + 8);
     var o = alloc(l + 1);
     memcpy(o, p, l);
     store8(o + l, 0);
@@ -889,26 +907,26 @@ fn _t280_catalog_request_options() {
     test_group("catalog_request_options");
     var w = alloc(8);
     var rq1 = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"reasoning_effort xhigh\"}],\"reasoning_effort\":\"xhigh\"}";
-    assert_eq(catalog_req_effort(rq1, strlen(rq1), w), 4, "effort: xhigh -> 4 (2.7.1: 0, thinking silently off)");
+    assert_eq(catalog_req_effort(rq1, strlen(rq1), _t_req_at(rq1, RK_EFFORT), w), 4, "effort: xhigh -> 4 (2.7.1: 0, thinking silently off)");
     assert_streq(load64(w), "xhigh", "effort: the word is kept");
     var rq2 = "{\"reasoning_effort\":\"max\"}";
-    assert_eq(catalog_req_effort(rq2, strlen(rq2), w), 5, "effort: max -> 5");
+    assert_eq(catalog_req_effort(rq2, strlen(rq2), _t_req_at(rq2, RK_EFFORT), w), 5, "effort: max -> 5");
     var rq3 = "{\"reasoning_effort\":\"minimal\"}";
-    assert_eq(catalog_req_effort(rq3, strlen(rq3), w), 1, "effort: minimal -> low for Anthropic");
+    assert_eq(catalog_req_effort(rq3, strlen(rq3), _t_req_at(rq3, RK_EFFORT), w), 1, "effort: minimal -> low for Anthropic");
     assert_streq(load64(w), "minimal", "effort: ...but OpenAI gets 'minimal' itself");
     var rq4 = "{\"reasoning_effort\":\"none\"}";
-    assert_eq(catalog_req_effort(rq4, strlen(rq4), w), 0, "effort: none -> no thinking");
+    assert_eq(catalog_req_effort(rq4, strlen(rq4), _t_req_at(rq4, RK_EFFORT), w), 0, "effort: none -> no thinking");
     assert_streq(load64(w), "none", "effort: ...and 'none' is still forwardable");
     var rq5 = "{\"reasoning_effort\":\"maximum\"}";
-    assert_eq(catalog_req_effort(rq5, strlen(rq5), w), 0, "effort: an unknown word -> 0");
+    assert_eq(catalog_req_effort(rq5, strlen(rq5), _t_req_at(rq5, RK_EFFORT), w), 0, "effort: an unknown word -> 0");
     assert_eq(load64(w), 0, "effort: ...with no word");
     var rq6 = "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[]}";
-    assert_eq(catalog_req_include_usage(rq6, strlen(rq6)), 1, "usage: include_usage true");
+    assert_eq(catalog_req_include_usage(rq6, strlen(rq6), _t_req_at(rq6, RK_STREAM_OPTIONS)), 1, "usage: include_usage true");
     var rq7 = "{\"stream\":true,\"messages\":[],\"stream_options\": {\"include_usage\": false}}";
-    assert_eq(catalog_req_include_usage(rq7, strlen(rq7)), 0, "usage: include_usage false");
+    assert_eq(catalog_req_include_usage(rq7, strlen(rq7), _t_req_at(rq7, RK_STREAM_OPTIONS)), 0, "usage: include_usage false");
     var rq8 = "{\"messages\":[{\"role\":\"user\",\"content\":\"{\\\"stream_options\\\":{\\\"include_usage\\\":true}}\"}]}";
-    assert_eq(catalog_req_include_usage(rq8, strlen(rq8)), 0, "usage: the words inside a message are not the option");
-    assert_eq(catalog_req_include_usage("{}", 2), 0, "usage: absent");
+    assert_eq(catalog_req_include_usage(rq8, strlen(rq8), _t_req_at(rq8, RK_STREAM_OPTIONS)), 0, "usage: the words inside a message are not the option");
+    assert_eq(catalog_req_include_usage("{}", 2, _t_req_at("{}", RK_STREAM_OPTIONS)), 0, "usage: absent");
 
     return 0;
 }
@@ -4107,16 +4125,12 @@ fn _t2112_request_paths() {
     # prep's spans and the compaction, compression and pruning of the messages: in the arena, the same bytes.
     var body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a  b\"}],\"tools\":[{\"type\":\"function\"}]}";
     var bl = strlen(body);
-    req_arena_begin();
-    _extract_messages_a(req_arena(), body, bl);
-    _extract_tools_a(req_arena(), body, bl);
-    req_arena_begin();
+    var bx[RX_SIZE];
     u0 = alloc_used();
-    var ms = _extract_messages_a(req_arena(), body, bl);
-    var ts = _extract_tools_a(req_arena(), body, bl);
+    req_index(body, bl, &bx);
     assert_eq(alloc_used() - u0, 0, "prep: the message and tool spans take nothing from the heap");
-    assert_eq(load64(ms + 8), strlen("[{\"role\":\"user\",\"content\":\"a  b\"}]"), "prep: the messages span");
-    assert_eq(load8(load64(ts)), 91, "prep: the tools span");
+    assert_eq(load64(&bx + RX_MSGS + 8), strlen("[{\"role\":\"user\",\"content\":\"a  b\"}]"), "prep: the messages span");
+    assert_eq(load8(load64(&bx + RX_TOOLS)), 91, "prep: the tools span");
     var conv = alloc(4096);
     var cp = conv;
     var ci = 0;
@@ -5617,7 +5631,7 @@ fn _t2125_refusals() {
 
 # ── 2.13.0: the provider's prompt cache ──
 
-fn _t2130_req(body) { return catalog_req_cache(body, strlen(body)); }
+fn _t2130_req(body) { return catalog_req_cache(body, strlen(body), _t_req_at(body, RK_CACHE_CONTROL)); }
 
 fn _t2130_asked() {
     test_group("prompt cache: only for a client that asks (2.13.0)");
@@ -7077,10 +7091,10 @@ fn _t2132_tool_choice() {
     assert_eq(_t_has(b, strlen(b), "\"tools\":[") * 2 + (_t_find(b, "tool_choice") < 0), 3, "ollama: has no such field");
     var req = "{\"messages\":[{\"tool_choice\":\"none\"}],\"tool_choice\" : {\"type\":\"function\",\"function\":{\"name\":\"f\"}} }";
     var s[16];
-    assert_eq(_json_top_value(req, strlen(req), "\"tool_choice\"", 13, &s), 1, "request: its own");
+    assert_eq(_json_span_at(req, strlen(req), _t_req_at(req, RK_TOOL_CHOICE), &s), 1, "request: its own");
     assert_eq(_span_is(&s, one), 1, "request: and not a message's");
     req = "{\"tool_choice\":null}";
-    assert_eq(_json_top_value(req, strlen(req), "\"tool_choice\"", 13, &s), 0, "request: null is none");
+    assert_eq(_json_span_at(req, strlen(req), _t_req_at(req, RK_TOOL_CHOICE), &s), 0, "request: null is none");
     return 0;
 }
 
@@ -7942,7 +7956,7 @@ fn _t2140_tag(es, id, think, effort) {
 fn _t2140_gen(word) {
     var b = _t_cat(_t_cat("{\"reasoning_effort\":\"", word), "\"}");
     var w[8];
-    var level = catalog_req_effort(b, strlen(b), &w);
+    var level = catalog_req_effort(b, strlen(b), _t_req_at(b, RK_EFFORT), &w);
     var g = genopts_new(level, 100, GEN_UNSET, GEN_UNSET);
     gen_set_effort_name(g, load64(&w));
     return g;
@@ -9486,6 +9500,223 @@ fn _t2150_retry_spans() {
 
 # ── 2.15.0 ends ──
 
+# ── 2.15.4: a long text is read once, and a word at a time ──
+
+# The rule itself, a byte at a time: what _json_quote_at must say whatever the word it reads.
+fn _t2154_quote(p, len, i) {
+    i = i + 1;
+    while (i < len) {
+        if (load8(p + i) == 34) { return i; }
+        if (load8(p + i) == 92) { i = i + 1; }
+        i = i + 1;
+    }
+    return len;
+}
+
+# The same for a string's text with its whitespace collapsed: d is written, its length returned.
+fn _t2154_collapse(d, s, n) {
+    var o = 0;
+    var gap = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(s + i);
+        var two = c == 92 && i + 1 < n;
+        var ws = c == 32 || c == 9 || c == 10 || c == 13;
+        if (two == 1) {
+            var nx = load8(s + i + 1);
+            if (nx == 110 || nx == 116 || nx == 114) { ws = 1; }
+        }
+        if (ws == 1) { gap = 1; }
+        else {
+            if (gap == 1 && o > 0) { store8(d + o, 32); o = o + 1; }
+            gap = 0;
+            store8(d + o, c);
+            o = o + 1;
+            if (two == 1) { store8(d + o, load8(s + i + 1)); o = o + 1; }
+        }
+        i = i + 1 + two;
+    }
+    return o;
+}
+
+var _t2154_seed = 88172645463325252;
+fn _t2154_rnd(n) {
+    _t2154_seed = _t2154_seed ^ (_t2154_seed << 13);
+    _t2154_seed = _t2154_seed ^ (_t2154_seed >> 7);
+    _t2154_seed = _t2154_seed ^ (_t2154_seed << 17);
+    return (_t2154_seed >> 1) % n;
+}
+
+# n bytes of text at p, one in `rare` of them from `odd`: the bytes that end a run, and their neighbours, which a test of
+# a whole word may take for them.
+fn _t2154_fill(p, n, odd, rare) {
+    var on = strlen(odd);
+    var i = 0;
+    while (i < n) {
+        store8(p + i, 97 + _t2154_rnd(26));
+        if (_t2154_rnd(rare) == 0) { store8(p + i, load8(odd + _t2154_rnd(on))); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _t2154_quote_at() {
+    test_group("a string's end, a word at a time (2.15.4)");
+    var buf[128];
+    var wrong = 0;
+    # one quote, at each distance from each alignment, with a second one past the end that must not be seen
+    var s = 0;
+    while (s < 8) {
+        var n = 0;
+        while (n < 48) {
+            memset(&buf, 97, 128);
+            store8(&buf + s, 34);
+            store8(&buf + s + 1 + n, 34);
+            if (_json_quote_at(&buf, 128, s) != s + 1 + n) { wrong = wrong + 1; }
+            if (_json_quote_at(&buf, s + 1 + n, s) != s + 1 + n) { wrong = wrong + 1; }       # len: it never closes
+            store8(&buf + s + n, 92);                      # and an escaped one, the next of which closes it
+            store8(&buf + s + 9 + n, 34);
+            if (n > 0 && _json_quote_at(&buf, 128, s) != s + 9 + n) { wrong = wrong + 1; }
+            n = n + 1;
+        }
+        s = s + 1;
+    }
+    assert_eq(wrong, 0, "quote: found at every distance from every alignment, and never past the end");
+    # a quote's and a backslash's neighbours, and either with its top bit set
+    var odd = "\"\"\\\\#!][\xA2\xDC\xA3\xDD\x01 ";
+    var i = 0;
+    while (i < 20000) {
+        var len = _t2154_rnd(120);
+        _t2154_fill(&buf, 128, odd, 2 + _t2154_rnd(40));
+        s = _t2154_rnd(9);
+        if (_json_quote_at(&buf, len, s) != _t2154_quote(&buf, len, s)) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "quote: the same answer as a byte at a time, for 20,000 texts");
+    return 0;
+}
+
+fn _t2154_index() {
+    test_group("a chat's settings in one pass (2.15.4)");
+    var x[RX_SIZE];
+    var b = "{\"messages\":[{\"role\":\"user\",\"content\":\"\\\"stream\\\":true ]}\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\"}]}], \"stream\" : true,\"temperature\":1,\"top_p\":2,\"max_completion_tokens\":3,\"max_tokens\":4,\"reasoning_effort\":\"low\",\"stream_options\":{\"a\":5},\"cache_control\":6,\"tool_choice\":7,\"tools\":[{\"properties\":{\"stream\":8,\"messages\":[{}]}}],\"model\":\"m\"}";
+    var len = strlen(b);
+    req_index(b, len, &x);
+    var want = "[t1234\"{6[7";                      # the first byte of each value, in ReqKey's order
+    var k = 0;
+    while (k < RK_N) {
+        assert_eq(load8(b + req_at(&x, k)), load8(want + k), "index: where each value begins");
+        k = k + 1;
+    }
+    assert_eq(_req_is_stream(b, len, req_at(&x, RK_STREAM)), 1, "index: a stream");
+    assert_eq(load64(&x + RX_MSGS), b + 12, "index: the messages");
+    assert_eq(load64(&x + RX_MSGS) + load64(&x + RX_MSGS + 8), b + _t_find(b, ", \"stream\" :"), "index: ... to their end");
+    assert_eq(load64(&x + RX_COUNT), 2, "index: ... two of them, whatever is in one");
+    assert_eq(load8(load64(&x + RX_TOOLS) + load64(&x + RX_TOOLS + 8)), 44, "index: the tools, to their end");
+    assert_eq(load64(&x + RX_TOOLS + 8), strlen("[{\"properties\":{\"stream\":8,\"messages\":[{}]}}]"), "index: ... all of them");
+
+    b = "{\"model\":\"m\"}";
+    req_index(b, strlen(b), &x);
+    k = 0;
+    while (k < RK_N) {
+        assert_eq(req_at(&x, k), 0 - 1, "index: a key that is not there");
+        k = k + 1;
+    }
+    assert_eq(load64(&x + RX_MSGS) + load64(&x + RX_TOOLS) + load64(&x + RX_COUNT), 0, "index: nor a list");
+
+    b = "{\"max_tokens\":1,\"max_tokens\":2}";
+    assert_eq(load8(b + _t_req_at(b, RK_MAX_TOKENS)), 49, "index: the first of two");
+    b = "{\"user\":\"stream\",\"stream\":false}";
+    assert_eq(_t_req_at(b, RK_STREAM), 26, "index: a value that says \"stream\" is no key");
+    assert_eq(_req_is_stream(b, strlen(b), 26), 0, "index: false is no stream");
+    assert_eq(_req_is_stream(b, strlen(b), 0 - 1), 0, "index: nor is none");
+    b = "{\"messages\":{\"a\":[1]},\"tools\":{\"b\":2}}";
+    req_index(b, strlen(b), &x);
+    assert_eq(req_at(&x, RK_MESSAGES), 12, "index: messages that are no list are there");
+    assert_eq(load64(&x + RX_MSGS) + load64(&x + RX_TOOLS), 0, "index: ... and are no list");
+    b = "{\"messages\":[],\"tools\":[ \n]}";
+    req_index(b, strlen(b), &x);
+    assert_eq(load64(&x + RX_MSGS + 8) * 10 + load64(&x + RX_COUNT), 20, "index: an empty list of messages is one");
+    assert_eq(load64(&x + RX_TOOLS), 0, "index: ... and of tools is none");
+    # cut anywhere, it stays inside what there is
+    b = "{\"tools\":[{\"a\":\"b\\\\\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\\\"\"}],\"stream\":true}";
+    var out = 0;
+    len = strlen(b);
+    while (len >= 0) {
+        req_index(b, len, &x);
+        k = 0;
+        while (k < RK_N) {
+            if (req_at(&x, k) > len) { out = out + 1; }
+            k = k + 1;
+        }
+        if (load64(&x + RX_MSGS) != 0 && load64(&x + RX_MSGS) + load64(&x + RX_MSGS + 8) > b + len) { out = out + 1; }
+        if (load64(&x + RX_TOOLS) != 0 && load64(&x + RX_TOOLS) + load64(&x + RX_TOOLS + 8) > b + len) { out = out + 1; }
+        len = len - 1;
+    }
+    assert_eq(out, 0, "index: a body cut short is read no further than it goes");
+    return 0;
+}
+
+fn _t2154_collapse_words() {
+    test_group("whitespace collapsed a word at a time (2.15.4)");
+    assert_streq(_compress("{\"a b\":\"the quick brown  fox \\n jumps over the lazy dog   \"}"),
+      "{\"a b\":\"the quick brown fox jumps over the lazy dog\"}", "collapse: in the middle of a long text");
+    assert_streq(_compress("{\"a\":\"abcdefg hijklmno  \",\"b  c\":[\"x  y\"]}"), "{\"a\":\"abcdefg hijklmno\",\"b  c\":[\"x  y\"]}",
+      "collapse: a space at a word's end, and what is no value left alone");
+    var s[160];
+    var w[200];
+    var d[200];
+    var wrong = 0;
+    var odd = "      \\\\nrt\"\t\n\r!\x1F\x7F\xA0\xDC\xE2";
+    var i = 0;
+    while (i < 20000) {
+        var n = _t2154_rnd(150);
+        _t2154_fill(&s, 160, odd, 1 + _t2154_rnd(20));
+        var on = _t2154_collapse(&w, &s, n);
+        var gn = _compress_text(&d, &s, n);
+        if (gn != on || memeq(&d, &w, on) == 0) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "collapse: the same text as a byte at a time, for 20,000 of them");
+    return 0;
+}
+
+# What the prompt is made of, where the search now goes from one place to the next.
+fn _t2154_hops() {
+    test_group("compaction and pruning from place to place (2.15.4)");
+    var m = "[{\"role\":\"user\",\"content\":\"\\\"role\\\":\\\"system\\\" and more of this text than the budget has\"},{ \"role\" : \"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":\"last\"}]";
+    context_configure(1, 80, 1);
+    var r = compact_messages(m, strlen(m), 1, CHARS_PER_TOKEN_X10);
+    assert_streq(load64(r), "[{ \"role\" : \"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":\"last\"}]",
+      "compact: the system message, not one who writes of it");
+    m = "[{\"role\":\"user\",\"content\":\"more of this text than the budget has, by far, whatever it is\"},{\"role\":\"user\",\"content\":\"last\"}]";
+    r = compact_messages(m, strlen(m), 1, CHARS_PER_TOKEN_X10);
+    assert_streq(load64(r), "[{\"role\":\"user\",\"content\":\"last\"}]", "compact: with no system message");
+    context_configure(1, 80, 10);
+    # every call of a turn is found, past arguments that hold an "id" of their own
+    var o = "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"arguments\":\"{\\\"id\\\":\\\"no\\\"}\"}},{\"id\":\"c\\\"2\"}],\"x\":{\"id\":\"no\"}}";
+    var ids = vec_new();
+    _cmp_collect_ids(default_alloc(), o, strlen(o), ids);
+    assert_eq(vec_len(ids), 2, "prune: the calls of a turn");
+    assert_eq(_cmp_id_in(ids, "c1", 2) + _cmp_id_in(ids, "c\\\"2", 4) - _cmp_id_in(ids, "no", 2), 2, "prune: ... by their ids");
+    # sb_add_bytes ends at a NUL, wherever it is in a word
+    var buf[64];
+    var wrong = 0;
+    var at = 0;
+    while (at <= 40) {
+        memset(&buf, 97, 64);
+        store8(&buf + 3 + at, 0);
+        var sb = str_builder_new();
+        sb_add_bytes(sb, &buf + 3, 40);
+        if (sb_len(sb) != at) { wrong = wrong + 1; }
+        at = at + 1;
+    }
+    assert_eq(wrong, 0, "append: up to a NUL and no further than asked");
+    return 0;
+}
+
+# ── 2.15.4 ends ──
+
 fn main() {
     alloc_init();
     signal_ignore(13);         # as cmd_serve does: a client that has gone is a failed write, not the end of the process
@@ -9493,15 +9724,15 @@ fn main() {
     # ── reasoning_effort parse (2.5.0) — CRUCIALLY, must find the key AFTER the nested messages array ─────
     test_group("reasoning_effort");
     var _rb1 = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\",\"stream\":true}";
-    assert_eq(_req_reasoning_effort(_rb1, strlen(_rb1)), 3, "reasoning_effort AFTER messages -> high(3) (raw scan, not json_get)");
+    assert_eq(_t_effort(_rb1), 3, "reasoning_effort AFTER messages -> high(3) (raw scan, not json_get)");
     var _rb2 = "{\"reasoning_effort\":\"medium\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}";
-    assert_eq(_req_reasoning_effort(_rb2, strlen(_rb2)), 2, "reasoning_effort before messages -> medium(2)");
+    assert_eq(_t_effort(_rb2), 2, "reasoning_effort before messages -> medium(2)");
     var _rb3 = "{\"reasoning_effort\": \"low\"}";
-    assert_eq(_req_reasoning_effort(_rb3, strlen(_rb3)), 1, "reasoning_effort with a space -> low(1)");
+    assert_eq(_t_effort(_rb3), 1, "reasoning_effort with a space -> low(1)");
     var _rb4 = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-    assert_eq(_req_reasoning_effort(_rb4, strlen(_rb4)), 0, "no reasoning_effort -> 0 (thinking off)");
+    assert_eq(_t_effort(_rb4), 0, "no reasoning_effort -> 0 (thinking off)");
     var _rb5 = "{\"reasoning_effort\":\"bogus\"}";
-    assert_eq(_req_reasoning_effort(_rb5, strlen(_rb5)), 0, "unknown effort value -> 0");
+    assert_eq(_t_effort(_rb5), 0, "unknown effort value -> 0");
 
     # ── Error types ──────────────────────────────────────────────
     test_group("error_types");
@@ -11113,7 +11344,7 @@ fn main() {
     # 2.9.4: the scans are compression.cyr's own. A string ending in an escaped backslash closes at its quote;
     # the copy this replaced read the quote as escaped (`\"`) and ran on past the object.
     var cesc = "{\"content\":\"dir C:\\\\\"},{\"role\":\"user\"}";   # {"content":"dir C:\\"},{"role":"user"}
-    assert_eq(_cmp_span_end(cesc, strlen(cesc), 0), 22,
+    assert_eq(_json_span_end(cesc, strlen(cesc), 0), 22,
       "prune scan: an escaped backslash before the quote ends the string");
     var cfv = "{\"content\":\"C:\\\\\",\"role\":\"tool\"}";             # {"content":"C:\\","role":"tool"}
     var cfr = _cmp_str_field(cfv, strlen(cfv), "content", 7, alloc(16));
@@ -11700,43 +11931,42 @@ fn main() {
 
     # ── v2.5.2 request-path fidelity: sampling params + validation ──
     test_group("req_num_milli");
-    # Sampling params are raw-scanned, NOT json_get: OpenAI clients place them
-    # after the nested `messages` array, which the flat json_parse cannot reach.
-    # That blind spot is why max_tokens silently fell back to 2048 pre-2.5.2.
+    # OpenAI clients place these after the nested `messages` array: a reader that stopped there is why max_tokens
+    # silently fell back to 2048 pre-2.5.2.
     var rn1 = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\"}],\"temperature\":0.7}";
-    assert_eq(_req_num_milli(rn1, strlen(rn1), "\"temperature\"", 13), 700,
+    assert_eq(_req_num_milli(rn1, strlen(rn1), _t_req_at(rn1, RK_TEMPERATURE)), 700,
       "num: 0.7 after messages -> 700");
     var rn2 = "{\"max_tokens\":1234,\"messages\":[]}";
-    assert_eq(_req_num_milli(rn2, strlen(rn2), "\"max_tokens\"", 12), 1234000,
+    assert_eq(_req_num_milli(rn2, strlen(rn2), _t_req_at(rn2, RK_MAX_TOKENS)), 1234000,
       "num: integer 1234 -> 1234000");
     # 0 must parse as 0, NOT be confused with absent — a client asking for
     # temperature 0 wants determinism and must not silently get the default.
     var rn3 = "{\"temperature\":0}";
-    assert_eq(_req_num_milli(rn3, strlen(rn3), "\"temperature\"", 13), 0,
+    assert_eq(_req_num_milli(rn3, strlen(rn3), _t_req_at(rn3, RK_TEMPERATURE)), 0,
       "num: explicit 0 is a value, not unset");
     var rn4 = "{\"model\":\"m\"}";
-    assert_eq(_req_num_milli(rn4, strlen(rn4), "\"temperature\"", 13), GEN_UNSET,
+    assert_eq(_req_num_milli(rn4, strlen(rn4), _t_req_at(rn4, RK_TEMPERATURE)), GEN_UNSET,
       "num: absent -> GEN_UNSET");
     var rn5 = "{\"top_p\": 0.95}";
-    assert_eq(_req_num_milli(rn5, strlen(rn5), "\"top_p\"", 7), 950,
+    assert_eq(_req_num_milli(rn5, strlen(rn5), _t_req_at(rn5, RK_TOP_P)), 950,
       "num: space after colon tolerated");
     var rn6 = "{\"temperature\":-0.5}";
-    assert_eq(_req_num_milli(rn6, strlen(rn6), "\"temperature\"", 13), 0 - 500,
+    assert_eq(_req_num_milli(rn6, strlen(rn6), _t_req_at(rn6, RK_TEMPERATURE)), 0 - 500,
       "num: negative preserved for range validation");
     var rn7 = "{\"temperature\":2}";
-    assert_eq(_req_num_milli(rn7, strlen(rn7), "\"temperature\"", 13), 2000,
+    assert_eq(_req_num_milli(rn7, strlen(rn7), _t_req_at(rn7, RK_TEMPERATURE)), 2000,
       "num: 2 -> 2000 (range boundary)");
     # 2.9.16: only a top-level field counts. A tool schema's "max_tokens" property, which precedes the request's
     # own in OpenAI clients, is not the request's limit. The copy here matched it.
     var rn8 = "{\"tools\":[{\"parameters\":{\"max_tokens\":5}}],\"max_tokens\":300}";
-    assert_eq(_req_num_milli(rn8, strlen(rn8), "\"max_tokens\"", 12), 300000, "num: a nested key is skipped");
+    assert_eq(_req_num_milli(rn8, strlen(rn8), _t_req_at(rn8, RK_MAX_TOKENS)), 300000, "num: a nested key is skipped");
     var rn9 = "{\"tools\":[{\"parameters\":{\"max_tokens\":5}}]}";
-    assert_eq(_req_num_milli(rn9, strlen(rn9), "\"max_tokens\"", 12), GEN_UNSET, "num: only a nested key is absent");
+    assert_eq(_req_num_milli(rn9, strlen(rn9), _t_req_at(rn9, RK_MAX_TOKENS)), GEN_UNSET, "num: only a nested key is absent");
     # A value with no digits is unset, not 0: `null` from a client that serializes every field, or a quoted number.
     var rn10 = "{\"temperature\":null}";
-    assert_eq(_req_num_milli(rn10, strlen(rn10), "\"temperature\"", 13), GEN_UNSET, "num: null is unset, not 0");
+    assert_eq(_req_num_milli(rn10, strlen(rn10), _t_req_at(rn10, RK_TEMPERATURE)), GEN_UNSET, "num: null is unset, not 0");
     var rn11 = "{\"temperature\":\"0.5\"}";
-    assert_eq(_req_num_milli(rn11, strlen(rn11), "\"temperature\"", 13), GEN_UNSET, "num: a quoted number is unset");
+    assert_eq(_req_num_milli(rn11, strlen(rn11), _t_req_at(rn11, RK_TEMPERATURE)), GEN_UNSET, "num: a quoted number is unset");
 
     test_group("milli_render");
     # Scaled ints render back to the wire form a client would have sent.
@@ -11749,22 +11979,20 @@ fn main() {
     assert_streq(_t_milli_str(1500), "1.5", "milli: 1500 -> 1.5");
     assert_streq(_t_milli_str(2000), "2", "milli: 2000 -> 2");
 
-    test_group("json_array_count");
+    test_group("message count");
     var ac1 = "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"yo\"}]";
-    assert_eq(_json_array_count(ac1, strlen(ac1)), 2, "count: two messages");
-    assert_eq(_json_array_count("[]", 2), 0, "count: empty array -> 0");
+    assert_eq(_t_msgs_in(ac1), 2, "count: two messages");
+    assert_eq(_t_msgs_in("[]"), 0, "count: empty array -> 0");
     # Braces inside a string value must not inflate the count.
     var ac2 = "[{\"content\":\"a{b}c\"}]";
-    assert_eq(_json_array_count(ac2, strlen(ac2)), 1, "count: braces in string ignored");
+    assert_eq(_t_msgs_in(ac2), 1, "count: braces in string ignored");
     # A nested object belongs to its parent message, not a new element.
     var ac3 = "[{\"content\":\"x\",\"meta\":{\"a\":1}}]";
-    assert_eq(_json_array_count(ac3, strlen(ac3)), 1, "count: nested object not counted");
+    assert_eq(_t_msgs_in(ac3), 1, "count: nested object not counted");
     # Closing braces inside a string must not end an element early either: without the string skip, "}}" here
     # drops the depth below 0 and the second message goes uncounted.
     var ac4 = "[{\"content\":\"}}\"},{\"content\":\"x\"}]";
-    assert_eq(_json_array_count(ac4, strlen(ac4)), 2, "count: closing braces in a string do not end the element");
-    assert_eq(256 > 256, 0, "count: 256 messages allowed");
-    assert_eq(257 > 256, 1, "count: 257 messages rejected");
+    assert_eq(_t_msgs_in(ac4), 2, "count: closing braces in a string do not end the element");
 
     test_group("requires_post");
     # Body-taking routes are POST-only; a GET used to reach the handler with an empty body and answer a confusing 400
@@ -13619,7 +13847,7 @@ fn main() {
     # ── 2.6.9: DLP sees through JSON escapes ──
     test_group("dlp_json_escapes");
     dlp_configure(1, CLASS_PUBLIC, 0);
-    # The scanner was handed the UNDECODED body while _extract_messages forwards
+    # The scanner was handed the UNDECODED body while the chat path forwards
     # that same span to the provider, which decodes it — so hoosh scanned one
     # string and shipped a different one. Every built-in pattern was defeated by
     # writing the payload with escapes.
@@ -13819,7 +14047,7 @@ fn main() {
     # The scan used to test every byte for `{` + `"role"` with no notion of
     # nesting or string context, and stored into a fixed alloc(1024) — 128
     # slots — with no bound check. handlers.cyr caps an inbound request at
-    # MAX_MESSAGES=256 using _json_array_count, which counts only depth-1
+    # MAX_MESSAGES=256 using a count (req_index's now) of only the depth-1
     # elements, so the two disagreed: ONE valid message whose content is a
     # nested array of objects carrying a "role" key drove the count into the
     # hundreds and wrote past the table.
@@ -14245,6 +14473,10 @@ fn main() {
     _t2150_otlp_text();
     _t2150_otlp_protocol();
     _t2150_retry_spans();
+    _t2154_quote_at();
+    _t2154_index();
+    _t2154_collapse_words();
+    _t2154_hops();
 
     # ── Summary ───────────────────────────────────────────────────
     var total_failures = assert_summary();

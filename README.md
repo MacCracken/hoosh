@@ -19,8 +19,8 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~27,000 lines / 61 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4570 assertions, 287 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 70 operations |
+| **Tests** | 4616 assertions, 291 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 73 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -328,11 +328,11 @@ adding one, reload (`POST /v1/admin/reload`).
 ## Testing
 
 ```bash
-# Run tests (4570 assertions across 287 groups, and 74 for the client bundle)
+# Run tests (4616 assertions across 291 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
-# Run benchmarks (70 operations)
+# Run benchmarks (73 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 

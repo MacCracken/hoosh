@@ -1322,7 +1322,7 @@ fn handle_metrics(cfd) {
 }
 
 # Validate chat request fields. Returns 0 if valid, error string if not.
-fn _validate_chat(pairs, body_ptr, body_len) {
+fn _validate_chat(pairs, x) {
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return "model field is required"; }
     # 2.11.2: the value's own bytes are checked (a heap copy each request through 2.11.1, ADR 013).
@@ -1342,7 +1342,7 @@ fn _validate_chat(pairs, body_ptr, body_len) {
     }
     # Check messages array exists
     var has_messages = 0;
-    if (_top_key_value(body_ptr, body_len, "\"messages\"", 10) >= 0) { has_messages = 1; }
+    if (req_at(x, RK_MESSAGES) >= 0) { has_messages = 1; }
     var has_prompt = 0;
     if (bayan_json_get_by_cstr(pairs, "prompt") != 0) { has_prompt = 1; }
     if (has_messages == 0) {
@@ -1394,17 +1394,6 @@ fn _count_err(label, got, max) {
     str_builder_add_cstr(sb, ")");
     return sb_cstr(sb);
 }
-
-# Check if request has "stream":true
-fn _req_is_stream(body_ptr, body_len) {
-    var j = _top_key_value(body_ptr, body_len, "\"stream\"", 8);
-    if (j < 0) { return 0; }
-    if (j + 4 <= body_len && memeq(body_ptr + j, "true", 4) == 1) { return 1; }
-    return 0;
-}
-
-# Extract raw "messages" array from request body
-# _extract_messages and _extract_messages_a are reqparse.cyr's since 2.11.2, so the tests run them.
 
 # 2.8.0: charge one stream, by the provider's own counts or an estimate (outcome_charge): the pool, which gives back
 # the `reserved` it held, the cost record, and /metrics unless provider_forward has `counted` it there. Returns the cost
@@ -1852,12 +1841,13 @@ fn _cache_copy(a, key) {
 # hands on is there or process memory (the route, the pool); so is a terminal descriptor (2.11.2: a refusal and a
 # cache hit, whose copy is made here under _chat_lock, since the cache recycles what it evicts).
 #
-# 2.13.2: `req` is the body as _chat_open left it, its images set aside.
+# 2.13.2: `req` is the body as _chat_open left it, its images set aside, and (2.15.4) where its settings are.
 fn _chat_prep(req, is_stream) {
     var a = req_arena();
     var body_ptr = load64(req + CR_BODY);
     var body_len = load64(req + CR_LEN);
     var pics = images_count(load64(req + CR_IMAGES));
+    var x = req + CR_INDEX;
     splice_warn_begin();           # 2.12.4: a tool call sent as {} is logged once per request (provider.cyr)
     var out = alloc_via(a, 128);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
     store64(out, 0);
@@ -1877,17 +1867,14 @@ fn _chat_prep(req, is_stream) {
         store64(out + 8, _resp_err("400", "Bad Request", "invalid JSON", "invalid_request_error"));
         return out;
     }
-    var verr = _validate_chat(pairs, body_ptr, body_len);
+    var verr = _validate_chat(pairs, x);
     if (verr != 0) {
         store64(out + 8, _resp_err("400", "Bad Request", verr, "invalid_request_error"));
         return out;
     }
 
-    # 2.5.2 sampling params. Raw-scanned (see _req_num_milli) because clients
-    # put them after `messages`, and range-checked here rather than in
-    # _validate_chat, which is defined ahead of the scanners in single-pass
-    # order. The error carries the offending value, matching rust-old.
-    var g_temp = _req_num_milli(body_ptr, body_len, "\"temperature\"", 13);
+    # 2.5.2 sampling params, range-checked. The error carries the offending value, matching rust-old.
+    var g_temp = _req_num_milli(body_ptr, body_len, req_at(x, RK_TEMPERATURE));
     if (g_temp != GEN_UNSET) {
         if (g_temp < 0 || g_temp > 2000) {
             store64(out + 8, _resp_err("400", "Bad Request",
@@ -1895,7 +1882,7 @@ fn _chat_prep(req, is_stream) {
             return out;
         }
     }
-    var g_topp = _req_num_milli(body_ptr, body_len, "\"top_p\"", 7);
+    var g_topp = _req_num_milli(body_ptr, body_len, req_at(x, RK_TOP_P));
     if (g_topp != GEN_UNSET) {
         if (g_topp < 0 || g_topp > 1000) {
             store64(out + 8, _resp_err("400", "Bad Request",
@@ -1905,10 +1892,10 @@ fn _chat_prep(req, is_stream) {
     }
     # 2.12.5: max_completion_tokens, the name OpenAI's own API takes now, is the same cap, and wins when a client sends
     # both: hoosh writes one, under the name the provider knows.
-    var g_maxt = _req_num_milli(body_ptr, body_len, "\"max_completion_tokens\"", 23);
+    var g_maxt = _req_num_milli(body_ptr, body_len, req_at(x, RK_MAX_COMPLETION));
     var maxt_err = "max_completion_tokens must be greater than 0";
     if (g_maxt == GEN_UNSET) {
-        g_maxt = _req_num_milli(body_ptr, body_len, "\"max_tokens\"", 12);
+        g_maxt = _req_num_milli(body_ptr, body_len, req_at(x, RK_MAX_TOKENS));
         maxt_err = "max_tokens must be greater than 0";
     }
     if (g_maxt != GEN_UNSET) {
@@ -1923,10 +1910,10 @@ fn _chat_prep(req, is_stream) {
 
     # Message-count bounds. An empty array reaches a provider as a malformed
     # request; an unbounded one is a cheap way to make hoosh do expensive work.
-    # 2.11.2: the span once, in the arena; the forward below reuses it (it scanned the body twice through 2.11.1).
-    var vmsgs = _extract_messages_a(a, body_ptr, body_len);
-    if (vmsgs != 0) {
-        var vmc = _json_array_count(load64(vmsgs), load64(vmsgs + 8));
+    var msg_raw = load64(x + RX_MSGS);               # 0 for a bare prompt
+    var msg_raw_len = load64(x + RX_MSGS + 8);
+    if (msg_raw != 0) {
+        var vmc = load64(x + RX_COUNT);
         if (vmc == 0) {
             store64(out + 8, _resp_err("400", "Bad Request",
                 "messages array is empty", "invalid_request_error"));
@@ -2018,9 +2005,7 @@ fn _chat_prep(req, is_stream) {
     }
 
     # The budget reservation follows the request's own output cap when it set
-    # one. g_maxt comes from the raw scan, so — unlike the pre-2.5.2
-    # json_get — it is actually found when the client puts max_tokens after
-    # `messages`, which is where OpenAI clients put it.
+    # one.
     var est_tokens = outcome_out_held(g_maxt);
     # Include the PROMPT side in the reservation. est_tokens is the client's own
     # output cap, but the charge in _chat_assemble is prompt + completion — so
@@ -2041,26 +2026,30 @@ fn _chat_prep(req, is_stream) {
     # struct (out + 104) — hoosh is multi-threaded, so a global would race.
     # Absent/unknown values leave the request byte-identical to before.
     var eff_word = alloc_via(a, 8);
-    var gopts = genopts_new_a(a, catalog_req_effort(body_ptr, body_len, eff_word), g_maxt, g_temp, g_topp);
+    var gopts = genopts_new_a(a, catalog_req_effort(body_ptr, body_len, req_at(x, RK_EFFORT), eff_word), g_maxt,
+      g_temp, g_topp);
     gen_set_effort_name(gopts, load64(eff_word));        # 2.8.0: verbatim to OpenAI-compatible reasoning models
-    gen_set_usage(gopts, catalog_req_include_usage(body_ptr, body_len));   # 2.8.0: the final usage chunk on a stream
-    gen_set_cache(gopts, catalog_req_cache(body_ptr, body_len));           # 2.13.0: the provider's prompt cache
-    gen_set_images(gopts, load64(req + CR_IMAGES));                        # 2.13.2: put back in the provider's body
+    # 2.8.0: the final usage chunk on a stream; 2.13.0: the provider's prompt cache; 2.13.2: the images that are put
+    # back in the provider's body.
+    gen_set_usage(gopts, catalog_req_include_usage(body_ptr, body_len, req_at(x, RK_STREAM_OPTIONS)));
+    gen_set_cache(gopts, catalog_req_cache(body_ptr, body_len, req_at(x, RK_CACHE_CONTROL)));
+    gen_set_images(gopts, load64(req + CR_IMAGES));
     store64(out + 104, gopts);
     # 2.12.5: what OpenAI's own endpoint takes of this model, before anything is reserved or sent.
-    var tools = _extract_tools_a(a, body_ptr, body_len);
+    var tools_raw = load64(x + RX_TOOLS);
+    var tools_len = load64(x + RX_TOOLS + 8);
     var has_tools = 0;
-    if (tools != 0 && vmsgs != 0) { has_tools = 1; }         # a bare prompt forwards none
+    if (tools_raw != 0 && msg_raw != 0) { has_tools = 1; }         # a bare prompt forwards none
     var choice[16];
-    if (has_tools == 1 && _json_top_value(body_ptr, body_len, "\"tool_choice\"", 13, &choice) == 1) {
+    if (has_tools == 1 && _json_span_at(body_ptr, body_len, req_at(x, RK_TOOL_CHOICE), &choice) == 1) {
         gen_set_tool_choice(gopts, load64(&choice), load64(&choice + 8));      # 2.13.2: read by nothing until then
     }
     # 2.14.1: and of which kind, for a provider whose shape hoosh writes (turns.cyr)
-    if (has_tools == 1) { has_tools = tools_kind(load64(tools), load64(tools + 8), gopts); }
+    if (has_tools == 1) { has_tools = tools_kind(tools_raw, tools_len, gopts); }
     # 2.13.2: an image this model or its provider cannot be sent is the client's error, said before anything is
     # reserved.
-    if (vmsgs != 0) {
-        var blind = parts_refused(a, route, model_cstr, load64(vmsgs), load64(vmsgs + 8));
+    if (msg_raw != 0) {
+        var blind = parts_refused(a, route, model_cstr, msg_raw, msg_raw_len);
         if (blind != 0) {
             store64(out + 8, _resp_err("400", "Bad Request", blind, "invalid_request_error"));
             return out;
@@ -2090,13 +2079,8 @@ fn _chat_prep(req, is_stream) {
         return out;
     }
 
-    # Extract messages + optional compression + compaction
-    var msgs = vmsgs;
-    var msg_raw = 0;
-    var msg_raw_len = 0;
-    if (msgs != 0) {
-        msg_raw = load64(msgs);
-        msg_raw_len = load64(msgs + 8);
+    # Optional compression + compaction of the messages
+    if (msg_raw != 0) {
         if (msg_raw_len > 0 && compression_is_enabled() == 1) {
             var compressed = compress_ws_json_a(a, msg_raw, msg_raw_len);    # 2.11.2: in the arena
             msg_raw = load64(compressed);
@@ -2143,13 +2127,6 @@ fn _chat_prep(req, is_stream) {
         }
     }
 
-    var tools_raw = 0;
-    var tools_len = 0;
-    if (tools != 0) {
-        tools_raw = load64(tools);
-        tools_len = load64(tools + 8);
-    }
-
     store64(out, 1);
     store64(out + 8, route);
     store64(out + 16, model_cstr);
@@ -2170,7 +2147,8 @@ const CR_BODY    = 0;      # the body without them, its length, and the table of
 const CR_LEN     = 8;
 const CR_IMAGES  = 16;
 const CR_DIGESTS = 24;     # a span
-const CR_SIZE    = 40;
+const CR_INDEX   = 40;     # where its settings are (reqparse.cyr's req_index), of the body without its images
+const CR_SIZE    = 168;    # CR_INDEX and RX_SIZE
 
 # Returns 1 when the client asked for a stream, and it `may` have one (a batch item is never one).
 fn _chat_open(body_ptr, body_len, may, req) {
@@ -2178,7 +2156,9 @@ fn _chat_open(body_ptr, body_len, may, req) {
     images_set_aside(a, body_ptr, body_len, req);
     store64(req + CR_DIGESTS, 0);
     store64(req + CR_DIGESTS + 8, 0);
-    if (may == 1 && _req_is_stream(load64(req + CR_BODY), load64(req + CR_LEN)) == 1) { return 1; }
+    req_index(load64(req + CR_BODY), load64(req + CR_LEN), req + CR_INDEX);
+    var j = req_at(req + CR_INDEX, RK_STREAM);
+    if (may == 1 && _req_is_stream(load64(req + CR_BODY), load64(req + CR_LEN), j) == 1) { return 1; }
     images_digests(a, load64(req + CR_IMAGES), req + CR_DIGESTS);
     return 0;
 }

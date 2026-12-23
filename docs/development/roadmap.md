@@ -8,7 +8,7 @@ live in [CHANGELOG.md](../../CHANGELOG.md), one entry each; design decisions liv
 in [ADRs](../decisions/). Nothing here is a record of what was done — if an item
 ships, it moves to the CHANGELOG and leaves this file.
 
-**Current**: v2.15.3 (cyrius 6.7.24). What a reload replaces is replaced whole, a chat waits for no other's text or embedding, and a
+**Current**: v2.15.4 (cyrius 6.7.24). A chat's settings are found in one pass over its body. What a reload replaces is replaced whole, a chat waits for no other's text or embedding, and a
 request leaves nothing of hoosh's own behind, whatever it asks for. The semantic cache keeps only what it can answer with. A request is a tree of OpenTelemetry spans, sent as JSON or protobuf
 ([ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)). A reply that its provider broke off is an error to the client. A request with tools for an OpenAI model that reasons goes to `/v1/responses`, as does any for
 a model that is only there ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)).
@@ -30,8 +30,8 @@ command line goes through cmdit 1.5.1 ([ADR 015](../decisions/015-command-line-t
 model is served in process through tentib 1.5.2 ([ADR 014](../decisions/014-in-process-ternary-inference.md)); and a
 request's own data is released when its thread's next request starts ([ADR 013](../decisions/013-request-memory.md)).
 See the CHANGELOG.
-**Next**: a long text read in fewer passes, the one patch below that waits on nothing. No minor is planned until one of the items in
-2.x.x is ready.
+**Next**: nothing below is hoosh's own to start. Both patches wait on an upstream change, and no minor is planned until one of the
+items in 2.x.x is ready.
 
 The bands are a plan, not a promise. Every item was checked against the code and its upstream on 2026-11-11.
 - **A minor** takes one theme: it adds features or changes answers, compatibly.
@@ -44,14 +44,9 @@ The bands are a plan, not a promise. Every item was checked against the code and
 ## Patches *(any release; none gates a minor)*
 
 Fixes that change nothing a client sees. Each ships as a patch on whatever minor is current when it is ready, and no
-band waits for one. The first is hoosh's own to do; the other two wait on an upstream change.
+band waits for one. Both wait on an upstream change.
 
-- **A long text is read ten times over.** Each setting hoosh looks for in a chat (`temperature`, `max_tokens`, `tools`, `stream` and
-  the rest) is a pass of its own over the whole body. Since 2.15.3 nobody else waits for them, but the chat itself does, and a core is
-  busy. For 7 MB, each pass takes 19 to 32 ms, ten of them about 0.27 s; then `[compression]` takes 0.22 s, compaction 0.15 s, and the
-  cache key 0.02 s (`bayan_json_parse_a` reads it all in 0.013 s). One pass that notes where each top-level key's value is would
-  replace the ten, and `compress_ws_json_a` adds its output byte by byte. No answer changes.
-- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.3 (`scripts/memory-growth.py --sweep`):
+- **ADR 013 — what is left is the libraries' own.** Bytes kept per request at 2.15.4 (`scripts/memory-growth.py --sweep`):
   - **ai-hwaccel:** `/v1/hardware/cost` 2,640, `placement` 1,200 to 1,576, `model-format` 208, `simulate` 184,
     `training-estimate` 32. Its planner and its cost table allocate on the heap; it would need `_a` forms, as shabda has.
   - **svara:** a speech request keeps 5.4 KB, whatever its length: a synthesis context and its filters. A way to use a

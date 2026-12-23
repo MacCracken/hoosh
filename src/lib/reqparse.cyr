@@ -3,37 +3,146 @@
 # They take bytes and return values: no socket, no global state, no lock. That let the test suite include them
 # for real instead of keeping copies, several of which had drifted (2.9.16 CHANGELOG). handlers.cyr itself needs
 # the whole server and cannot be included in the tests.
-#   - request body fields: _req_reasoning_effort, _req_num_milli, _req_is_nested, _extract_tools, _json_array_count;
+#   - a chat's settings, messages and tools, all found in one pass: req_index (2.15.4); what each says: _req_is_stream,
+#     _req_num_milli, _req_is_nested, and catalog.cyr's catalog_req_*;
 #   - the response cache's key and the warming body: _cache_key, _warming_body;
 #   - the hardware endpoints' inputs: _hoosh_req_from_str, _hw_blank, _hw_num_byte, _hw_whole_bounded,
 #     _hw_json_whole, and add_devices' sizes, _hw_add_devices (2.9.22);
 #   - POST /v1/batch's body and status names (2.9.17, from batch.cyr): _batch_extract_requests, _batch_split,
 #     _batch_is_async, _batch_status_name and the BATCH_* status values;
 #   - which paths are POST-only (2.9.21, from main.cyr): _requires_post.
-# Requires: jsonlite.cyr (_top_key_value), catalog.cyr (catalog_req_effort), auth.cyr (auth_identity),
+# Requires: jsonlite.cyr (_top_key_value, _json_quote_at, _json_ws), auth.cyr (auth_identity),
 # http_server.cyr (to_cstr), types.cyr (GEN_UNSET), sigil (sha256_hex), ai-hwaccel (REQ_*).
 
-# 2.5.0: the OpenAI `reasoning_effort` -> a thinking EFFORT LEVEL. 2.8.0: the scan lives in catalog.cyr
-# (catalog_req_effort, tested for real) and knows the words current models take — xhigh and max for Claude 4.7 and
-# later, minimal and none for OpenAI's reasoning models; before it, "xhigh" silently meant "no thinking".
-fn _req_reasoning_effort(body_ptr, body_len) {
-    var w = alloc(8);
-    return catalog_req_effort(body_ptr, body_len, w);
+# ── where a chat's settings are (2.15.4) ──
+#
+# Every setting hoosh reads is a key at the top of the body, and clients put most of them after `messages`, which may be
+# megabytes of text. Through 2.15.3 each was looked for on its own (_top_key_value), so a long chat was read ten times
+# over. req_index reads it once, and notes where the value of each is, the `messages` array and how many it has, and the
+# `tools` array.
+#
+# - The first of a name counts, at the top level only: a tool's schema has properties named "temperature", "stream" and
+#   "messages" like any other, and comes before the settings in every client that sends one (2.6.9). What a string says
+#   is never a key.
+# - It takes any bytes. What is not JSON is refused by the parser (_chat_prep), whatever was noted of it.
+
+enum ReqKey {
+    RK_MESSAGES = 0;
+    RK_STREAM = 1;
+    RK_TEMPERATURE = 2;
+    RK_TOP_P = 3;
+    RK_MAX_COMPLETION = 4;     # max_completion_tokens
+    RK_MAX_TOKENS = 5;
+    RK_EFFORT = 6;             # reasoning_effort
+    RK_STREAM_OPTIONS = 7;
+    RK_CACHE_CONTROL = 8;
+    RK_TOOLS = 9;
+    RK_TOOL_CHOICE = 10;
+    RK_N = 11;
 }
 
-# Raw-scan a top-level numeric field -> its value x1000, or GEN_UNSET when
-# absent. Raw scan (not json_get) for the SAME reason as _req_reasoning_effort:
-# OpenAI clients place these keys AFTER the nested `messages` array, which the
-# flat json_parse cannot reach — which is why the pre-2.5.2
-# json_get("max_tokens") silently fell back to the 2048 budget default on real
-# client traffic. `key` includes its quotes but not the colon, as _top_key_value
-# takes it: "\"top_p\"" (until 2.9.16 this said the colon was included, from
-# before the 2.6.9 depth-aware lookup).
+# The record: for each key, where its value begins in the body, or -1; then two spans, 0 for one the request has not.
+const RX_MSGS  = 88;           # the `messages` array, brackets and all
+const RX_COUNT = 104;          # the objects in it
+const RX_TOOLS = 112;          # the `tools` array; an empty one is no tools
+const RX_SIZE  = 128;
+
+# Which key p[0..n) is, or -1.
+fn _req_key(p, n) {
+    if (n == 5) {
+        if (memeq(p, "tools", 5) == 1) { return RK_TOOLS; }
+        if (memeq(p, "top_p", 5) == 1) { return RK_TOP_P; }
+    }
+    if (n == 6 && memeq(p, "stream", 6) == 1) { return RK_STREAM; }
+    if (n == 8 && memeq(p, "messages", 8) == 1) { return RK_MESSAGES; }
+    if (n == 10 && memeq(p, "max_tokens", 10) == 1) { return RK_MAX_TOKENS; }
+    if (n == 11) {
+        if (memeq(p, "temperature", 11) == 1) { return RK_TEMPERATURE; }
+        if (memeq(p, "tool_choice", 11) == 1) { return RK_TOOL_CHOICE; }
+    }
+    if (n == 13 && memeq(p, "cache_control", 13) == 1) { return RK_CACHE_CONTROL; }
+    if (n == 14 && memeq(p, "stream_options", 14) == 1) { return RK_STREAM_OPTIONS; }
+    if (n == 16 && memeq(p, "reasoning_effort", 16) == 1) { return RK_EFFORT; }
+    if (n == 21 && memeq(p, "max_completion_tokens", 21) == 1) { return RK_MAX_COMPLETION; }
+    return 0 - 1;
+}
+
+fn req_at(x, key) { return load64(x + key * 8); }
+
+# The top-level list body[at..end) has ended, with n objects in it: note it when it is the messages or the tools.
+fn _req_list(body, at, end, n, x) {
+    if (at < 0 || load8(body + at) != 91) { return 0; }
+    if (at == req_at(x, RK_MESSAGES)) {
+        store64(x + RX_MSGS, body + at);
+        store64(x + RX_MSGS + 8, end - at);
+        store64(x + RX_COUNT, n);
+    }
+    # 2.9.16: some SDKs send "tools": [] when none are set, and OpenAI refuses an empty list.
+    if (at == req_at(x, RK_TOOLS) && _json_ws(body, end - 1, at + 1) < end - 1) {
+        store64(x + RX_TOOLS, body + at);
+        store64(x + RX_TOOLS + 8, end - at);
+    }
+    return 0;
+}
+
+fn req_index(body, len, x) {
+    var k = 0;
+    while (k < RK_N) {
+        store64(x + k * 8, 0 - 1);
+        k = k + 1;
+    }
+    memset(x + RX_MSGS, 0, RX_SIZE - RX_MSGS);
+    var depth = 0;
+    var at = 0 - 1;            # the list or object of the top level that is being read, and the objects in it
+    var n = 0;
+    var i = 0;
+    while (i < len) {
+        var c = load8(body + i);
+        if (c == 34) {
+            var q = _json_quote_at(body, len, i);
+            if (depth == 1 && q < len) {
+                k = _req_key(body + i + 1, q - i - 1);
+                if (k >= 0 && req_at(x, k) < 0) {
+                    # a key when a colon follows: else it is a value that says "stream"
+                    var v = _json_ws(body, len, q + 1);
+                    if (v < len && load8(body + v) == 58) { store64(x + k * 8, _json_ws(body, len, v + 1)); }
+                }
+            }
+            i = q + 1;
+            continue;
+        }
+        if (c == 123 || c == 91) {
+            if (depth == 1) {
+                at = i;
+                n = 0;
+            }
+            if (depth == 2 && c == 123) { n = n + 1; }
+            depth = depth + 1;
+        }
+        if (c == 125 || c == 93) {
+            depth = depth - 1;
+            if (depth == 1) {
+                _req_list(body, at, i + 1, n, x);
+                at = 0 - 1;
+            }
+        }
+        i = i + 1;
+    }
+    _req_list(body, at, len, n, x);        # one that never ends
+    return 0;
+}
+
+# 1 when the request's "stream" is true.
+fn _req_is_stream(body, len, j) {
+    if (j < 0) { return 0; }
+    if (j + 4 <= len && memeq(body + j, "true", 4) == 1) { return 1; }
+    return 0;
+}
+
+# The number at body[j] -> its value x1000, or GEN_UNSET when j is -1 (absent) or there is no number there.
 # Fractions beyond 3 decimals are truncated; a leading '-' is preserved so
 # out-of-range negatives reach validation rather than being silently dropped.
-
-fn _req_num_milli(body_ptr, body_len, key, keylen) {
-    var j = _top_key_value(body_ptr, body_len, key, keylen);
+fn _req_num_milli(body_ptr, body_len, j) {
     if (j < 0) { return GEN_UNSET; }
     var neg = 0;
     if (j < body_len && load8(body_ptr + j) == 45) {
@@ -84,117 +193,6 @@ fn _req_is_nested(pairs, key) {
         i = i + 1;
     }
     return 0;
-}
-
-# The raw top-level "messages":[...] array span of a request body: a 16-byte { ptr, len } in `a`, or 0. 2.11.2: from
-# handlers.cyr, so the tests run it, and in the caller's allocator (the request arena on the chat path, ADR 013); its
-# span points into the body.
-fn _extract_messages_a(a, body_ptr, body_len) {
-    # Depth-aware: an identical "messages" key nested inside a tools schema used
-    # to win whenever it appeared first, so the validator saw a messages array,
-    # the request passed, and this returned the NESTED span — forwarding a
-    # schema fragment as the conversation.
-    var mi = _top_key_value(body_ptr, body_len, "\"messages\"", 10);
-    if (mi < 0) { return 0; }
-    if (mi >= body_len) { return 0; }
-    if (load8(body_ptr + mi) != 91) { return 0; }
-    var depth = 1;
-    var ms = mi;
-    mi = mi + 1;
-    while (mi < body_len && depth > 0) {
-        var ch = load8(body_ptr + mi);
-        if (ch == 91) { depth = depth + 1; }
-        if (ch == 93) { depth = depth - 1; }
-        if (ch == 34) {
-            mi = mi + 1;
-            while (mi < body_len) {
-                if (load8(body_ptr + mi) == 34) { break; }
-                if (load8(body_ptr + mi) == 92) { mi = mi + 1; }
-                mi = mi + 1;
-            }
-        }
-        mi = mi + 1;
-    }
-    var mlen = mi - ms;
-    var result = alloc_via(a, 16);
-    if (result == 0) { return 0; }
-    store64(result, body_ptr + ms);
-    store64(result + 8, mlen);
-    return result;
-}
-
-# Extract the raw "tools":[...] array span (ptr,len) from a request body, or 0: a 16-byte record in `a` (2.11.2).
-# Balanced-bracket scan with JSON string handling (mirrors _extract_messages_a).
-fn _extract_tools(body_ptr, body_len) { return _extract_tools_a(default_alloc(), body_ptr, body_len); }
-
-fn _extract_tools_a(a, body_ptr, body_len) {
-    # Depth-aware, same reason as _extract_messages.
-    var j = _top_key_value(body_ptr, body_len, "\"tools\"", 7);
-    if (j < 0) { return 0; }
-    if (j >= body_len) { return 0; }
-    if (load8(body_ptr + j) != 91) { return 0; }
-    var depth = 1;
-    var ts = j;
-    j = j + 1;
-    while (j < body_len && depth > 0) {
-        var ch = load8(body_ptr + j);
-        if (ch == 91) { depth = depth + 1; }
-        if (ch == 93) { depth = depth - 1; }
-        if (ch == 34) {
-            j = j + 1;
-            while (j < body_len) {
-                if (load8(body_ptr + j) == 34) { break; }
-                if (load8(body_ptr + j) == 92) { j = j + 1; }
-                j = j + 1;
-            }
-        }
-        j = j + 1;
-    }
-    var tlen = j - ts;
-    # 2.9.16: an empty array is no tools. 2.6.9's depth-aware rewrite dropped the old `len <= 2` check, so a
-    # request carrying "tools": [] (some SDKs send one when no tools are set) was forwarded with "tools":[], which
-    # OpenAI's API rejects (minimum length 1). The test file's copy kept the check, so its test stayed green.
-    var k = ts + 1;
-    var empty = 1;
-    while (k < ts + tlen - 1) {
-        var kc = load8(body_ptr + k);
-        if (kc != 32 && kc != 9 && kc != 10 && kc != 13) { empty = 0; }
-        k = k + 1;
-    }
-    if (empty == 1) { return 0; }
-    var result = alloc_via(a, 16);
-    if (result == 0) { return 0; }
-    store64(result, body_ptr + ts);
-    store64(result + 8, tlen);
-    return result;
-}
-
-# Count elements in a raw JSON array span — objects at depth 1, string-aware.
-# Used to enforce the message-count bound.
-fn _json_array_count(ptr, len) {
-    var n = 0;
-    var depth = 0;
-    var i = 0;
-    while (i < len) {
-        var c = load8(ptr + i) & 0xFF;
-        if (c == 34) {
-            i = i + 1;
-            while (i < len) {
-                if (load8(ptr + i) == 34) { break; }
-                if (load8(ptr + i) == 92) { i = i + 1; }
-                i = i + 1;
-            }
-            i = i + 1;
-            continue;
-        }
-        if (c == 123 || c == 91) {
-            if (depth == 1 && c == 123) { n = n + 1; }
-            depth = depth + 1;
-        }
-        if (c == 125 || c == 93) { depth = depth - 1; }
-        i = i + 1;
-    }
-    return n;
 }
 
 # The exact-key response cache's key. Identical requests (same caller, same model, byte-identical body) collide
@@ -383,7 +381,7 @@ fn _batch_status_name(s) {
 
 # Locate the raw "requests" array (including its surrounding [ ]) in the body.
 # Returns alloc(16) [ptr, len] or 0 if absent / not an array. Mirrors
-# _extract_messages' depth scan.
+# the depth scan of a messages array.
 # 2.9.17: the top-level "requests" through _top_key_value. The raw scan needed the exact bytes `"requests":` (a
 # space before the colon failed) and took the first match anywhere in the body.
 fn _batch_extract_requests(body_ptr, body_len) {
