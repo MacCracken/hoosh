@@ -24,7 +24,7 @@
 - [ADR-002: Cryptographic Audit Chain](decisions/002-cryptographic-audit-chain.md) — HMAC-SHA256 linked chain for tamper-proof logging
 - [ADR-003: Majra Messaging](decisions/003-majra-messaging.md) — priority queues, pub/sub events, heartbeat tracking
 - [ADR-004: Auth and Security](decisions/004-auth-and-security.md) — bearer tokens, rate limiting, TLS pinning, secret management
-- [ADR-005: MCP via Bote + Szál](decisions/005-mcp-via-bote.md) — MCP tool use via bote (protocol) + szál (54 tools in 15 groups since 2.12.1, behind `[mcp] tools` and `[[auth]]`)
+- [ADR-005: MCP via Bote + Szál](decisions/005-mcp-via-bote.md) — MCP tool use via bote (protocol) + szál (54 tools in 15 groups since 2.12.1, behind `[mcp] tools` and `[auth]`)
 - [ADR-006: Kavach Tool Sandbox](decisions/006-kavach-tool-sandbox.md) — sandboxed tool execution with secret scanning
 - [ADR-007: Cyrius 6 Modernization](decisions/007-cyrius-6-modernization.md) — toolchain/scaffolding to Cyrius 6.x
 - [ADR-008: Persistence via Patra](decisions/008-persistence-via-patra.md) — opt-in audit-chain + budget persistence
@@ -44,6 +44,14 @@
 - [ADR-022: Tools beside reasoning go to OpenAI's Responses API](decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md) — which requests go to `/v1/responses`, the sealed reasoning through the client and in hoosh's memory, what is not carried
 - [ADR-023: A request is a tree of spans](decisions/023-a-request-is-a-tree-of-spans.md) — the request's span and its children, whose id a provider is sent, OTLP as JSON or protobuf
 - [ADR-024: A connection is kept for the next request](decisions/024-a-connection-is-kept-for-the-next-request.md) — which requests share connections, when one is sent twice and why, `TCP_NODELAY` everywhere, round trips measured
+
+- [ADR-025: Who may call the gateway](decisions/025-who-may-call-the-gateway.md) — web pages by `cors_origins`, `Host` on loopback, no open listener without a word, verbs
+- [ADR-026: The config is the file](decisions/026-the-config-is-the-file.md) — one table of what a config may be, refusal in place of silence, what a reload does
+
+## Guides
+
+- [From 2.15 to 3.0](guides/upgrade-to-3.0.md) — every change that a client or a config can notice, with what to write instead
+- [Running hoosh as a service](guides/running-as-a-service.md) — a unit file, exit codes, how to ask whether it is well, reload, stop, files, containers
 
 ## Examples
 

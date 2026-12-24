@@ -37,8 +37,8 @@ Hoosh proxies API keys to paid providers and handles user inference data. It nee
 > bundle (a sandhi trust store; sandhi keeps a single bundle, so several paths
 > refuse the config), and `client_cert` + `client_key` are sandhi mTLS. A missing
 > file or half an mTLS pair refuses the config instead of logging and continuing
-> with the system roots. `rate_limit_rpm` is accepted alongside `rate_limit`.
-> 2.15.5 warns of it, and 3.0.0 takes it away.
+> with the system roots. The key was `rate_limit_rpm` or `rate_limit` through
+> 2.x, and is `rate_limit` alone since 3.0.0.
 
 ### Secret Management
 
@@ -66,3 +66,12 @@ Hoosh proxies API keys to paid providers and handles user inference data. It nee
   else's, so that is a warning.
 - **A key does not come back in an error.** Gemini's went in the URL and goes in a header now. A provider that repeats a key in its answer has
   it replaced by `***` before the client or the log gets it (`key_hide`).
+
+## Update (3.0.0): no tokens, no other machines
+
+- **An open listener without tokens does not start.** "Empty token list = auth disabled (with startup warning)" holds on loopback only, and there `Host`
+  is checked. Anywhere else hoosh exits 1, until the config has tokens or says `tokens = []`.
+- **A web page needs to be named** in `[server] cors_origins`. Both are in [ADR 025](025-who-may-call-the-gateway.md).
+- **`$NAME` in `[auth] tokens` is the variable's value,** and one that is not set refuses the config
+  ([ADR 026](026-the-config-is-the-file.md)). Through 2.x the text was itself the token.
+- **More than 32 tokens refuse the config.** The rest were left out, with a warning.

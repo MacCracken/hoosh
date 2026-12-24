@@ -68,13 +68,13 @@ fn _retry_wait(cfg, attempt) {
 
 # Retry provider_forward with backoff.
 # Returns result pointer (same as provider_forward) or 0.
-fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen) {
+fn retry_forward(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
     var tries[8];
     store64(&tries, 0);
     var again = 0;
     # 2.12.5: refused over one parameter, which the options now have right: no wait, and no attempt used.
     while (again <= FWD_AGAIN_MAX) {
-        var r = retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen, &tries);
+        var r = retry_forward_again(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, &tries);
         if (r != FWD_AGAIN) { return r; }
         again = again + 1;
     }
@@ -84,7 +84,7 @@ fn retry_forward(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_l
 # retry_forward that answers FWD_AGAIN when it has put the request right, for the caller to send it (2.13.1, a remote
 # stream). tries[0] is the attempts used so far, 0 at first: one client's request has max_retries of them, however often
 # it is put right.
-fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen, tries) {
+fn retry_forward_again(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, tries) {
     var max = retry_max(cfg);
     var attempt = load64(tries);
     var sp[SPAN_SIZE];                     # 2.15.0: each time a provider is asked is a span
@@ -92,7 +92,7 @@ fn retry_forward_again(cfg, route, model, prompt, msg_raw, msg_len, tools_raw, t
         if (client_gone() == 1) { return 0; }        # 2.13.2: nothing is asked for a client that has left
         span_child(&sp);
         var result = provider_forward(
-          route, model, prompt, msg_raw, msg_len, tools_raw, tools_len, gen);
+          route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
         forward_span_end(&sp, route, model, result != 0 && result != FWD_PERMANENT && result != FWD_AGAIN, 0);
         # 2.5.3: a permanent failure (4xx that is not 408/429) is returned as
         # FWD_PERMANENT and ends the loop immediately — retrying a 400/401/404

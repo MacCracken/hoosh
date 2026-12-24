@@ -24,6 +24,8 @@ cat > "$T/hoosh.cyml" <<'EOF'
 bind = "127.0.0.1"
 port = 8088
 health_check_interval_secs = 0
+[auth]
+tokens = ["shutdown-smoke"]    # any-addr does not start without one (3.0.0)
 EOF
 
 fail=0
@@ -43,7 +45,8 @@ run_case() {
         echo "FAIL $name: the gateway never answered on port $port"; cat "$log"; fail=1; wait "$tpid"; return
     fi
     if [ "$reload" = "1" ]; then
-        curl -s -X POST "http://127.0.0.1:$port/v1/admin/reload" >/dev/null
+        st=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer shutdown-smoke" -X POST "http://127.0.0.1:$port/v1/admin/reload")
+        [ "$st" = 200 ] || { echo "FAIL $name: the reload was answered $st"; fail=1; }
     fi
     local gpid
     gpid=$(pgrep -P "$tpid" | head -1)

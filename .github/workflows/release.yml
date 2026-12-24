@@ -60,13 +60,16 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           cp build/hoosh "hoosh-${TAG}-x86_64-linux"
           # 2.9.2: the hardware endpoints read ai-hwaccel's data files at run time
-          # (POST /v1/hardware/cost, POST /v1/hardware/models, /compatible-models).
+          # (POST /v1/hardware/cost, POST /v1/hardware/models).
           # Ship them beside the binary: extract the tarball anywhere and point
           # [hardware] data_dir (or AI_HWACCEL_DATA_DIR) at the directory that
           # CONTAINS data/.
           test -s data/cloud_pricing.json && test -s data/models.json
           tar -czf "hoosh-${TAG}-data.tar.gz" data/cloud_pricing.json data/models.json
-          sha256sum "hoosh-${TAG}-x86_64-linux" "hoosh-${TAG}-data.tar.gz" > SHA256SUMS
+          # 3.0.0: the binary holds the CMU dictionary's words (shabdakosh, since 2.12.2), and the dictionary's licence
+          # asks that its notice go with a binary. A release without it fails here.
+          grep -q "Carnegie Mellon" LICENSE-CMUDICT
+          sha256sum "hoosh-${TAG}-x86_64-linux" "hoosh-${TAG}-data.tar.gz" LICENSE LICENSE-CMUDICT > SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -75,4 +78,6 @@ jobs:
           files: |
             hoosh-*-x86_64-linux
             hoosh-*-data.tar.gz
+            LICENSE
+            LICENSE-CMUDICT
             SHA256SUMS

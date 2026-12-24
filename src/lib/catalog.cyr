@@ -1042,7 +1042,8 @@ fn catalog_config_find(model) {
 # Seconds between refreshes ([catalog] refresh_secs). 0 = only at startup, on a reload and on
 # POST /v1/models/refresh. Six hours by default: model lists change on the order of weeks, each refresh is one
 # unbilled GET per route, and a list that did change is kept for good, beside the one before it.
-var _cat_refresh_s = 21600;
+const CAT_REFRESH_S = 21600;
+var _cat_refresh_s = CAT_REFRESH_S;
 var _cat_last_ms = 0;
 var _cat_running = 0;
 

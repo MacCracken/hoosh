@@ -244,10 +244,10 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
 # preflight (2.15.5), whose path begins with its method.
 CHAT = '{"model": "llama3", "messages": [{"role": "user", "content": "sweep @"}]}'
 SWEEP = [
-    ("OPTIONS /v1/chat/completions", None), ("/v1/health", None), ("/v1/health/providers", None), ("/v1/health/heartbeat", None), ("/v1/models", None),
-    ("/v1/models/catalog", None), ("/api/tags", None), ("/v1/costs", None), ("/v1/audit", None), ("/v1/cache/stats", None),
+    ("OPTIONS /v1/chat/completions", None), ("/v1/health", None), ("/v1/health/providers", None), ("/v1/models", None),
+    ("/v1/models/catalog", None), ("/v1/costs", None), ("/v1/audit", None), ("/v1/cache/stats", None),
     ("/v1/tools/list", None), ("/v1/events/recent", None), ("/v1/tokens/pools", None), ("/v1/queue/status", None),
-    ("/v1/hardware", None), ("/v1/hardware/models", None), ("/v1/hardware/compatible-models", None),
+    ("/v1/hardware", None), ("/v1/hardware/models", None), ("HEAD /v1/models", None), ("GET /v1/admin/reload", None),
     ("/v1/hardware/telemetry", None), ("/metrics", None), ("/", None), ("/nowhere/@", None),
     ("/v1/tokens/check", '{"pool": "default", "tokens": 1}'), ("/v1/tokens/check", '{"pool": "none @", "tokens": 1}'),
     ("/v1/tokens/check", '{"pool"'), ("/v1/tokens/reserve", '{"pool": "default", "tokens": 1}'),
@@ -255,7 +255,6 @@ SWEEP = [
     ("/v1/hardware/models", '{"model": "Llama"}'), ("/v1/hardware/models", '{"quantization": "int4"}'),
     ("/v1/hardware/placement", '{"model": "llama-7b"}'), ("/v1/hardware/placement", '{"model": "llama-70b"}'),
     ("/v1/hardware/cost", '{"model": "70b"}'),
-    ("/v1/hardware/training-estimate", '{"model": "7b", "method": "lora"}'),
     ("/v1/hardware/model-format", "GGUF\x03\0\0\0\x01\0\0\0\0\0\0\0" + "\0" * 16),
     ("/v1/hardware/requirement-match", '{"requirement": "gpu"}'),
     ("/v1/hardware/simulate", '{"model_params": 7000000000, "add_devices": [{"memory_bytes": 24000000000}]}'),
@@ -263,7 +262,7 @@ SWEEP = [
     ("/v1/cost/recommend", '{"input_tokens": 1000, "max_output_tokens": @}'),
     ("/v1/embeddings", '{"model": "llama3", "input": "sweep @"}'), ("/v1/embeddings", '{"model": "none", "input": "x"}'),
     ("/v1/models/pull", '{"model": "llama3"}'), ("/v1/models/delete", '{"model": "llama3"}'),
-    ("/v1/training/status", '{"job_id": "j@", "status": "running"}'),
+    ("/v1/tokens/report", '{"pool": "default"}'), ("/v1/chat/completions", '{"model": "llama3", "prompt": "x"}'),
     ("/v1/tools/call", '{"name": "none", "arguments": {}}'),
     ("/v1/chat/completions", CHAT), ("/v1/chat/completions", CHAT.replace("sweep @", "sweep @ s").replace("{", '{"stream": true, ', 1)),
     ("/v1/chat/completions", '{"model": "none", "messages": [{"role": "user", "content": "x"}]}'),
@@ -331,7 +330,7 @@ def run(binary, n, stream, get=None, shape="ollama", prefill=0, cache_max=0, hit
     kind, pattern = ("anthropic", "claude-*") if shape == "claude" else ("ollama", "llama*")
     if FakeOllama.provider != "ollama":
         kind, pattern = FakeOllama.provider, "gpt-*" if FakeOllama.sealed else "llama*"
-    cfg = (f'[server]\nbind = "127.0.0.1"\nport = {port}\nhealth_check_interval_secs = 0\n\n'
+    cfg = (f'[server]\nbind = "127.0.0.1"\nport = {port}\nhealth_check_interval_secs = 0\n\n[[budgets]]\nname = "default"\ncapacity = 900000000000\n\n'
            f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{backend.server_address[1]}"\n'
            f'priority = 1\nmodels = ["{pattern}"]\n' + ('responses = true\n' if FakeOllama.sealed else ""))
     if cache_max > 0:

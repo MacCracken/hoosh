@@ -9,22 +9,24 @@
 
 | | |
 |---|---|
-| **Version** | **2.15.5**, the last of 2.x: the closeout audit and its fixes ([report](../audit/2026-12-23-audit.md)), and connections to providers that are kept for the next request ([ADR 024](../decisions/024-a-connection-is-kept-for-the-next-request.md)). 3.0.0 is next. What each release before it brought is in the [CHANGELOG](../../CHANGELOG.md) |
+| **Version** | **3.0.0**: who may call the gateway ([ADR 025](../decisions/025-who-may-call-the-gateway.md)), a config that is checked ([ADR 026](../decisions/026-the-config-is-the-file.md)), and refusals that say whose they are. What it breaks is in the [upgrade guide](../guides/upgrade-to-3.0.md). What each release before it brought is in the [CHANGELOG](../../CHANGELOG.md) |
 | **Toolchain** | Cyrius pin **6.7.24** (`cyrius.cyml`); `ai-hwaccel` **2.5.6**; `tentib` **1.5.2** (brings `rosnet` 1.4.1 and `tyche` 1.2.2); `cmdit` **1.5.1** (since 2.12.0); speech since 2.12.2: `shabda` **3.2.0**, `shabdakosh` **3.2.0**, `varna` **2.6.0**, `svara` **3.14.0**, `hisab` **3.6.0**, `naad` **2.3.5**, `goonj` **2.3.2**; vendored `bote-core` **3.8.15** (since 2.10.1), `majra` **2.13.0**, `szal-mcp` **2.3.3** (since 2.12.3, on AGNOS too; one private function renamed on the way in since 2.12.4); each the latest tag on 2026-12-22 but `rosnet` and `tyche`, which are the ones tentib pins (1.4.2 and 1.2.3 are out) |
 | **Binary** (x86_64 static ELF) | ~2.8 MB under `CYRIUS_DCE=1` (the release build; 3.9 MB in 2.12.3, before cyrius 6.7.21's dead-code elimination) |
-| **Source** | ~29,000 lines / 61 files (`src/main.cyr`, 59 `src/lib/*.cyr`, and `src/client/client.cyr`, which the gateway does not include) + 3 vendored distlib bundles |
-| **Tests** | 5479 assertions, 347 groups (`tests/hoosh.tcyr`), and 74 for the client bundle (`tests/client.tcyr`); 55 of 59 `src/lib` modules are included for real (`scripts/coverage.sh` lists them); no copies of `src/` code remain; `scripts/wire-smoke.py` reads a real gateway as a strict client does (1957 checks); `scripts/memory-growth.py` measures what each path and keeper keeps per request (`--speech` since 2.12.2, `--prompt-cache` since 2.13.0, `--recommend` since 2.13.3, `--responses` and `--tool-args` since 2.14.1, `--semantic` since 2.15.1, `--post` and `--sweep` since 2.15.2) |
+| **Source** | ~29,900 lines / 63 files (`src/main.cyr`, 61 `src/lib/*.cyr`, and `src/client/client.cyr`, which the gateway does not include) + 3 vendored distlib bundles |
+| **Tests** | 5938 assertions, 352 groups (`tests/hoosh.tcyr`), and 74 for the client bundle (`tests/client.tcyr`); 57 of 61 `src/lib` modules are included for real (`scripts/coverage.sh` lists them); no copies of `src/` code remain; `scripts/wire-smoke.py` reads a real gateway as a strict client does (2670 checks); `scripts/memory-growth.py` measures what each path and keeper keeps per request (`--speech` since 2.12.2, `--prompt-cache` since 2.13.0, `--recommend` since 2.13.3, `--responses` and `--tool-args` since 2.14.1, `--semantic` since 2.15.1, `--post` and `--sweep` since 2.15.2) |
 | **Benchmarks** | 73 (`tests/hoosh.bcyr`), on the real `src/` code since 2.9.24; each release's numbers in `bench-history.csv` and `benchmarks.md` (release gate) |
 | **Fuzz** | 6 targets (`fuzz/*.fcyr`). Four run hoosh's own code: a client's messages into each provider's body, a chat's settings and a batch's items (`inference_request`, 2.15.5), tool-call arguments, and the trace context. `batch_split` and `message_content` are copies of older code that those four now cover |
-| **Coverage** | symbol coverage 55% (807/1449; `scripts/coverage.sh`, CI floor 30%) |
+| **Coverage** | symbol coverage 54% (831/1524; `scripts/coverage.sh`, CI floor 30%) |
 | **Providers** | 19 (9 local incl. vLLM/TensorRT-LLM/ONNX + Whisper, a type no endpoint uses yet; 2 in-process: tentib since 2.11.0, svara (speech only) since 2.12.2; 8 remote) |
-| **ADRs** | 24 (`docs/decisions/`) |
-| **Model catalog** | live per route (Anthropic / Gemini / OpenAI-compatible / Ollama lists), refreshed at startup, on reload, on `POST /v1/models/refresh` and every 6 h; compiled fallback table refreshed 2026-10-09 (110 metadata rows, 95 price rows, read again 2026-12-21; the four OpenAI models only `/v1/responses` serves added 2026-12-22) |
+| **ADRs** | 26 (`docs/decisions/`) |
+| **Config** | 73 keys in 20 sections, one table (`src/lib/cfgkeys.cyr`); what is not in it refuses the file |
+| **Model catalog** | live per route (Anthropic / Gemini / OpenAI-compatible / Ollama lists), refreshed at startup, on reload, on `POST /v1/models/refresh` and every 6 h; compiled fallback table refreshed 2026-12-23 (113 metadata rows, 97 price rows; a price can have the day it changes) |
 | **Concurrency** | one pool of `[server] workers` threads, 16 when omitted (2.13.3; 7 before), which wait on the queue; sigil has had no limit on concurrent crypto since 3.14.0; accept loop enqueues — [ADR 011](../decisions/011-multithreaded-accept-loop.md); on a target with no second thread (AGNOS) the accept loop runs each job itself ([ADR 011](../decisions/011-multithreaded-accept-loop.md)'s 2.10.1 addendum) |
 
 ## Open
 
-What is planned is in [roadmap.md](roadmap.md): 3.0.0 follows. What waits on an upstream or on demand is there too.
+What is planned is in [roadmap.md](roadmap.md): 3.0.x to 3.4.0, and what is collected for 4.0.0. What waits on an upstream or on demand is there
+too.
 
 **Run for real in 2.15.5,** where it had only ever been tests and stand-ins ([how](../audit/2026-12-23-audit.md#what-was-run-for-real)):
 - the shapes of OpenAI's chat completions, `/v1/responses` and Anthropic's Messages, and Ollama's own, at a real Ollama server;

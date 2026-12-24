@@ -83,6 +83,7 @@ include "src/lib/http_server.cyr"
 include "src/lib/urlparse.cyr"      # 2.8.0: scheme-aware host/port (the remote health probe read localhost:80)
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"   # 2.13.2: the client, looked at while a provider is silent (ADR 018)
+include "src/lib/callers.cyr"       # 3.0.0: what may be asked, and by whom (ADR 025)
 # 2.6.5: byte-level JSON field readers, lifted out of provider.cyr so the test binary can reach them
 # (provider.cyr references `_router`, a global defined below, so it cannot be included by tests).
 include "src/lib/jsonlite.cyr"
@@ -121,6 +122,7 @@ include "src/lib/batch.cyr"
 include "src/lib/pool.cyr"
 include "src/lib/mcp.cyr"
 include "src/lib/cli.cyr"          # 2.12.0: the command line through cmdit, a pure parse the tests drive
+include "src/lib/cfgkeys.cyr"      # 3.0.0: what a config may say (ADR 026)
 include "src/lib/cfgparse.cyr"     # 2.9.18: config.cyr's self-contained helpers, includable by the tests
 include "src/lib/config.cyr"
 
@@ -131,7 +133,6 @@ include "src/lib/config.cyr"
 var _router = 0;
 var _budget = 0;
 var _cache = 0;
-var _auth_tokens = 0;
 var _config_path = "hoosh.cyml";   # overridable with -c/--config (2.5.8)
 var _http_port = 8088;
 # Listen address, packed network-byte-order IPv4. Defaults to LOOPBACK
@@ -147,8 +148,6 @@ var _warming = 0;
 # ================================================================
 # HTTP route dispatch
 # ================================================================
-
-# _requires_post (the POST-only, body-taking paths) is reqparse.cyr's since 2.9.21, so the tests check its list.
 
 #ifdef HOOSH_ALLOC_PROBE
 # alloc_used() in decimal, read before anything of this answer is built; the answer itself takes nothing.
@@ -167,19 +166,8 @@ fn http_route(cfd, method, path, buf, buf_len) {
     # Reset per request (the worker is reused); a root's id is minted when the
     # first outgoing header or span needs it.
     trace_begin(buf, buf_len);
-    # CORS preflight
-    if (streq(method, "OPTIONS") == 1) {
-        # 2.15.5: on this stack. It was built and copied on the heap that never frees, 720 bytes for each preflight, and
-        # anybody may send one: it is answered before the token is looked at.
-        var ohdr[SB_HDR];
-        var obuf[256];
-        var o = sb_on(&ohdr, &obuf, 256);
-        str_builder_add_cstr(o, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n");
-        str_builder_add_cstr(o, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-        str_builder_add_cstr(o, "Access-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n");
-        sys_write(cfd, sb_cstr(o), sb_len(o));
-        return 0;
-    }
+    # A browser's question before a page's request (callers.cyr). It carries no token.
+    if (streq(method, "OPTIONS") == 1) { return http_options(cfd, path, buf, buf_len); }
 
     # Auth check (skip health + metrics: req_needs_token, which pool.cyr asks too)
     if (req_needs_token(method, path) == 1) {
@@ -189,21 +177,11 @@ fn http_route(cfd, method, path, buf, buf_len) {
         }
     }
 
-    # Method enforcement (2.5.2). rust-old got this free from axum's
-    # get()/post() builders; the flat chain below dispatches on path alone, so a
-    # GET to a body-taking route used to reach the handler with no body and
-    # answer a confusing 400 ("empty request body") instead of 405.
-    #
-    # Deliberately one-sided: only the routes that REQUIRE a body are enforced.
-    # Gating the GET routes too would turn a POST that works today (the chain
-    # ignores the verb, and an ignored body is harmless) into a 405 — a
-    # breaking change for consumers, with no correctness win.
-    if (streq(method, "POST") != 1) {
-        if (_requires_post(path) == 1) {
-            hlog_warn("route: body-taking path reached with a non-POST verb");
-            return http_method_not_allowed(cfd, "POST");
-        }
-    }
+    # The path's verbs (3.0.0, callers.cyr). Through 2.15.5 only the paths that take a body looked at the verb, and a
+    # GET of any other did what its POST does.
+    var verbs = path_verbs(path);
+    if (verbs == 0) { return http_not_found(cfd); }
+    if ((verb_of(method) & verbs) == 0) { return http_method_not_allowed(cfd, verbs); }
 
     # GET routes
     #ifdef HOOSH_ALLOC_PROBE
@@ -213,11 +191,9 @@ fn http_route(cfd, method, path, buf, buf_len) {
     #endif
     if (streq(path, "/v1/health") == 1) { return handle_health(cfd); }
     if (streq(path, "/v1/health/providers") == 1) { return handle_health_providers(cfd); }
-    if (streq(path, "/v1/health/heartbeat") == 1) { return handle_heartbeat(cfd); }
     if (streq(path, "/v1/models") == 1) { return handle_models(cfd); }
     if (streq(path, "/v1/models/catalog") == 1) { return handle_models_catalog(cfd); }
     if (streq(path, "/v1/models/refresh") == 1) { return handle_models_refresh(cfd); }
-    if (streq(path, "/api/tags") == 1) { return handle_ollama_tags(cfd); }
     if (streq(path, "/v1/costs") == 1) { return handle_costs(cfd); }
     if (streq(path, "/v1/audit") == 1) { return handle_audit(cfd); }
     if (streq(path, "/v1/cache/stats") == 1) { return handle_cache_stats(cfd); }
@@ -227,13 +203,12 @@ fn http_route(cfd, method, path, buf, buf_len) {
     if (streq(path, "/v1/queue/status") == 1) { return handle_queue_status(cfd); }
     if (streq(path, "/v1/hardware") == 1) { return handle_hardware(cfd); }
     if (streq(path, "/v1/hardware/models") == 1) {
-        # 2.7.0: POST is rust-old's per-model form; GET keeps the size table.
+        # A POST asks of the catalogue's models, a GET of six sizes.
         if (streq(method, "POST") == 1) {
             return handle_hw_models_post(cfd, req_parse_body(buf, buf_len), req_body_len(buf, buf_len));
         }
         return handle_hw_models(cfd);
     }
-    if (streq(path, "/v1/hardware/compatible-models") == 1) { return handle_hw_compatible(cfd); }
     if (streq(path, "/v1/hardware/telemetry") == 1) { return handle_hw_telemetry(cfd); }
     if (streq(path, "/metrics") == 1) { return handle_metrics(cfd); }
 
@@ -259,8 +234,8 @@ fn http_route(cfd, method, path, buf, buf_len) {
     if (streq(path, "/v1/admin/reload") == 1) {
         # 2.15.5: a file that is refused is a 500, and nothing of it is in force (config.cyr config_reload).
         if (config_reload() == 0) {
-            return http_error(cfd, "500", "Internal Server Error",
-              "the config was not reloaded, and the running one is kept: the gateway's log says why");
+            return http_error_as(cfd, "500", "Internal Server Error",
+              "the config was not reloaded, and the running one is kept: the gateway's log says why", "config_refused");
         }
         var body = "{\"status\":\"reloaded\"}";
         return http_ok(cfd, body, strlen(body));
@@ -284,10 +259,6 @@ fn http_route(cfd, method, path, buf, buf_len) {
     if (streq(path, "/v1/hardware/cost") == 1) {
         var cb = req_parse_body(buf, buf_len);
         return handle_hw_cost(cfd, cb, req_body_len(buf, buf_len));
-    }
-    if (streq(path, "/v1/hardware/training-estimate") == 1) {
-        var trb = req_parse_body(buf, buf_len);
-        return handle_hw_training(cfd, trb, req_body_len(buf, buf_len));
     }
     if (streq(path, "/v1/hardware/model-format") == 1) {
         var mfb = req_parse_body(buf, buf_len);
@@ -322,13 +293,6 @@ fn http_route(cfd, method, path, buf, buf_len) {
         var mdb = req_parse_body(buf, buf_len);
         return handle_model_delete(cfd, mdb, req_body_len(buf, buf_len));
     }
-    if (streq(path, "/v1/training/status") == 1) {
-        var tsb = req_parse_body(buf, buf_len);
-        return handle_synapse_training(cfd, tsb, req_body_len(buf, buf_len));
-    }
-    if (streq(path, "/v1/catalog/sync") == 1) {
-        return handle_synapse_sync(cfd);
-    }
     if (streq(path, "/v1/cost/estimate") == 1) {
         var ceb = req_parse_body(buf, buf_len);
         return handle_cost_estimate(cfd, ceb, req_body_len(buf, buf_len));
@@ -346,18 +310,13 @@ fn http_route(cfd, method, path, buf, buf_len) {
         return handle_batch(cfd, bbb, req_body_len(buf, buf_len));
     }
     # /v1/batch/{id}  (GET progress)  and  /v1/batch/{id}/cancel  (POST)
-    var plen = strlen(path);
-    if (plen > 10) {
-        if (memeq(path, "/v1/batch/", 10) == 1) {
-            if (plen > 17 && memeq(path + plen - 7, "/cancel", 7) == 1) {
-                var idlen = plen - 17;
-                var bid = alloc_via(req_arena(), idlen + 1);
-                memcpy(bid, path + 10, idlen);
-                store8(bid + idlen, 0);
-                return handle_batch_cancel(cfd, bid);
-            }
-            return handle_batch_get(cfd, path + 10);
-        }
+    if (memeq(path, "/v1/batch/", 10) == 1) {
+        var idlen = _batch_cancel_len(path);
+        if (idlen == 0) { return handle_batch_get(cfd, path + 10); }
+        var bid = alloc_via(req_arena(), idlen + 1);
+        memcpy(bid, path + 10, idlen);
+        store8(bid + idlen, 0);
+        return handle_batch_cancel(cfd, bid);
     }
 
     # Root
@@ -410,8 +369,45 @@ fn accept_wait(e) {
     return 0;
 }
 
+# 1 when hoosh may not listen where it is to, with the reason on stderr: serve ends, and `hoosh info -c <file>` says so
+# beforehand.
+fn _listen_refused() {
+    if (_http_bind < 0) {
+        var nob = "error: --bind takes an IPv4 address to listen on, or a name of one\n";
+        sys_write(2, nob, strlen(nob));
+        return 1;
+    }
+    # 3.0.0: a gateway that other machines reach, and that asks nobody for a token, spends its owner's keys for whoever
+    # finds it. Through 2.x that was two lines of warning (2.5.11). Whoever wants it writes `tokens = []`.
+    if (addr_is_here(_http_bind) == 1 || auth_open() == 0 || _auth_none_said == 1) { return 0; }
+    var open = str_builder_new();
+    str_builder_add_cstr(open, "error: hoosh would listen on ");
+    str_builder_add_cstr(open, bind_addr_str(_http_bind));
+    str_builder_add_cstr(open, ", where other machines reach it, and has no tokens to ask them for.\n");
+    str_builder_add_cstr(open, "Write `tokens = [\"...\"]` in [auth] of the config, ");
+    str_builder_add_cstr(open, "or `tokens = []` to let everybody in.\n");
+    var osv = str_builder_build(open);
+    sys_write(2, str_data(osv), str_len(osv));
+    return 1;
+}
+
+# 3.0.0: which address and port, and on stderr. It was "error: failed to bind" on stdout, which a service manager may
+# throw away.
+fn _serve_no_port() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "error: hoosh cannot listen on ");
+    str_builder_add_cstr(sb, bind_addr_str(_http_bind));
+    str_builder_add_cstr(sb, ":");
+    str_builder_add_int(sb, _http_port);
+    str_builder_add_cstr(sb, ": another program has that port, or this machine has no such address\n");
+    var sv = str_builder_build(sb);
+    sys_write(2, str_data(sv), str_len(sv));
+    return 1;
+}
+
 fn cmd_serve(port) {
     _http_port = port;
+    if (_listen_refused() == 1) { return 1; }
     var sfd_r_t, sfd_r_v = tcp_socket();
     if (is_err_result(sfd_r_t) == 1) { println("error: failed to create socket"); return 1; }
     var sfd = sfd_r_v;
@@ -421,13 +417,14 @@ fn cmd_serve(port) {
     sock_reuse(sfd);
 
     var br_t, br_v = sock_bind(sfd, _http_bind, _http_port);
-    if (is_err_result(br_t) == 1) { println("error: failed to bind"); return 1; }
+    if (is_err_result(br_t) == 1) { return _serve_no_port(); }
 
     var lr_t, lr_v = sock_listen(sfd, 128);
-    if (is_err_result(lr_t) == 1) { println("error: failed to listen"); return 1; }
+    if (is_err_result(lr_t) == 1) { return _serve_no_port(); }
     _listen_fd = sfd;
     _listen_addr = _http_bind;
     _listen_port = _http_port;
+    callers_listen(_http_bind);
 
     # Ignore SIGPIPE (2.4.13): hoosh runs its OWN accept loop and writes SSE chunks with bare `sys_write`
     # (MSG_NOSIGNAL-less), so a client that disconnects MID-STREAM — e.g. thoth's Esc-interrupt aborting a streaming
@@ -442,16 +439,8 @@ fn cmd_serve(port) {
     # instead of answering the hardware endpoints with silent empty lists.
     hw_check_data_files();
 
-    # 2.5.11: auth is fail-open by design — no configured tokens means allow all
-    # (rust-old behaved the same, and it is the right default for a loopback
-    # sidecar). It stops being right the moment the listener is reachable from
-    # off-box, so say so loudly instead of leaving it to be discovered.
-    if (_http_bind != 0x0100007F) {
-        if (vec_len(_auth_tokens) == 0) {
-            hlog_warn("SECURITY: listening off-loopback with NO auth tokens — every caller is allowed");
-            sys_write(2, "WARNING: bound to a non-loopback address with no [[auth]] tokens.\n", 66);
-            sys_write(2, "         Every client on the network can use this gateway.\n", 59);
-        }
+    if (_listens_here == 0 && auth_open() == 1) {        # as the config says: tokens = []
+        hlog_warn("SECURITY: every machine that reaches this gateway may use it: [auth] has tokens = []");
     }
 
     sys_write(1, "hoosh v", 7);
@@ -606,15 +595,31 @@ fn cmd_serve(port) {
 # CLI commands
 # ================================================================
 
+# The names a [[providers]] `type` can have, of those that hoosh takes for local or of the others.
+fn _info_types(what, local) {
+    sys_write(1, what, strlen(what));
+    var n = 0;
+    var i = 0;
+    while (i < PROV_COUNT) {
+        if (provider_is_local(i) == local) {
+            if (n > 0) { sys_write(1, ", ", 2); }
+            sys_write(1, provider_name(i), strlen(provider_name(i)));
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    println("");
+    return 0;
+}
+
 fn cmd_info() {
     sys_write(1, "hoosh v", 7);
     println(HOOSH_VERSION);
     println("");
     println("AI inference gateway — multi-provider LLM routing");
     println("");
-    println("Local providers: ollama, llamacpp, synapse, lmstudio, localai");
-    println("Remote providers: openai, anthropic, deepseek, mistral,");
-    println("                  groq, grok, openrouter, google");
+    _info_types("Local providers: ", 1);          # 3.0.0: all 19, from the table; it named 13
+    _info_types("Remote providers: ", 0);
     println("");
     sys_write(1, "Default port: ", 14);
     fmt_int(_http_port);
@@ -633,7 +638,7 @@ fn cmd_info() {
             println(accel_name(profile_accel_type(best)));
         }
     }
-    return 0;
+    return _listen_refused();                    # 3.0.0: serve would not start with this config
 }
 
 fn cmd_models() {
@@ -756,8 +761,9 @@ fn cmd_infer(model, prompt) {
     # 2.15.5: a quote or a line end in the prompt went into the body as it was, which was then no JSON.
     var ask = str_builder_new();
     _json_emit_escaped(ask, prompt);
+    var msgs = _prompt_messages(req_arena(), to_cstr(str_builder_build(ask)));
     # 2.5.0: no thinking on CLI infer
-    var result = provider_forward(route, model, to_cstr(str_builder_build(ask)), 0, 0, 0, 0, 0);
+    var result = provider_forward(route, model, msgs, strlen(msgs), 0, 0, 0);
     # <= 0 covers both the retryable (0) and permanent (FWD_PERMANENT) failures.
     if (result <= 0) {
         println("error: inference failed");
@@ -952,8 +958,8 @@ fn cmd_help() {
     println("Usage: hoosh [-c <file>] [<command>] [options] [args]");
     println("");
     println("Commands:");
-    println("  serve [port]       start the gateway server (the default command; port 8088)");
-    println("    -p, --port <n>     listen port");
+    println("  serve              start the gateway server (the default command)");
+    println("    -p, --port <n>     listen port (default: 8088)");
     println("        --bind <addr>  listen address (default: 127.0.0.1)");
     println("  models             list models");
     println("  health             check provider connectivity");
@@ -1099,6 +1105,19 @@ fn _cli_answer(cli) {
 # Main
 # ================================================================
 
+# One line on stderr about the config's file, and the exit code for it.
+fn _config_error(what) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "error: ");
+    str_builder_add_cstr(sb, what);
+    str_builder_add_cstr(sb, " ");
+    str_builder_add_cstr(sb, _config_path);
+    str_builder_add_cstr(sb, "\n");
+    var s = str_builder_build(sb);
+    sys_write(2, str_data(s), str_len(s));
+    return 1;
+}
+
 fn main() {
     alloc_init();
     args_init();
@@ -1130,19 +1149,14 @@ fn main() {
     }
 
     # Initialize state
-    _budget = budget_new();
-    budget_add_pool(_budget, pool_new("default", 10000000));
+    _budget = budget_new();              # 3.0.0: no pool but those the config names. There was one of 10,000,000 tokens
     _cache = cache_new(10000, 1, 300);   # 300 s TTL default, matching hoosh.cyml
     _auth_tokens = vec_new();
     _retry_cfg = retry_config_default();
     # _audit_chain is built AFTER load_config below, from [audit]. It used to be
     # created here with a key compiled into the binary.
 
-    # Default router: single ollama route
-    var default_routes = alloc(8);
-    store64(default_routes, route_new(PROV_OLLAMA, 1, "http://localhost:11434"));
-    _router = router_new(default_routes, 1, STRAT_PRIORITY);
-    _met_providers = 1;
+    _router = _config_default_router();
 
     # Log level from the environment (2.5.8) — the RUST_LOG equivalent. Read
     # before load_config so config-parse problems are logged at the level asked
@@ -1152,6 +1166,7 @@ fn main() {
         var lv = hlog_level_from_str(envlvl);
         if (lv >= 0) { sakshi_set_level(lv); }
     }
+    _log_level_start = sakshi_get_level();       # what a config without [logging] goes back to
 
     # -c/--config (2.5.8): an alternate config file, before or after the command (2.12.0).
     var cfgv = load64(cli + CLI_CONFIG);
@@ -1172,32 +1187,16 @@ fn main() {
     # 2.5.8: a config that is there but refused is fatal: its text cannot be read,
     # or _config_check (cfgparse.cyr) finds something it does not take. Silently
     # falling back to defaults meant a gateway with no providers, no auth and no
-    # budgets — looking healthy while serving nothing the operator asked for. A
-    # misspelt key or section is not found: bayan's reader reports no error, and
-    # hoosh passes over what it does not know. A file that is missing is still
-    # fine (defaults apply).
+    # budgets — looking healthy while serving nothing the operator asked for.
+    # 3.0.0: so is a key or a section that hoosh does not know (cfgkeys.cyr), and
+    # a file that -c names and that is not there. Without -c a missing hoosh.cyml
+    # is still fine: the defaults apply.
     # 2.15.5: one that is there and may not be opened is not. Its [auth] was not in force, and every caller was let in.
     var there = _config_there(_config_path);
-    if (there < 0) {
-        sys_write(2, "error: cannot open ", 19);
-        sys_write(2, _config_path, strlen(_config_path));
-        println("");
-        return 1;
-    }
-    if (there == 0 && cfgv != 0) {
-        var nsb = str_builder_new();
-        str_builder_add_cstr(nsb, "config: there is no such file, and the defaults are used: ");
-        str_builder_add_cstr(nsb, _config_path);
-        hlog_warn(to_cstr(str_builder_build(nsb)));
-    }
-    if (there == 1) {
-        if (load_config(_config_path) != 1) {
-            sys_write(2, "error: failed to parse ", 23);
-            sys_write(2, _config_path, strlen(_config_path));
-            println("");
-            return 1;
-        }
-    }
+    if (there < 0) { return _config_error("cannot open"); }
+    if (there == 0 && cfgv != 0) { return _config_error("there is no config at"); }
+    if (there == 0) { _config_start_only(0, 1); }          # what runs is what hoosh does without a config
+    if (there == 1 && load_config(_config_path) != 1) { return _config_error("hoosh cannot use the config"); }
 
     # Detect hardware accelerators, honoring [hardware].
     hw_init();
@@ -1231,15 +1230,12 @@ fn main() {
     # The command (cli.cyr parsed it; help and version have answered). A runtime failure exits 1.
     var verb = load64(cli + CLI_VERB);
     if (verb == CLI_V_SERVE) {
-        # --port/-p, else a bare positional port (the pre-2.5.8 form, until 3.0.0), else config.
+        # --port/-p, else config.
         var port = _http_port;
         if (load64(cli + CLI_PORT) != 0) { port = load64(cli + CLI_PORT); }
-        if (load64(cli + CLI_BARE_PORT) == 1) {
-            hlog_warn("serve: a port without -p goes in 3.0.0; write hoosh serve -p <port>");
-        }
         # --bind overrides [server] bind.
         var bv = load64(cli + CLI_BIND);
-        if (bv != 0) { _http_bind = host_addr(bv); }
+        if (bv != 0) { _http_bind = bind_addr(bv); }
         return cmd_serve(port);
     }
     var srv = load64(cli + CLI_SERVER);

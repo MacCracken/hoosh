@@ -1,0 +1,363 @@
+# cfgkeys.cyr — what a config may say: its sections, their keys, and what the value of each can be (3.0.0, ADR 026).
+#
+# bayan's reader reports no error, and through 2.x hoosh passed over what it did not know: a misspelt key left its
+# default in force, a strategy nobody has was `priority`, and `enabled = yes` was false. Each of them now refuses the
+# file, before any of it is in force (cfgparse.cyr _config_check). Every fault is in the log, not only the first.
+# Requires: bayan (TOML), cfgparse.cyr (_config_whole), types.cyr (provider_parse), catalog.cyr
+#           (catalog_usd_per_mtok_scaled), semantic.cyr (_sem_parse_num), hardware.cyr (_hw_backend_from_name), mcp.cyr
+#           (mcp_group_index), callers.cyr (cors_origin_err), logging.cyr.
+
+# 1 for a section that hoosh reads once, 2 for one that a file may have any number of, 0 for a name that is neither.
+fn _config_known(name) {
+    if (_config_word(name, CK_MANY()) == 1) { return 2; }
+    return _config_word(name, CK_ONCE());
+}
+fn CK_MANY() { return "budgets dlp_pattern models providers warming"; }
+fn CK_ONCE() {
+    return "audit auth cache catalog compression context dlp hardware logging mcp "
+        + "retry semantic_cache server storage telemetry";
+}
+
+# 1 when `name` is one of the words of `all`.
+fn _config_word(name, all) {
+    var n = str_len(name);
+    var i = 0;
+    while (load8(all + i) != 0) {
+        var w = i;
+        while (load8(all + i) != 0 && load8(all + i) != 32) { i = i + 1; }
+        if (i - w == n && memeq(all + w, str_data(name), n) == 1) { return 1; }
+        if (load8(all + i) == 32) { i = i + 1; }
+    }
+    return 0;
+}
+
+# The keys of a known section, each with a letter for its value; `!` is behind a key that has to be there.
+#   s  text                          b  true or false             n  a whole number, 0 or more
+#   i  a whole number                f  a number, 0 or more       p  a price, USD for a million tokens
+#   t  a provider's type             w  one of the words behind it
+#   d  a port                    a  an address to listen on
+#   l  a list of texts               o  origins     k  hardware backends     m  groups of MCP tools
+fn _config_keys(name) {
+    if (str_eq_cstr(name, "server") == 1) {
+        return "bind:a port:d strategy:wpriority|round-robin|lowest-latency|direct|roundrobin|lowest_latency "
+            + "health_check_interval_secs:n max_body_bytes:n workers:n cors_origins:o";
+    }
+    if (str_eq_cstr(name, "providers") == 1) {
+        return "type:t base_url:s api_key:s models:l priority:i enabled:b rate_limit:n max_tokens_limit:n "
+            + "catalog:wlive|static responses:b model_file:s tls_pinned_certs:l client_cert:s client_key:s";
+    }
+    if (str_eq_cstr(name, "models") == 1) {
+        return "id!:s input_per_mtok:p output_per_mtok:p cached_input_per_mtok:p context:n max_output:n "
+            + "vision:b tools:b reasoning:b listed:b tier:weconomy|standard|premium|reasoning "
+            + "kind:wchat|embedding|other";
+    }
+    if (str_eq_cstr(name, "hardware") == 1) {
+        return "data_dir:s disabled_backends:k vram_reserve_bytes:n refresh_interval_secs:n cache_ttl_secs:n";
+    }
+    if (str_eq_cstr(name, "dlp_pattern") == 1) {
+        return "name:s pattern!:s level:wpublic|internal|confidential|restricted";
+    }
+    if (str_eq_cstr(name, "dlp") == 1) { return "enabled:b default_level:wpublic|internal|confidential|restricted"; }
+    if (str_eq_cstr(name, "auth") == 1) { return "tokens:l"; }
+    if (str_eq_cstr(name, "audit") == 1) { return "enabled:b signing_key:s max_entries:n"; }
+    if (str_eq_cstr(name, "budgets") == 1) { return "name!:s capacity!:n"; }
+    if (str_eq_cstr(name, "cache") == 1) { return "enabled:b max_entries:n ttl_secs:n"; }
+    if (str_eq_cstr(name, "catalog") == 1) { return "refresh_secs:n"; }
+    if (str_eq_cstr(name, "compression") == 1) { return "enabled:b"; }
+    if (str_eq_cstr(name, "context") == 1) { return "enabled:b compaction_threshold:f keep_last_messages:n"; }
+    if (str_eq_cstr(name, "logging") == 1) { return "level:wfatal|error|warn|info|debug|trace"; }
+    if (str_eq_cstr(name, "mcp") == 1) { return "tools:m"; }
+    if (str_eq_cstr(name, "retry") == 1) { return "max_retries:n base_delay_ms:n max_delay_ms:n jitter_factor:f"; }
+    if (str_eq_cstr(name, "semantic_cache") == 1) { return "enabled:b threshold:f embedding_model:s max_search:n"; }
+    if (str_eq_cstr(name, "storage") == 1) { return "path:s"; }
+    if (str_eq_cstr(name, "telemetry") == 1) {
+        return "otlp_endpoint:s service_name:s otlp_protocol:whttp/json|http/protobuf";
+    }
+    if (str_eq_cstr(name, "warming") == 1) { return "model!:s prompt!:s"; }
+    return "";
+}
+
+# Where the letter of `key` is in `keys`, or 0 when it is none of them.
+fn _ck_letter(keys, key) {
+    var n = str_len(key);
+    var i = 0;
+    while (load8(keys + i) != 0) {
+        var w = i;
+        while (load8(keys + i) != ':' && load8(keys + i) != '!') { i = i + 1; }
+        var end = i;
+        if (load8(keys + i) == '!') { i = i + 1; }
+        if (end - w == n && memeq(keys + w, str_data(key), n) == 1) { return keys + i + 1; }
+        while (load8(keys + i) != 0 && load8(keys + i) != 32) { i = i + 1; }
+        if (load8(keys + i) == 32) { i = i + 1; }
+    }
+    return 0;
+}
+
+# ", " and the name of each key of `keys`.
+fn _ck_names(sb, keys) {
+    var i = 0;
+    while (load8(keys + i) != 0) {
+        if (i > 0) { str_builder_add_cstr(sb, ", "); }
+        var w = i;
+        while (load8(keys + i) != ':' && load8(keys + i) != '!') { i = i + 1; }
+        sb_add_raw(sb, keys + w, i - w);
+        while (load8(keys + i) != 0 && load8(keys + i) != 32) { i = i + 1; }
+        if (load8(keys + i) == 32) { i = i + 1; }
+    }
+    return 0;
+}
+
+# "config: `key` in [section]", with which of several blocks it is in when `nth` is not 0.
+fn _ck_at(key, name, nth) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "config: `");
+    str_builder_add(sb, key);
+    str_builder_add_cstr(sb, "` in [");
+    str_builder_add(sb, name);
+    str_builder_add_cstr(sb, "] ");
+    if (nth > 0) {
+        str_builder_add_cstr(sb, "(block ");
+        str_builder_add_int(sb, nth);
+        str_builder_add_cstr(sb, ") ");
+    }
+    return sb;
+}
+
+# A line of the log has 256 bytes with its time and level, and what is longer, a list of keys or of types, goes on in
+# the next.
+const CK_LINE = 200;
+fn _ck_log(sb) {
+    var s = to_cstr(str_builder_build(sb));
+    while (strlen(s) > CK_LINE) {
+        var n = CK_LINE;
+        while (n > 60 && load8(s + n) != 32) { n = n - 1; }
+        hlog_error(to_cstr(str_new(s, n)));
+        var more = str_builder_new();
+        str_builder_add_cstr(more, "config: ...");
+        str_builder_add_cstr(more, s + n);
+        s = to_cstr(str_builder_build(more));
+    }
+    return hlog_error(s);
+}
+
+# Everything in the file that hoosh does not know or cannot use, each with a line in the log. Returns how many.
+fn _config_names(sections) {
+    var bad = 0;
+    var i = 0;
+    while (i < vec_len(sections)) {
+        var sec = vec_get(sections, i);
+        var name = bayan_toml_section_name(sec);
+        var pairs = toml_section_pairs(sec);
+        var nth = 1;                        # which block of its name this is
+        var j = 0;
+        while (j < i) {
+            if (str_eq(bayan_toml_section_name(vec_get(sections, j)), name) == 1) { nth = nth + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+        if (str_eq_cstr(name, CFG_END()) == 1) { continue; }
+        var kind = _config_known(name);
+        if (str_len(name) == 0) {
+            if (vec_len(pairs) > 0) {
+                var tsb = str_builder_new();
+                str_builder_add_cstr(tsb, "config: `");
+                str_builder_add(tsb, bayan_toml_pair_key(vec_get(pairs, 0)));
+                str_builder_add_cstr(tsb, "` is in no section: it stands before the first one");
+                _ck_log(tsb);
+                bad = bad + 1;
+            }
+            continue;
+        }
+        if (kind == 0) {
+            var usb = str_builder_new();
+            str_builder_add_cstr(usb, "config: hoosh knows no section [");
+            str_builder_add(usb, name);
+            str_builder_add_cstr(usb, "]. It knows ");
+            str_builder_add_cstr(usb, CK_ONCE());
+            str_builder_add_cstr(usb, ", and any number of ");
+            str_builder_add_cstr(usb, CK_MANY());
+            _ck_log(usb);
+            bad = bad + 1;
+            continue;
+        }
+        if (kind == 1 && nth == 2) {
+            var osb = str_builder_new();
+            str_builder_add_cstr(osb, "config: [");
+            str_builder_add(osb, name);
+            str_builder_add_cstr(osb, "] is there twice: put its keys in one");
+            _ck_log(osb);
+            bad = bad + 1;
+        }
+        bad = bad + _ck_pairs(name, pairs, nth * (kind - 1));
+    }
+    return bad;
+}
+
+# The same for the keys of one block. `nth` is 0 for a section there can be one of.
+fn _ck_pairs(name, pairs, nth) {
+    var keys = _config_keys(name);
+    var bad = 0;
+    var i = 0;
+    while (i < vec_len(pairs)) {
+        var pr = vec_get(pairs, i);
+        var key = bayan_toml_pair_key(pr);
+        i = i + 1;
+        var t = _ck_letter(keys, key);
+        if (t == 0) {
+            var sb = _ck_at(key, name, nth);
+            str_builder_add_cstr(sb, "is none of its keys: ");
+            _ck_names(sb, keys);
+            _ck_log(sb);
+            bad = bad + 1;
+            continue;
+        }
+        var j = 0;
+        while (j < i - 1 && str_eq(bayan_toml_pair_key(vec_get(pairs, j)), key) == 0) { j = j + 1; }
+        if (j < i - 1) {
+            var dsb = _ck_at(key, name, nth);
+            str_builder_add_cstr(dsb, "is there twice");
+            _ck_log(dsb);
+            bad = bad + 1;
+            continue;
+        }
+        var why = _ck_value(t, pr);
+        if (why != 0) {
+            var vsb = _ck_at(key, name, nth);
+            str_builder_add_cstr(vsb, why);
+            _ck_log(vsb);
+            bad = bad + 1;
+        }
+    }
+    # The ones that have to be there.
+    var k = 0;
+    while (load8(keys + k) != 0) {
+        var w = k;
+        while (load8(keys + k) != ':' && load8(keys + k) != '!') { k = k + 1; }
+        if (load8(keys + k) == '!') {
+            var need = str_new(keys + w, k - w);
+            if (bayan_toml_get_by_str(pairs, need) == 0) {
+                var nsb = _ck_at(need, name, nth);
+                str_builder_add_cstr(nsb, "is missing");
+                _ck_log(nsb);
+                bad = bad + 1;
+            }
+        }
+        while (load8(keys + k) != 0 && load8(keys + k) != 32) { k = k + 1; }
+        if (load8(keys + k) == 32) { k = k + 1; }
+    }
+    return bad;
+}
+
+# Why the value of the pair `pr` is none for a key with the letter at `t`, or 0. A text (`s`) and what is in an ordinary
+# list are not quoted back, for they may be secrets.
+fn _ck_value(t, pr) {
+    var c = load8(t);
+    var v = bayan_toml_pair_value(pr);
+    var list = 0;
+    if (bayan_toml_pair_is_array(pr) == true) { list = 1; }
+    if (c == 'l' || c == 'o' || c == 'k' || c == 'm') {
+        if (bayan_toml_pair_is_inline(pr) == true) { return "is a table, and takes a list"; }
+        return _ck_list(c, v, list);
+    }
+    if (list == 1 || bayan_toml_pair_is_inline(pr) == true) { return "is a list or a table, and takes one value"; }
+    if (c == 's') { return 0; }
+    if (c == 'a') {
+        if (bind_addr(to_cstr(v)) >= 0) { return 0; }
+        return _ck_not("is no IPv4 address, and no name of one: ", v);
+    }
+    if (c == 'b') {
+        if (str_eq_cstr(v, "true") == 1 || str_eq_cstr(v, "false") == 1) { return 0; }
+        return _ck_not("is neither true nor false: ", v);
+    }
+    if (c == 'n' || c == 'i' || c == 'd') {
+        var ok, n = _config_whole(v);
+        if (ok == 0) { return _ck_not("is no whole number: ", v); }
+        if (ok == 2) { return _ck_not("is too large, and may be 9223372036854775807 at most: ", v); }
+        if (c == 'd' && (n < 1 || n > 65535)) { return _ck_not("is no port, which is 1 to 65535: ", v); }
+        if (n < 0 && c == 'n') { return _ck_not("is below 0: ", v); }
+        return 0;
+    }
+    if (c == 'f') {
+        var x, end = _sem_parse_num(str_data(v), 0, str_len(v));
+        if (str_len(v) == 0 || end != str_len(v)) { return _ck_not("is no number: ", v); }
+        if (x < 0) { return _ck_not("is below 0: ", v); }
+        return 0;
+    }
+    if (c == 'p') {
+        if (catalog_usd_per_mtok_scaled(to_cstr(v)) >= 0) { return 0; }
+        return _ck_not("is no price, which is USD for a million tokens, as 4.00: ", v);
+    }
+    if (c == 't') {
+        if (provider_parse(to_cstr(v)) >= 0) { return 0; }
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "is no provider type hoosh has: ");
+        str_builder_add(sb, v);
+        var k = 0;
+        while (k < PROV_COUNT) {
+            if (k == 0) { str_builder_add_cstr(sb, ". It has "); } else { str_builder_add_cstr(sb, ", "); }
+            str_builder_add_cstr(sb, provider_name(k));
+            k = k + 1;
+        }
+        return to_cstr(str_builder_build(sb));
+    }
+    # One of the words from t[1] to the next space.
+    var n = 1;
+    while (load8(t + n) != 0 && load8(t + n) != 32) {
+        var w = n;
+        while (load8(t + n) != 0 && load8(t + n) != 32 && load8(t + n) != '|') { n = n + 1; }
+        if (n - w == str_len(v) && memeq(t + w, str_data(v), n - w) == 1) { return 0; }
+        if (load8(t + n) == '|') { n = n + 1; }
+    }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "is none of ");
+    sb_add_raw(sb, t + 1, n - 1);
+    str_builder_add_cstr(sb, ": ");
+    return _ck_not(to_cstr(str_builder_build(sb)), v);
+}
+
+fn _ck_not(why, v) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, why);
+    str_builder_add(sb, v);
+    return to_cstr(str_builder_build(sb));
+}
+
+# The same for a list, or for one value in the place of one. hoosh takes 32 at most of anything in a list.
+const CK_LIST_MOST = 32;
+fn _ck_list(c, v, list) {
+    var els = 0;
+    if (list == 1) { els = bayan_toml_array_parse(v); }
+    if (els == 0) {
+        els = vec_new();
+        if (list == 0) { vec_push(els, v); }
+    }
+    if (vec_len(els) > CK_LIST_MOST) { return "has more than 32 in it, which is the most hoosh takes"; }
+    var i = 0;
+    while (i < vec_len(els)) {
+        var e = vec_get(els, i);
+        i = i + 1;
+        var n = str_len(e);
+        if (n == 0) { return "has an empty text in it"; }
+        var j = 0;
+        while (j < n && load8(str_data(e) + j) != 0) { j = j + 1; }
+        if (j < n) { return "has a NUL byte in it"; }
+        if (c == 'k') {
+            if (_hw_backend_from_name(to_cstr(e)) < 0) { return _ck_not("names no backend hoosh can detect: ", e); }
+        }
+        if (c == 'm') {
+            if (mcp_group_index(to_cstr(e)) < 0) { return _ck_not("names no group of tools: ", e); }
+        }
+        if (c == 'o') {
+            var why = cors_origin_err(str_data(e), n);
+            if (why != 0) {
+                var sb = str_builder_new();
+                str_builder_add_cstr(sb, "has one that ");
+                str_builder_add_cstr(sb, why);
+                str_builder_add_cstr(sb, ": ");
+                str_builder_add(sb, e);
+                return to_cstr(str_builder_build(sb));
+            }
+        }
+    }
+    return 0;
+}

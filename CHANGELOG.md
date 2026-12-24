@@ -5,6 +5,112 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] — 2026-12-23
+
+**Closed where it was open by default, and plain about what it refuses.** Any web page in the operator's browser could chat on the operator's keys; a
+misspelt key in the config was passed over; a provider's "no such model" and a dead provider were the same 502. All three are over, and what 2.x
+kept for compatibility is gone. The API is the same OpenAI shape, and a program that uses it with a sound config needs little or nothing.
+
+**Before you upgrade:** [From 2.15 to 3.0](docs/guides/upgrade-to-3.0.md) has every change below with what to write instead. `hoosh info -c <file>`, with
+the new binary, says whether it takes your config, and starts nothing.
+
+### Breaking — who may use the gateway
+
+Reasons and what was not taken: [ADR 025](docs/decisions/025-who-may-call-the-gateway.md).
+
+- **A web page is a 403 unless the config names it.** `[server] cors_origins` takes origins, up to 32. Every answer said
+  `Access-Control-Allow-Origin: *`, and neither `Origin` nor `Host` was read, so a page could chat, read the answer, and reset the costs. A page on
+  `localhost` needs its line too. A program sends no `Origin`, and is not affected.
+- **On loopback without tokens, `Host` has to be this machine's.** That keeps out a site whose own name was made to point here.
+- **hoosh does not start on an address that other machines reach, unless `[auth]` says who may use it:** tokens, or `tokens = []` for
+  everybody. It was a warning.
+- **A path takes the verbs in the [README's table](README.md#api-endpoints).** Another is a 405 with `Allow`. A `GET` had reset the costs and reloaded the
+  config. `HEAD` goes wherever `GET` does.
+
+### Breaking — what an answer says
+
+- **A provider's 400, 404, 408, 413, 422 and 429 keep their status,** the last with its `Retry-After`. Each was a 502, which clients ask again. A
+  provider's 5xx is still a 502, and so is what it says of hoosh's key or account: a 401, a 403, and the 400 that Google and xAI have for a
+  wrong key and Anthropic for no credit. An embedding's refusal, and one that comes as an event of a stream, has the same word as a chat's.
+- **Every error body has `message`, `type` and `code`,** from one writer where there were seven. A wrong model's name was a `server_error`, and is an
+  `invalid_request_error` with `model_not_found`. The number in a stream's `code` stays, and the word is beside it in `reason`.
+- **`/v1/health` is 200 while any provider that serves chats is up.** It was about the first one in the config: 503 when that one was down
+  and the others served. The body has `providers_up` and `providers_down`, and a tentib route whose model could not be loaded is down.
+- **`/v1/tokens/check`, `reserve` and `report` refuse a request without its numbers.** A report of another shape was a 200, counted nothing, and left the
+  tokens held for good.
+- **One name for one count.** The records of `/v1/costs` have the names of its totals (`total_prompt_tokens`, `total_completion_tokens`,
+  `total_cached_tokens`, `total_cache_write_tokens`, `total_requests`), and `GET /v1/hardware/models` those of the `POST` (`quantization`,
+  `memory_required_bytes`, `can_run`).
+
+### Breaking — what the config means
+
+Reasons and what was not taken: [ADR 026](docs/decisions/026-the-config-is-the-file.md).
+
+- **What hoosh does not know or cannot use refuses the file:** a section, a key, a word, a number with a unit, `enabled = yes`, an unknown
+  provider type, a section or a key twice, more than 32 entries in a list, something behind a value or a section, a comma missing in a list. The log
+  names all of them at once. Most were passed over in silence, and an unknown provider type became an OpenAI-compatible route.
+- **A `-c` file that is not there, and a `bind` that is no address, are refused** as well. They were a warning, and loopback.
+- **There is no token pool that `[[budgets]]` does not name.** Every gateway had one of 10,000,000 tokens, or 100,000 with the sample config, that never
+  refilled: after that each chat was a 429.
+- **`$NAME` in `[auth] tokens` is the variable's value,** as in `api_key`. Through 2.x that text was itself the token.
+- **After a reload the config is the file and nothing else.** What was taken out kept its last value until a restart. Two exceptions, which the log names:
+  `[auth]` stays until a restart, and so does what only a start reads (`bind`, `port`, `workers`, the storage file, `[audit]`). Every reload empties
+  the response cache and the semantic cache.
+
+### Removed
+
+- `hoosh serve <port>`: write `hoosh serve -p <port>`.
+- `rate_limit_rpm` in `[[providers]]`: `rate_limit`.
+- `pending` in `/v1/queue/status`: `queued`.
+- `hoosh_tokens_prompt_total` and `hoosh_tokens_completion_total` in `/metrics`: `hoosh_tokens_total{type="…"}`.
+- A bare `prompt` in `/v1/chat/completions`: `messages`.
+- `/api/tags` and `/v1/health/heartbeat`, which said what was not so; `GET /v1/hardware/compatible-models`, a rounded copy of
+  `POST /v1/hardware/models`; `/v1/training/status`, `/v1/catalog/sync` and `/v1/hardware/training-estimate`, which had nothing behind them.
+- A tentib model file that does not say its tokens are bytes: write it again with tentib 1.4.0 or later.
+
+### Added
+
+- **`reserved` in `/v1/tokens/pools`:** what requests under way hold. Without it the other numbers did not add up.
+- **`hoosh info` checks a config** as `serve` would, and lists all 19 provider types. It named 13.
+- **`Retry-After` on hoosh's own 429,** from the route's rate limit.
+- **Two guides:** [the upgrade](docs/guides/upgrade-to-3.0.md) and [running hoosh as a service](docs/guides/running-as-a-service.md).
+- **`LICENSE-CMUDICT`,** in the repository and with each release. The binary has held the CMU Pronouncing Dictionary since 2.12.2, whose licence asks that
+  its notice go with it.
+
+### Fixed: what is paid and counted
+
+Each provider's page was read on 2026-12-23 ([sources](docs/sources.md)). `/v1/costs` and `/v1/cost/recommend` go by these.
+
+- **Claude Opus 5.6 and Sonnet 5.6 have their own prices.** They took those of Opus 5 and Sonnet 5: a quarter too much for Opus 5.6, and 2.5 times
+  and twice for what came from the prompt cache.
+- **`gemini-2.5-pro` is priced as Gemini 3.8 Flash,** which is what Google answers it with since 2026-12-01.
+- **A price can have a day.** Gemini 3.6 to 3.8 Flash cost twice as much from 2027-01-01, and hoosh knows that beforehand.
+- **What is about to be shut down is not offered:** `gpt-4o`, `gpt-4.1` and their minis (2027-01-14), `gemini-3.5-flash` and `gemini-3.7-flash`, `claude-opus-4-5`. They
+  still have their prices and limits. The fallback list has the newest Claude models.
+
+### Fixed: the gateway itself
+
+- **A stream's head says `Connection: close`,** which is what happens. It said `keep-alive`.
+- **When the port is taken, hoosh says which,** on stderr. It said "failed to bind" on stdout.
+- **An embedding that got no whole answer says why,** as a chat does since 2.15.5: cut, silent for 300 seconds, or too long. It said
+  "embeddings backend unavailable" for all of them. A plain-http server that answers in something other than HTTP is told of so too.
+- **A reload puts `[hardware] disabled_backends` in force.** It waited for a restart.
+- **A pull or a delete that Ollama refused has Ollama's status and reason.** It was a 502 without one.
+
+### Benchmarks
+
+**3.0.0 costs what 2.15.5 did.** 73 rows, none new. They were run in turn with 2.15.5's five times each, on an idle machine, and are compared by
+their fastest runs. The median is where it was, and 65 are within 3%.
+
+- **A whole request,** with the new look at who is calling, takes the same processor time: `/v1/health` 32 µs (33), `/v1/models` 87 µs (88), a chat
+  127 µs (126). These are medians of nine rounds against a local stub.
+- **Slower:** `recommend_200`, 425 µs (410), `route_round_robin_10`, 70 ns (67), and `span_forward_off`, 17 ns (16). Each is within, or next to,
+  what its own runs differ by.
+- **Faster:** `latency_bucket_find`, 32 ns (34), `trace_begin_child`, 387 ns (411), `semantic_parse_768`, 28.9 µs (30.1), `route_select_20_providers`,
+  404 ns (423), and `req_index_short`, 396 ns (409). No work was done on them.
+- **`benchmarks.md` marks more than that:** `pool_reserve_commit` 32 ns, `route_round_robin_10` 80 ns, `cache_get_hit` 66 ns. It is one run, and
+  three more gave 26, 71 and 52 ns.
+
 ## [2.15.5] — 2026-12-23
 
 **The last 2.x release: an audit of all of `src/`, with what it found fixed, and fewer round trips.** The audit found 49 faults, some as old as

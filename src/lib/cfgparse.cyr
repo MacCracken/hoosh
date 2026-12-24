@@ -5,15 +5,15 @@
 # constructors (which record paths and parse nothing until a connection):
 #   - strategy_from_str, _config_expand_env ("$NAME" / "${NAME}"), _config_int, _config_str_array, bind_addr_str;
 #   - _config_tls_policy, a provider block's TLS policy (or 0, or -1 to refuse the config);
-#   - _config_rate_limit_str, a provider block's rate limit text;
 #   - _config_responses, what a provider block says of OpenAI's Responses API (2.14.1);
 #   - _config_read and _config_check, which look a whole file over before load_config puts any of it in force (2.15.5);
+#     what its sections and keys may be is in cfgkeys.cyr (3.0.0);
 #   - _config_dlp_far, a local route that may be elsewhere (2.15.5).
 # Requires: types.cyr (STRAT_*, PROV_*), route.cyr, urlparse.cyr, logging.cyr, http_server.cyr (to_cstr), bayan (TOML),
 # sandhi (TLS policy).
 
 # Routing strategy from [server] strategy (default priority). Maps the four
-# implemented strategies; an unknown value falls back to priority.
+# implemented strategies. An unknown one refuses the config (3.0.0, cfgkeys.cyr), so what is left is priority.
 fn strategy_from_str(s) {
     if (streq(s, "round-robin") == 1 || streq(s, "roundrobin") == 1) { return STRAT_ROUND_ROBIN; }
     if (streq(s, "lowest-latency") == 1 || streq(s, "lowest_latency") == 1) { return STRAT_LOWEST_LATENCY; }
@@ -29,20 +29,7 @@ fn strategy_from_str(s) {
 fn _config_expand_env(value) {
     if (value == 0) { return 0; }
     if (load8(value) != 36) { return value; }
-    var name = value + 1;
-    # Accept ${NAME} as well as $NAME. `load8(value) == 36` was already true
-    # for the braced form, so getenv("{NAME}") simply missed and the value was
-    # dropped with no diagnostic.
-    var n = strlen(name);
-    if (n > 2 && load8(name) == 123 && load8(name + n - 1) == 125) {
-        var inner = alloc(n - 1);
-        if (inner == 0) { return 0; }
-        memcpy(inner, name + 1, n - 2);
-        store8(inner + n - 2, 0);
-        name = inner;
-    }
-    var got = getenv(name);
-    if (got != 0 && _config_line_len(got) == 0) { got = 0; }
+    var got = _config_env(value + 1);
     if (got == 0) {
         # An unset variable used to be dropped silently: the route kept
         # ROUTE_API_KEY = 0, _provider_headers skipped the auth block, and the
@@ -50,10 +37,22 @@ fn _config_expand_env(value) {
         # 401 the operator naturally blamed on the provider.
         var sb = str_builder_new();
         str_builder_add_cstr(sb, "config: environment variable is not set, or empty: ");
-        str_builder_add_cstr(sb, name);
-        var msg = to_cstr(str_builder_build(sb));
-        hlog_warn(msg);
+        str_builder_add_cstr(sb, value + 1);
+        hlog_warn(to_cstr(str_builder_build(sb)));
     }
+    return got;
+}
+
+# The variable that `name` or `{name}` names, or 0 when it is not set or empty.
+fn _config_env(name) {
+    # Accept ${NAME} as well as $NAME. `load8(value) == 36` was already true
+    # for the braced form, so getenv("{NAME}") simply missed and the value was
+    # dropped with no diagnostic.
+    var n = strlen(name);
+    if (n > 2 && load8(name) == 123 && load8(name + n - 1) == 125) { name = to_cstr(str_new(name + 1, n - 2)); }
+    var got = getenv(name);
+    if (got == 0) { return 0; }
+    if (_config_line_len(got) == 0) { return 0; }
     return got;
 }
 
@@ -78,45 +77,80 @@ fn _config_api_key(value) {
     return one;
 }
 
-# A whole number of the config's. 2.15.5: with a point or an exponent it is what it says: 1e6 was 16, and 100000.0 a
-# million, for str_to_int takes the digits and leaves out the rest. That is still what 1_000 is read by, and what text
-# that is no number gives, now with a line in the log.
+# A whole number of the config's. One that is none has refused the file (_ck_value), and is 0 here.
 fn _config_int(s) {
-    var n = str_len(s);
-    var p = str_data(s);
-    var b[64];
-    var k = 0;
-    var i = 0;
-    var kind = 0;                   # 1 when there is a point or an exponent, 2 when there is something else
-    while (i < n) {
-        var c = load8(p + i) & 0xFF;
-        i = i + 1;
-        if (c == '_') { continue; }
-        if (c == '.' || c == 'e' || c == 'E') { kind = kind | 1; }
-        elif (_hw_num_byte(c) == 0 && _hw_blank(c) == 0) { kind = kind | 2; }
-        if (k < 64) { store8(&b + k, c); }
-        k = k + 1;
-    }
-    if (kind == 0) { return str_to_int(s); }
-    if (kind == 1 && k <= 64) {
-        var j = _json_ws(&b, k, 0);
-        if (j < k && load8(&b + j) == '+') { j = j + 1; }
-        var v = _req_num_milli(&b, k, j);
-        if (v != GEN_UNSET && v % 1000 == 0) { return v / 1000; }
-        if (v > 0) { v = v / 1000 + 1; }                # half a second is not 0, which would mean something else
-        else { v = str_to_int(s); }
-        _config_int_said(s);
-        return v;
-    }
-    _config_int_said(s);
-    return str_to_int(s);
+    var ok, n = _config_whole(s);
+    return n;
 }
 
-fn _config_int_said(s) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "config: this is no whole number: ");
-    str_builder_add(sb, s);
-    return hlog_warn(to_cstr(str_builder_build(sb)));
+# (1, the number) when `s` is a whole number in any of the ways a config has one: a sign, `_` between digits, and 1e6 or
+# 1.5e6. Else (0, 0), or (2, 0) for one that is too large. Exactly: 9223372036854775807 is how some write "no limit".
+fn _config_whole(s) {
+    var n = str_len(s);
+    var p = str_data(s);
+    var i = _json_ws(p, n, 0);
+    while (n > i && _hw_blank(load8(p + n - 1)) == 1) { n = n - 1; }
+    var neg = 0;
+    if (i < n && (load8(p + i) == '+' || load8(p + i) == '-')) {
+        if (load8(p + i) == '-') { neg = 1; }
+        i = i + 1;
+    }
+    var digits = 0;
+    var point = 0;                  # 1 behind one
+    var tens = 0;                   # by what power of ten `m` is to be multiplied
+    var m = 0;
+    var big = 0;
+    while (i < n && load8(p + i) != 'e' && load8(p + i) != 'E') {
+        var c = load8(p + i) & 0xFF;
+        i = i + 1;
+        if (c == '_' && digits > 0 && i < n) {
+            if (load8(p + i) >= '0' && load8(p + i) <= '9') { continue; }
+        }
+        if (c == '.' && point == 0 && digits > 0) { point = 1; continue; }
+        if (c < '0' || c > '9') { return (0, 0); }
+        digits = digits + 1;
+        var ok, next = _config_ten(m, c - '0');
+        if (ok == 0) { big = 1; } else { m = next; }
+        tens = tens - point;
+    }
+    if (digits == 0) { return (0, 0); }
+    if (i < n) {
+        i = i + 1;
+        var down = 0;
+        if (i < n && (load8(p + i) == '+' || load8(p + i) == '-')) {
+            if (load8(p + i) == '-') { down = 1; }
+            i = i + 1;
+        }
+        var e = 0;
+        if (i == n) { return (0, 0); }
+        while (i < n) {
+            var d = load8(p + i) & 0xFF;
+            i = i + 1;
+            if (d < '0' || d > '9') { return (0, 0); }
+            if (e < 1000) { e = e * 10 + d - '0'; }
+        }
+        if (down == 1) { tens = tens - e; } else { tens = tens + e; }
+    }
+    if (big == 1) { return (2, 0); }
+    while (tens < 0 && m != 0) {
+        if (m % 10 != 0) { return (0, 0); }
+        m = m / 10;
+        tens = tens + 1;
+    }
+    while (tens > 0 && m != 0) {
+        var fits, more = _config_ten(m, 0);
+        if (fits == 0) { return (2, 0); }
+        m = more;
+        tens = tens - 1;
+    }
+    if (neg == 1) { m = 0 - m; }
+    return (1, m);
+}
+
+# (1, m * 10 + d), or (0, 0) when that is more than 9223372036854775807.
+fn _config_ten(m, d) {
+    if (m > (0x7FFFFFFFFFFFFFFF - d) / 10) { return (0, 0); }
+    return (1, m * 10 + d);
 }
 
 # Bounds for the TOML string arrays below. The old inline `models` parser
@@ -256,15 +290,6 @@ fn _config_tls_policy(pp, purl) {
     return pol;
 }
 
-# A provider block's rate limit (RPM) text, or 0. 2.7.0: rust-old's key, `rate_limit_rpm`, is
-# accepted too; ADR 004 documents it, and a config carried over from rust-old used to run with no
-# limit at all. `rate_limit` wins if both. (2.9.18: lifted out of load_config's provider loop.)
-fn _config_rate_limit_str(pp) {
-    var rpm_str = bayan_toml_get_by_cstr(pp, "rate_limit");
-    if (rpm_str == 0) { rpm_str = bayan_toml_get_by_cstr(pp, "rate_limit_rpm"); }
-    return rpm_str;
-}
-
 # A provider block's `responses` (2.14.1): 1 for a server that has OpenAI's Responses API, 0 for one that has not, and
 # -1 when it says neither, which leaves it to the address (route.cyr route_has_responses).
 fn _config_responses(pp, prov) {
@@ -276,7 +301,6 @@ fn _config_responses(pp, prov) {
     }
     if (str_eq_cstr(v, "true") == 1) { return 1; }
     if (str_eq_cstr(v, "false") == 1) { return 0; }
-    hlog_warn("config: [[providers]] responses must be true or false (ignored)");
     return 0 - 1;
 }
 
@@ -285,7 +309,7 @@ fn _config_responses(pp, prov) {
 fn _config_provider_type(pp) {
     var v = bayan_toml_get_by_cstr(pp, "type");
     if (v == 0) { return PROV_OLLAMA; }
-    return provider_parse(to_cstr(v));
+    return provider_parse(to_cstr(v));       # 3.0.0: a name there is not refuses the config (cfgkeys.cyr)
 }
 fn _config_provider_url(pp, prov) {
     var v = bayan_toml_get_by_cstr(pp, "base_url");
@@ -338,21 +362,23 @@ fn _config_read(path) {
     if (text == 0) { return vec_new(); }
     return _config_sections(text);
 }
-# 0, and an error in the log, when a value in `text` has no closing quote.
+# 0, and an error in the log, when a line of `text` is none that a config has.
 fn _config_sections(text) {
-    var bad = _config_open_quote(str_data(text), str_len(text));
+    # A byte order mark, as Windows editors write one, hid the first line: an [auth] there was no section.
+    var skip = 0;
+    if (str_len(text) >= 3 && memeq(str_data(text), "\xEF\xBB\xBF", 3) == 1) { skip = 3; }
+    var why[8];
+    var bad = _config_bad_line(str_data(text) + skip, str_len(text) - skip, &why);
     if (bad != 0) {
         var esb = str_builder_new();
         str_builder_add_cstr(esb, "config: line ");
         str_builder_add_int(esb, bad);
-        str_builder_add_cstr(esb, " has a value with a quote missing");
+        str_builder_add_cstr(esb, " ");
+        str_builder_add_cstr(esb, load64(&why));
         hlog_error(to_cstr(str_builder_build(esb)));
         return 0;
     }
     var sb = str_builder_new();
-    # A byte order mark, as Windows editors write one, hid the first line: an [auth] there was no section.
-    var skip = 0;
-    if (str_len(text) >= 3 && memeq(str_data(text), "\xEF\xBB\xBF", 3) == 1) { skip = 3; }
     sb_add_raw(sb, str_data(text) + skip, str_len(text) - skip);     # all of it: a zero byte is no end of the file
     str_builder_add_cstr(sb, "\n[");
     str_builder_add_cstr(sb, CFG_END());
@@ -367,7 +393,8 @@ enum CfgSeen {
     CFG_POLICIES  = 0;    # the TLS policy of each [[providers]] block (_config_tls_policy), in the file's order
     CFG_TOKENS    = 8;    # the tokens of the first [auth] section, or 0 when there is no such section
     CFG_TOKENS_N  = 16;
-    CFG_SEEN_SIZE = 24;
+    CFG_ORIGINS   = 24;   # [server] cors_origins, a vec of cstrs, or 0 when it names none
+    CFG_SEEN_SIZE = 32;
 }
 
 # An error about `key` of the section `sec`. Returns 0, for a refusal.
@@ -412,91 +439,184 @@ fn _config_closed(sections) {
       "is not closed: it takes in the rest of the file");
 }
 
-# The line of p[0..n) where a value has a quote and not the one that closes it, or 0. bayan reads such a text as empty:
-# a base_url was the vendor's own address, a signing_key was none, and in a list the token behind it was another.
-# A value that has no quotes may have an apostrophe in it.
-fn _config_open_quote(p, n) {
+# The number of the first line of p[0..n) that is none a config has, with what is wrong with it at `why`; or 0. bayan
+# reports none of these:
+#   - a value with a quote and not the one that closes it is empty: a base_url was the vendor's own address, a
+#     signing_key was none, and in a list the token behind it was another. (One that has no quotes may have an
+#     apostrophe in it.)
+#   - 3.0.0: a line that is neither a section nor a key with its value is passed over, and so is what stands behind a
+#     value: `port 9000`, `[server`, `bind =`, `tokens = ["a"] ["b"]`, `threshold = 0,9`.
+#   - 3.0.0: what stands behind a section on its line, `[dlp] enabled = true`, an element of a list with no comma before
+#     it, which made one text of two, and a key or a section's name with another byte in it, `e]abled = true`, which was
+#     passed over.
+fn _config_bad_line(p, n, why) {
     var line = 1;
     var i = 0;
-    var at = 0;                     # 0 before the line's `=`, 1 where the value is to begin, 2 in what is behind that
+    # `at`: 0 before the line's `=`, 1 where the value is to begin, 2 in one with no quotes, 3 behind one that has
+    # ended, 4 behind a section.
+    var at = 0;
     var depth = 0;                  # in how many lists and inline tables
+    var list = 0;                   # 1 in a list
+    var had = 0;                    # in a list, 1 behind an element
+    var quote = 0;                  # the one that a value with no quotes of its own is inside of, as in `it's`
     var closed[8];
+    store64(why, "has a value with a quote missing");
     while (i < n) {
-        var c = load8(p + i);
+        var c = load8(p + i) & 0xFF;
         var to = i + 1;
         if (c == '#') {
-            while (to < n && load8(p + to) != 10) { to = to + 1; }
+            while (to < n && load8(p + to) != 10 && _config_lone_cr(p, to, n) == 0) { to = to + 1; }
+        }
+        elif (_config_lone_cr(p, i, n) == 1) {
+            store64(why, "has a carriage return with no line feed, which ends no line");
+            return line;
+        }
+        elif (c == 10 && depth == 0) {
+            if (at == 1) {
+                store64(why, "has a key with no value");
+                return line;
+            }
+            at = 0;
+            quote = 0;
+        }
+        elif (_hw_blank(c) == 1) { to = i + 1; }
+        elif (depth == 0 && at == 4) {
+            store64(why, "has something behind its section, which begins a line of its own");
+            return line;
+        }
+        elif (depth == 0 && (at == 3 || (at == 2 && quote == 0 && (c == ',' || c == '}')))) {
+            store64(why, "has something behind its value");
+            return line;
+        }
+        elif (at == 0 && depth == 0) {
+            if (c == '=') {
+                store64(why, "has a value with no key");
+                return line;
+            }
+            if (c == '[') { to = _config_section_end(p, i, n); } else { to = _config_key_end(p, i, n, &closed); }
+            if (to == 0) {
+                store64(why, "is neither a [section] nor a key with its value");
+                return line;
+            }
+            if (c == '[') { at = 4; } else { at = 1; }
+        }
+        elif (list == 1) {
+            if (c == ']') { list = 0; depth = 0; at = 3; }
+            elif (c == ',') { had = 0; }
+            elif (c == '[' || c == '{' || c == '}') {
+                store64(why, "is in a list that has a list or a table in it, and takes texts");
+                return line;
+            }
+            elif (had == 1) {
+                store64(why, "has something in a list with no comma before it: one, a quote or a ] is missing");
+                return line;
+            }
+            else {
+                had = 1;
+                if (c == 34 || c == 39) {
+                    to = _toml_string_end(p, i, n, &closed);
+                    if (load64(&closed) == 0) { return line; }
+                } else { to = _config_bare_end(p, i, n); }
+            }
         }
         elif ((c == 34 || c == 39) && (at == 1 || depth > 0)) {
             to = _toml_string_end(p, i, n, &closed);
             if (load64(&closed) == 0) { return line; }
-            at = 2;
+            at = 3;
         }
-        elif ((c == 34 || c == 39) && at == 0) {        # a key's, which may have a `=` in it
-            to = _toml_string_end(p, i, n, &closed);
-            if (load64(&closed) == 0) { to = i + 1; }
-        }
-        elif ((c == '[' || c == '{') && (at == 1 || depth > 0)) { depth = depth + 1; }
-        elif ((c == ']' || c == '}') && depth > 0) {
+        elif (c == '[' && at == 1 && depth == 0) { depth = 1; list = 1; had = 0; }
+        elif (c == '{' && (at == 1 || depth > 0)) { depth = depth + 1; }
+        elif (c == '}' && depth > 0) {
             depth = depth - 1;
+            at = 3;
+        }
+        elif (at == 1 && depth == 0) {
+            if (c == '=' || c == ',' || c == ']' || c == '}') {
+                store64(why, "has something behind its `=` that no value begins with");
+                return line;
+            }
             at = 2;
         }
-        elif (c == '=' && at == 0) { at = 1; }
-        elif (c == 10 && depth == 0) { at = 0; }
-        elif (c != 32 && c != 9 && c != 10 && at == 1 && depth == 0) { at = 2; }
+        elif (at == 2 && c == 34) { return line; }          # `sk-1"`
+        elif (at == 2 && c == 39) { quote = 39 - quote; }    # an apostrophe alone is one
         while (i < to) {
             if (load8(p + i) == 10) { line = line + 1; }
             i = i + 1;
         }
     }
-    return 0;
-}
-
-# A line in the log for each section whose name means nothing to hoosh (2.15.5). bayan reports no error, and names are
-# matched as they are written: [Auth] for [auth] let every caller in, without a word.
-fn _config_known(name) {
-    var some = "audit auth budgets cache catalog compression context dlp dlp_pattern hardware";
-    var rest = "logging mcp models providers retry semantic_cache server storage telemetry warming";
-    return _config_word(name, some) + _config_word(name, rest);
-}
-
-# 1 when `name` is one of the words of `all`.
-fn _config_word(name, all) {
-    var n = str_len(name);
-    var i = 0;
-    while (load8(all + i) != 0) {
-        var w = i;
-        while (load8(all + i) != 0 && load8(all + i) != 32) { i = i + 1; }
-        if (i - w == n && memeq(all + w, str_data(name), n) == 1) { return 1; }
-        if (load8(all + i) == 32) { i = i + 1; }
+    if (depth == 0 && at == 1) {
+        store64(why, "has a key with no value");
+        return line;
     }
     return 0;
 }
 
-fn _config_names(sections) {
-    var i = 0;
-    while (i < vec_len(sections)) {
-        var name = bayan_toml_section_name(vec_get(sections, i));
+# 1 for a carriage return at p[i] that no line feed follows. What is behind it looks like a line of its own.
+fn _config_lone_cr(p, i, n) {
+    if (load8(p + i) != 13 || i + 1 >= n) { return 0; }
+    return load8(p + i + 1) != 10;
+}
+
+fn _config_name_byte(c) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return 1; }
+    return c == '_' || c == '-' || c == '.';
+}
+
+# Behind the `=` of the key that begins at p[i], or 0 when there is no key, or no `=` behind it on its line.
+fn _config_key_end(p, i, n, closed) {
+    var part = 1;                                   # `a`, "b c" or a."b c".d
+    while (part == 1 && i < n) {
+        if (load8(p + i) == 34 || load8(p + i) == 39) {         # one in quotes, which may have a `=` in it
+            i = _toml_string_end(p, i, n, closed);
+            if (load64(closed) == 0) { return 0; }
+            part = i < n && load8(p + i) == '.';
+            i = i + part;
+        } else {
+            var from = i;
+            while (i < n && _config_name_byte(load8(p + i) & 0xFF) == 1) { i = i + 1; }
+            if (i == from) { return 0; }
+            part = i < n && load8(p + i - 1) == '.' && (load8(p + i) == 34 || load8(p + i) == 39);
+        }
+    }
+    while (i < n && (load8(p + i) == 32 || load8(p + i) == 9)) { i = i + 1; }
+    if (i >= n || load8(p + i) != '=') { return 0; }
+    return i + 1;
+}
+
+# Behind the `]` or `]]` of the section that begins at p[i], or 0 when its line has none.
+fn _config_section_end(p, i, n) {
+    var two = 0;
+    if (i + 1 < n && load8(p + i + 1) == '[') { two = 1; }
+    i = i + 1 + two;
+    var from = i;
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        if (_config_name_byte(c) == 0 && c != 32 && c != 9) { break; }
         i = i + 1;
-        if (str_len(name) == 0 || str_eq_cstr(name, CFG_END()) == 1 || _config_known(name) == 1) { continue; }
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "config: hoosh knows no section [");
-        str_builder_add(sb, name);
-        str_builder_add_cstr(sb, "], and leaves it out");
-        hlog_warn(to_cstr(str_builder_build(sb)));
     }
-    return 0;
+    if (i == from || i + two >= n || load8(p + i) != ']' || load8(p + i + two) != ']') { return 0; }
+    return i + 1 + two;
 }
 
-# Whether load_config may take the file: everything it opens is closed, every [[providers]] block's TLS policy stands,
-# and an [auth] section has a token. If not, the log says what is wrong. Changes nothing; `seen` gets what it made, so
-# that no file a block names is looked at twice with room for a change between.
-# `tokens = []` is a plain way to say none, and stands with a warning. A section with no `tokens`, a misspelt one or
-# empty ones was meant to have some, and through 2.15.4 it let every request in without a word.
+# Where an element of a list ends that has no quotes.
+fn _config_bare_end(p, i, n) {
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        if (_hw_blank(c) == 1 || c == ',' || c == ']' || c == '[' || c == '{' || c == '#') { return i; }
+        if (c == 34 || c == 39) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# Whether load_config may take the file: everything it opens is closed, it says nothing that hoosh does not know or
+# cannot use (cfgkeys.cyr), every [[providers]] block's TLS policy stands, and an [auth] section has a token. If not,
+# the log says what is wrong. Changes nothing; `seen` gets what it made, so that no file a block names is looked at
+# twice with room for a change between.
 fn _config_check(sections, seen) {
     memset(seen, 0, CFG_SEEN_SIZE);
     if (sections == 0 || _config_closed(sections) == 0) { return 0; }
-    _config_names(sections);
+    if (_config_names(sections) > 0) { return 0; }
     var provs = bayan_toml_get_sections_by_cstr(sections, "providers");
     var pn = vec_len(provs);
     var pols = alloc((pn + 1) * 8);
@@ -509,24 +629,74 @@ fn _config_check(sections, seen) {
         i = i + 1;
     }
     store64(seen + CFG_POLICIES, pols);
-    var auths = bayan_toml_get_sections_by_cstr(sections, "auth");
+    store64(seen + CFG_ORIGINS, _config_origins(bayan_toml_get_sections_by_cstr(sections, "server")));
+    return _config_tokens(bayan_toml_get_sections_by_cstr(sections, "auth"), seen);
+}
+
+# The origins `[server] cors_origins` names, as a vec of cstrs, or 0.
+fn _config_origins(servers) {
+    if (vec_len(servers) == 0) { return 0; }
+    var names[256];                                 # CK_LIST_MOST of them
+    var n = _config_str_array(toml_section_pairs(vec_get(servers, 0)), "cors_origins", &names, CK_LIST_MOST);
+    if (n == 0) { return 0; }
+    var v = vec_new();
+    var i = 0;
+    while (i < n) {
+        # In small letters, as a browser sends it: it compares what the answer says of it byte for byte.
+        var o = load64(&names + i * 8);
+        var j = 0;
+        while (load8(o + j) != 0) {
+            if (load8(o + j) >= 'A' && load8(o + j) <= 'Z') { store8(o + j, load8(o + j) | 32); }
+            j = j + 1;
+        }
+        vec_push(v, o);
+        i = i + 1;
+    }
+    return v;
+}
+
+# One of `tokens`: itself, or the value of the variable that it names, without the line end that a file puts behind it.
+# 0 when there is nothing.
+fn _config_token(value) {
+    if (load8(value) == '$') { value = _config_env(value + 1); }
+    if (value == 0) { return 0; }
+    var n = _config_line_len(value);
+    if (n == 0) { return 0; }
+    if (load8(value + n) == 0) { return value; }
+    return to_cstr(str_new(value, n));
+}
+
+# Reads the tokens of the [auth] section, if there is one, into `seen`. Returns 1, or 0 when it gives none.
+# `tokens = []` is a plain way to say none, and stands with a warning. A section with no `tokens` was meant to have
+# some, and through 2.15.4 it let every request in without a word.
+# 3.0.0: "$NAME" is the variable's value, as in an api_key. Through 2.x it was itself the token, so whoever had read the
+# config could use the gateway.
+fn _config_tokens(auths, seen) {
     if (vec_len(auths) == 0) { return 1; }
     var ap = toml_section_pairs(vec_get(auths, 0));
     var toks = alloc(MAX_AUTH_TOKENS * 8);
     var tn = _config_str_array(ap, "tokens", toks, MAX_AUTH_TOKENS);
     if (tn == 0) {
-        var pr = bayan_toml_get_pair_by_cstr(ap, "tokens");
-        var none = 0;
-        if (pr != 0) {
-            if (bayan_toml_pair_is_array(pr) == true) {
-                none = vec_len(bayan_toml_array_parse(bayan_toml_pair_value(pr))) == 0;
-            }
-        }
-        if (none == 0) {
+        if (bayan_toml_get_pair_by_cstr(ap, "tokens") == 0) {
             hlog_error("config: [auth] gives no token: write tokens = [\"...\"], or tokens = [] to let anyone in");
             return 0;
         }
         hlog_warn("SECURITY: [auth] has tokens = []: every caller is allowed");
+    }
+    var i = 0;
+    while (i < tn) {
+        # Which one it is, and not its name: a token of 2.x that begins with a `$` is taken for one here.
+        var tok = _config_token(load64(toks + i * 8));
+        if (tok == 0) {
+            var tsb = str_builder_new();
+            str_builder_add_cstr(tsb, "config: `tokens` in [auth] has one, number ");
+            str_builder_add_int(tsb, i + 1);
+            str_builder_add_cstr(tsb, ", that is empty, or a $ and the name of a variable that is not set");
+            hlog_error(to_cstr(str_builder_build(tsb)));
+            return 0;
+        }
+        store64(toks + i * 8, tok);
+        i = i + 1;
     }
     store64(seen + CFG_TOKENS, toks);
     store64(seen + CFG_TOKENS_N, tn);

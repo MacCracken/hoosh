@@ -42,7 +42,7 @@ its bundle has no git sub-deps and no name in common with hoosh's compile set.
      rows; `<verb> --help` is cmdit's generated help, also on stdout (`cmdit_help_fd(h, 1)`);
    - the version line stays `hoosh v<version>` on stdout;
    - no command still means `serve`;
-   - `serve`'s bare positional port stays until 3.0.0 (the roadmap's backlog), and a given `-p` wins over it. 2.15.5 warns of it.
+   - `serve`'s bare positional port stayed through 2.x, and a given `-p` won over it. Since 3.0.0 it is an exit-2 usage error that names `-p`.
 5. **hoosh checks the bare port and bench's count itself.** cmdit has no API to set an error, so those two carry a
    sentence in the record, and `cli_print_error` writes it with control bytes shown as `?`, as cmdit's lines do.
 

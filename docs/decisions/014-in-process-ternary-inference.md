@@ -177,3 +177,9 @@ The "Greedy only" consequence above no longer holds. tentib leaves a step's logi
 
 A buffered reply was decoded to its last token after its client had gone. It looks at the client every second now
 ([ADR 018](018-a-client-is-watched-while-a-provider-is-silent.md)), as a request to a provider does, and stops.
+
+## Update (3.0.0): a file has to say that its tokens are bytes
+
+A model file that tentib wrote before 1.4.0, or without `tx_pack_set_vocab`, does not say what its tokens are. hoosh took them for bytes, with a
+warning. It refuses such a file now: the shape alone (V = 256) is no proof, and a model of another alphabet with 256 symbols would answer in
+nonsense. Writing the file again with tentib 1.4.0 or later is enough.

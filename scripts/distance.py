@@ -107,7 +107,7 @@ def pieces(gw):
         s.bind((CLIENT, 0))
         t = time.perf_counter()
         s.connect(("127.0.0.1", gw.port))
-        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
         got, at = b"", {}
         while (part := s.recv(65536)):
             got += part

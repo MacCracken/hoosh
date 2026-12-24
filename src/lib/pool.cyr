@@ -69,9 +69,9 @@ fn _req_buf() {
 
 # Refuse a request that has not been read to its end, and close. Up to `left` bytes of it may still come, which go into
 # buf, REQ_READ_CHUNK bytes of room.
-fn _conn_refuse(cfd, status, status_text, msg, left, buf) {
+fn _conn_refuse(cfd, status, status_text, msg, code, left, buf) {
     hlog_warn(msg);
-    http_refuse(cfd, status, status_text, msg);
+    http_error_as(cfd, status, status_text, msg, code);
     http_refused_drain(cfd, left, buf, REQ_READ_CHUNK);
     sock_close(cfd);
     return 0;
@@ -95,17 +95,29 @@ fn _handle_conn(cfd) {
         var method = http_parse_method(req_buf, req_len);
         var path = http_parse_path_a(req_arena(), req_buf, req_len);   # 2.11.2: in the request arena
 
+        # 3.0.0: who asks (callers.cyr), before anything is done for them. What is left to come is not waited for: how
+        # much that is, the head may not say.
+        var no = caller_refused(method, req_buf, req_len);
+        if (no != 0) {
+            var more = 0;
+            if (req_content_length(req_buf, req_len) != 0 || req_head_end(req_buf, 0, req_len) == 0) {
+                more = MAX_REQUEST_BODY;
+            }
+            hlog_warn(caller_refused_log(no, req_buf, req_len));
+            return _conn_refuse(cfd, "403", "Forbidden", caller_refused_text(no), no, more, req_buf);
+        }
+
         # 2.15.5: a head without its end. One that fills the buffer is refused. Where the client closed its side or
         # stopped, a GET is answered from what there is, as it always was: a line typed into nc is one. A POST is not
         # run on the half of it that came.
         if (req_head_end(req_buf, 0, req_len) == 0) {
             if (req_len >= REQ_READ_CHUNK) {
                 return _conn_refuse(cfd, "431", "Request Header Fields Too Large",
-                  "request head too large: the limit is 65535 bytes", MAX_REQUEST_BODY, req_buf);
+                  "request head too large: the limit is 65535 bytes", 0, MAX_REQUEST_BODY, req_buf);
             }
             if (streq(method, "POST") == 1) {
                 return _conn_refuse(cfd, "408", "Request Timeout",
-                  "the request's head did not come whole", MAX_REQUEST_BODY, req_buf);
+                  "the request's head did not come whole", 0, MAX_REQUEST_BODY, req_buf);
             }
         }
 
@@ -188,7 +200,7 @@ fn _handle_conn(cfd) {
                 # 2.15.5: half a request is not run. Through 2.15.4 it was, and what it said was cut.
                 if (req_len < want) {
                     return _conn_refuse(cfd, "408", "Request Timeout",
-                      "the request's body did not come whole", want - req_len, req_buf);
+                      "the request's body did not come whole", 0, want - req_len, req_buf);
                 }
             }
         }

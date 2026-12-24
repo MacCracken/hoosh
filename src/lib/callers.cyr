@@ -1,0 +1,360 @@
+# callers.cyr — what may be asked of the gateway, and by whom (3.0.0, ADR 025).
+#
+# Through 2.15.5 every answer said `Access-Control-Allow-Origin: *`, and neither `Origin` nor `Host` was read. So any
+# web page that was open in the operator's browser could chat on the operator's keys and read the answer. And a path
+# that takes no body answered any verb: a link to /v1/costs/reset was enough to reset the costs.
+#
+# Now, before a token is looked at and before a body is read (pool.cyr):
+#   - a request with an `Origin` is a web page's. It is refused unless `[server] cors_origins` names that origin. A
+#     program sends none, and is not affected.
+#   - while hoosh listens on this machine only and has no tokens, `Host` has to be this machine's. A page whose own
+#     name is made to point here (DNS rebinding) sends no `Origin`, for to the browser the gateway is its own server.
+#     It does send its name.
+# And a path answers the verbs that path_verbs gives it: 404 for a path that is none of hoosh's, 405 with an `Allow`
+# for another verb, and HEAD wherever GET is.
+#
+# Requires: http_server.cyr, http_client.cyr (_head_line, _head_value_a), clientwatch.cyr (the thread's record).
+
+# ── the verbs ──
+
+const VERB_GET = 1;            # and HEAD
+const VERB_POST = 2;
+
+# The verbs of `path`, or 0 for a path hoosh does not have. main.cyr's http_route has a line for each of them; the wire
+# test takes the README's table and asks the gateway for every row of it.
+fn path_verbs(path) {
+    if (streq(path, "/v1/chat/completions") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/embeddings") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/health") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/models") == 1) { return VERB_GET; }
+    if (streq(path, "/metrics") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/audio/speech") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/batch") == 1) { return VERB_POST; }
+    if (strlen(path) > 10 && memeq(path, "/v1/batch/", 10) == 1) {
+        if (_batch_cancel_len(path) > 0) { return VERB_POST; }
+        return VERB_GET;
+    }
+    if (streq(path, "/v1/tokens/check") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/tokens/reserve") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/tokens/report") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/tokens/pools") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/health/providers") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/models/catalog") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/models/refresh") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/models/pull") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/models/delete") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/costs") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/costs/reset") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/cost/estimate") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/cost/recommend") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/audit") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/cache/stats") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/events/recent") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/queue/status") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/tools/list") == 1) { return VERB_GET | VERB_POST; }
+    if (streq(path, "/v1/tools/call") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/hardware") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/hardware/telemetry") == 1) { return VERB_GET; }
+    if (streq(path, "/v1/hardware/models") == 1) { return VERB_GET | VERB_POST; }
+    if (streq(path, "/v1/hardware/placement") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/hardware/cost") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/hardware/model-format") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/hardware/requirement-match") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/hardware/simulate") == 1) { return VERB_POST; }
+    if (streq(path, "/v1/admin/reload") == 1) { return VERB_POST; }
+    if (streq(path, "/") == 1) { return VERB_GET; }
+    #ifdef HOOSH_ALLOC_PROBE
+    if (streq(path, "/v1/debug/alloc-used") == 1) { return VERB_GET; }
+    #endif
+    return 0;
+}
+
+# How long the id in /v1/batch/{id}/cancel is, or 0 when `path` is not one.
+fn _batch_cancel_len(path) {
+    var n = strlen(path);
+    if (n <= 17 || memeq(path, "/v1/batch/", 10) == 0 || memeq(path + n - 7, "/cancel", 7) == 0) { return 0; }
+    return n - 17;
+}
+
+fn verb_of(method) {
+    if (streq(method, "GET") == 1 || streq(method, "HEAD") == 1) { return VERB_GET; }
+    if (streq(method, "POST") == 1) { return VERB_POST; }
+    return 0;
+}
+
+# What an `Allow` says of them.
+fn verbs_allow(verbs) {
+    if (verbs == VERB_GET) { return "Allow: GET, HEAD, OPTIONS"; }
+    if (verbs == VERB_POST) { return "Allow: POST, OPTIONS"; }
+    return "Allow: GET, HEAD, POST, OPTIONS";
+}
+
+fn http_method_not_allowed(cfd, verbs) {
+    var msg = "method not allowed, use GET or POST";
+    if (verbs == VERB_GET) { msg = "method not allowed, use GET"; }
+    if (verbs == VERB_POST) { msg = "method not allowed, use POST"; }
+    return _resp_write(cfd, _resp_set_header(_resp_err("405", "Method Not Allowed", msg, 0), verbs_allow(verbs)));
+}
+
+# ── the thread's answer ──
+# Two things about the request decide what every answer's head says, and whether a body follows: whether it is a HEAD,
+# and which named origin asks. They are in the thread's record (clientwatch.cyr), for the writers of heads are far from
+# the request, and each job begins with neither.
+
+fn answer_is_head() {
+    var w = thread_local_get(CW_SLOT);
+    if (w == 0) { return 0; }
+    return load64(w + CW_HEAD);
+}
+
+fn answer_origin() {
+    var w = thread_local_get(CW_SLOT);
+    if (w == 0) { return 0; }
+    return load64(w + CW_ORIGIN);
+}
+
+fn _answer_set(field, v) {
+    var w = _cw_made();
+    if (w != 0) { store64(w + field, v); }
+    return 0;
+}
+
+# The lines of a head that let the page that asks read the answer, at p; nothing for a program. Returns the new p.
+fn _head_cors(p, end) {
+    var o = answer_origin();
+    if (o == 0) { return p; }
+    p = _head_add(p, end, "Access-Control-Allow-Origin: ");
+    p = _head_add(p, end, o);
+    return _head_add(p, end, "\r\nAccess-Control-Expose-Headers: X-Hoosh-Cache, Retry-After\r\nVary: Origin\r\n");
+}
+
+# ── who asks ──
+
+const CORS_ORIGIN_LEN = 255;
+
+var _cors_origins = 0;         # `[server] cors_origins`, a vec of cstrs, or 0. A reload replaces it with one store.
+var _listens_here = 0;         # 1 while the listener is bound to a loopback address (cmd_serve): no reload moves it
+
+fn callers_listen(addr) {
+    _listens_here = addr_is_here(addr);
+    return 0;
+}
+# 1 for an address that only this machine reaches: 127.0.0.0/8, in network byte order.
+fn addr_is_here(addr) {
+    if ((addr & 0xFF) == 127) { return 1; }
+    return 0;
+}
+
+# The address `host` stands for in `[server] bind` and --bind, or -1 when it is none. host_addr (http_client.cyr) takes
+# what it cannot look up for this machine, and so a misspelt address was one that nobody else could reach.
+fn bind_addr(host) {
+    if (streq(host, "localhost") == 1) { return 0x0100007F; }
+    var lit = sandhi_net_parse_ipv4(host);
+    if (lit != 0 - 1) { return lit; }
+    var i = 0;                                          # "::1" and "127.0.0.1:80" are names of nothing: do not ask
+    while (load8(host + i) != 0) {
+        var c = load8(host + i) & 0xFF;
+        if (_origin_byte(c) == 0 && c != '_') { return 0 - 1; }
+        i = i + 1;
+    }
+    if (i == 0) { return 0 - 1; }
+    var dns = sandhi_resolve_ipv4(host);
+    if (dns == 0) { return 0 - 1; }
+    return dns;
+}
+
+# Why `s` cannot be a name in cors_origins, or 0 when it can: a scheme, "://", a host and maybe a port, as a browser
+# writes it. `null` is what every page without an address of its own sends, so it would name them all.
+fn cors_origin_err(s, n) {
+    if (n == 1 && load8(s) == '*') { return "names every page there is: name each origin"; }
+    if (n > CORS_ORIGIN_LEN) { return "is longer than 255 bytes"; }
+    var none = "is no origin: write scheme://host, and :port if it has one";
+    var at = _cmp_substr(s, n, "://", 3);
+    if (at <= 0 || at + 3 >= n) { return none; }
+    var i = 0;
+    while (i < at) {
+        if (_origin_byte(load8(s + i) & 0xFF) == 0 && load8(s + i) != '+') { return none; }
+        i = i + 1;
+    }
+    i = at + 3;
+    if (load8(s + i) == '[') {                          # an IPv6 address
+        while (i < n && load8(s + i) != ']') { i = i + 1; }
+        if (i == n) { return none; }
+        i = i + 1;
+    } else {
+        while (i < n && load8(s + i) != ':') {
+            var c = load8(s + i) & 0xFF;
+            if (c == '/') { return "has a path: an origin ends with its host or port"; }
+            if (_origin_byte(c) == 0 && c != '_') { return none; }
+            i = i + 1;
+        }
+        if (i == at + 3) { return none; }
+    }
+    if (i == n) { return 0; }
+    if (load8(s + i) != ':' || i + 1 == n || n - i > 6) { return none; }
+    var port = 0;
+    var j = i + 1;
+    while (j < n) {
+        if (load8(s + j) == '/') { return "has a path: an origin ends with its host or port"; }
+        if (load8(s + j) < '0' || load8(s + j) > '9') { return none; }
+        port = port * 10 + load8(s + j) - '0';
+        j = j + 1;
+    }
+    if (port < 1 || port > 65535) { return none; }
+    if ((port == 80 && at == 4 && _hdr_ci_eq(s, "http", 4) == 1)
+      || (port == 443 && at == 5 && _hdr_ci_eq(s, "https", 5) == 1)) {
+        return "has its scheme's own port, which a browser leaves out: write it without";
+    }
+    return 0;
+}
+
+# 1 for a byte that a scheme and a host may both have.
+fn _origin_byte(c) {
+    var low = c | 32;
+    if ((low >= 'a' && low <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return 1; }
+    return 0;
+}
+
+# The name in cors_origins that s[0..n) is, or 0. A browser writes scheme and host in small letters.
+fn _cors_origin_named(s, n) {
+    var all = _cors_origins;
+    if (all == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(all)) {
+        var o = vec_get(all, i);
+        if (strlen(o) == n && _hdr_ci_eq(o, s, n) == 1) { return o; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when `h`, a Host header's value, is a name of this machine's own: localhost, 127.0.0.0/8 or [::1], with any port.
+fn host_is_here(h) {
+    var n = strlen(h);
+    if (n >= 5 && memeq(h, "[::1]", 5) == 1) { return _host_ends(h, 5); }
+    if (n >= 9 && _hdr_ci_eq(h, "localhost", 9) == 1) { return _host_ends(h, 9); }
+    if (n < 7 || memeq(h, "127.", 4) == 0) { return 0; }
+    var i = 0;
+    var dots = 0;
+    var digits = 0;
+    while (i < n && (load8(h + i) == '.' || (load8(h + i) >= '0' && load8(h + i) <= '9'))) {
+        if (load8(h + i) == '.') {
+            if (digits == 0) { return 0; }
+            dots = dots + 1;
+            digits = 0;
+        } else { digits = digits + 1; }
+        i = i + 1;
+    }
+    if (dots != 3 || digits == 0) { return 0; }
+    return _host_ends(h, i);
+}
+
+# 1 when the host ends at h[i], or a port follows.
+fn _host_ends(h, i) {
+    if (load8(h + i) == 0) { return 1; }
+    if (load8(h + i) != ':') { return 0; }
+    i = i + 1;
+    while (load8(h + i) >= '0' && load8(h + i) <= '9') { i = i + 1; }
+    return load8(h + i) == 0;
+}
+
+# What the head h[0..n) says of who asks: 0 when they may, else the error's code. Where a page may, the answer's head
+# will say so (_head_cors). `method` is http_parse_method's.
+fn caller_refused(method, h, n) {
+    if (streq(method, "HEAD") == 1) { _answer_set(CW_HEAD, 1); }
+    var end = req_head_end(h, 0, n);
+    if (end == 0) { end = n; }
+    if (_listens_here == 1 && auth_open() == 1) {
+        var at = _head_line(h, end, 0, "host:", 5);
+        if (at > 0 && host_is_here(_head_value_a(req_arena(), h, end, at)) == 0) { return "host_not_allowed"; }
+    }
+    var from = _head_line(h, end, 0, "origin:", 7);
+    if (from == 0) { return 0; }
+    var o = _head_value_a(req_arena(), h, end, from);
+    var named = _cors_origin_named(o, strlen(o));
+    if (named == 0) { return "origin_not_allowed"; }
+    _answer_set(CW_ORIGIN, named);
+    return 0;
+}
+
+# The sentence for it.
+fn caller_refused_text(code) {
+    if (streq(code, "host_not_allowed") == 1) {
+        return "this gateway answers this machine only: ask it as localhost, or give it [auth] tokens";
+    }
+    return "a web page of this origin may not use this gateway: [server] cors_origins does not name it";
+}
+
+# What it asked as, for the log: whoever wrote the config sees which name to write. 100 bytes of it at most, and what
+# is no plain text as a `?`: anybody can send one.
+fn caller_refused_log(code, h, n) {
+    var end = req_head_end(h, 0, n);
+    if (end == 0) { end = n; }
+    var what = "origin: ";
+    var at = 0;
+    if (streq(code, "host_not_allowed") == 1) {
+        what = "host: ";
+        at = _head_line(h, end, 0, "host:", 5);
+    } else { at = _head_line(h, end, 0, "origin:", 7); }
+    var v = _head_value_a(req_arena(), h, end, at);
+    var sb = sb_room_a(req_arena(), 160);
+    str_builder_add_cstr(sb, "refused, with ");
+    str_builder_add_cstr(sb, what);
+    var i = 0;
+    while (load8(v + i) != 0 && i < 100) {
+        var c = load8(v + i) & 0xFF;
+        if (c < 32 || c > 126) { store8(v + i, '?'); }
+        i = i + 1;
+    }
+    sb_add_raw(sb, v, i);
+    return sb_cstr(sb);
+}
+
+# ── OPTIONS ──
+# A browser asks before it sends a page's request, and goes by the answer's head. What the page wants to send beside
+# the usual headers is allowed to an origin that is named, as OpenAI's own client in a page has a dozen of its own.
+fn http_options(cfd, path, h, n) {
+    var verbs = path_verbs(path);
+    if (verbs == 0) {
+        # A page that may ask is told that it may, and reads the 404 itself: a browser that is refused here tells it of
+        # a connection that failed.
+        if (streq(path, "*") == 0 && answer_origin() == 0) { return http_not_found(cfd); }
+        verbs = VERB_GET | VERB_POST;
+    }
+    var head[1536];
+    var end = &head + 1536;
+    var p = _head_add(&head, end, "HTTP/1.1 204 No Content\r\n");
+    p = _head_add(p, end, verbs_allow(verbs));
+    p = _head_add(p, end, "\r\nConnection: close\r\n");
+    if (answer_origin() != 0) {
+        p = _head_cors(p, end);
+        p = _head_add(p, end, "Access-Control-Allow-Methods: GET, HEAD, POST\r\nAccess-Control-Allow-Headers: ");
+        p = _head_add(p, end, _headers_asked(h, n));
+        p = _head_add(p, end, "\r\nAccess-Control-Max-Age: 600\r\n");
+    }
+    p = _head_add(p, end, "\r\n");
+    http_write_answer(cfd, &head, p - &head);
+    return 0;
+}
+
+# The headers a page asks to send, when they are names and nothing else, or the two that every client needs.
+fn _headers_asked(h, n) {
+    var usual = "Content-Type, Authorization";
+    var end = req_head_end(h, 0, n);
+    if (end == 0) { end = n; }
+    var at = _head_line(h, end, 0, "access-control-request-headers:", 31);
+    if (at == 0) { return usual; }
+    var v = _head_value_a(req_arena(), h, end, at);
+    var len = strlen(v);
+    if (len == 0 || len > 768) { return usual; }
+    var i = 0;
+    while (i < len) {
+        var c = load8(v + i) & 0xFF;
+        var low = c | 32;
+        if ((low < 'a' || low > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != ',' && c != ' ') {
+            return usual;
+        }
+        i = i + 1;
+    }
+    return v;
+}

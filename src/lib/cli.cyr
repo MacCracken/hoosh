@@ -38,7 +38,7 @@ enum CliField {
     CLI_VERB = 8;         # a CliVerb (serve when the command line names none)
     CLI_H = 16;           # the cmdit handle the help or the error belongs to: the global one, or the verb's
     CLI_CONFIG = 24;      # -c/--config, or 0
-    CLI_PORT = 32;        # serve's port, from -p/--port or the bare positional, or 0 for the config's
+    CLI_PORT = 32;        # serve's port, from -p/--port, or 0 for the config's
     CLI_BIND = 40;        # serve's --bind, or 0
     CLI_SERVER = 48;      # --server for models, health and infer, or 0
     CLI_MODEL = 56;       # infer's model
@@ -49,8 +49,7 @@ enum CliField {
     CLI_MSG = 96;         # a usage error hoosh found itself (cmdit has no API to set one): its sentence, or 0
     CLI_MSGV = 104;       # ... and the argv text it names, written escaped, or 0
     CLI_USAGE = 112;      # the line printed after a usage error: the verb's usage, or a pointer to --help
-    CLI_BARE_PORT = 120;  # 1 when serve was given a port without -p (2.15.5), which main warns of
-    CLI_SIZE = 128;
+    CLI_SIZE = 120;
 }
 
 # The connections `hoosh bench` makes when the command line gives no count.
@@ -114,10 +113,9 @@ fn _cli_bare(h, name, act, usage, out) {
     return _cli_act(out, act);
 }
 
-# serve [port] [-p/--port <n>] [--bind <addr>]. The bare positional port is the pre-2.5.8 form, kept until 3.0.0; a
-# given -p wins over it. 2.15.5: the gateway warns of it when it starts.
+# serve [-p/--port <n>] [--bind <addr>]. A port without -p, the form from before 2.5.8, went in 3.0.0.
 fn _cli_serve(h, out) {
-    store64(out + CLI_USAGE, "usage: hoosh serve [-p <n>] [--bind <addr>] [port]");
+    store64(out + CLI_USAGE, "usage: hoosh serve [-p <n>] [--bind <addr>]");
     var vh = cmdit_new("hoosh serve");
     var f_port = cmdit_int(vh, 'p', "port", 0, "listen port (default: [server] port, else 8088)");
     cmdit_range(vh, f_port, 1, 65535);
@@ -126,18 +124,14 @@ fn _cli_serve(h, out) {
     cmdit_metavar(vh, f_bind, "addr");
     var r = _cli_verb_parse(vh, h, out);
     if (r != CLI_RUN) { return r; }
-    if (cmdit_require_positionals_max(vh, 1) == CMDIT_RESULT_ERR) { return _cli_act(out, CLI_ERROR); }
-    store64(out + CLI_BARE_PORT, cmdit_positional_count(vh) == 1);
-    if (cmdit_seen(vh, f_port) == 1) {
-        store64(out + CLI_PORT, cmdit_get_int(vh, f_port));
-    } else {
-        if (cmdit_positional_count(vh) == 1) {
-            var pv = cmdit_positional(vh, 0);
-            var pn = cli_port_value(pv);
-            if (pn < 0) { return _cli_msg(out, "hoosh serve: invalid port: ", pv); }
-            store64(out + CLI_PORT, pn);
+    if (cmdit_positional_count(vh) > 0) {
+        var pv = cmdit_positional(vh, 0);
+        if (cli_port_value(pv) > 0) {
+            return _cli_msg(out, "hoosh serve: a port is given with -p: hoosh serve -p ", pv);
         }
+        return _cli_msg(out, "hoosh serve: unexpected argument: ", pv);
     }
+    if (cmdit_seen(vh, f_port) == 1) { store64(out + CLI_PORT, cmdit_get_int(vh, f_port)); }
     store64(out + CLI_BIND, cmdit_get_str(vh, f_bind));
     return _cli_act(out, CLI_RUN);
 }

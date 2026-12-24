@@ -11,7 +11,7 @@
 
 ## Design Principles
 
-1. **Provider-agnostic** — uniform OpenAI-compatible API across 18 backends
+1. **Provider-agnostic** — uniform OpenAI-compatible API across 19 provider types
    (local, in-process + remote); model-pattern routing picks the backend.
 2. **Local-first** — prefer on-device inference; remote APIs as fallback.
 3. **Token-aware** — every request tracked against per-agent budgets.
@@ -23,11 +23,12 @@
 ## System Architecture
 
 ```
-Clients (curl, daimon, AGNOS consumer apps)
+Clients (thoth, agnosai, curl, and other programs)
     │  HTTP (OpenAI-compatible)
     ▼
 Accept loop (accept + enqueue) → one pool of `workers` threads ── main.cyr / pool.cyr
     │
+    ├─ Who asks: Origin, Host, the path's verbs (3.0.0) ── callers.cyr
     ├─ Auth (bearer, constant-time) ── auth.cyr
     ├─ Trace context (2.10.3: hoosh's span is the caller's child) ── trace.cyr
     ├─ Request arena (per thread, released at each job's start) ── reqmem.cyr
@@ -113,7 +114,7 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `pool.cyr` | Unified worker pool (v2.4.0; on a target with no second thread the accept loop serves instead, [ADR 011](../decisions/011-multithreaded-accept-loop.md)'s 2.10.1 addendum) — `[server] workers` threads, 16 when omitted (2.13.3; 7 before), draining `wq.cyr`'s queue; the accept loop enqueues, workers run every request concurrently; a request is read whole before it is judged (2.15.5) |
 | `batch.cyr` | `/v1/batch` sync + async — a sync batch's items shared out by tickets (2.15.5), an async one's enqueued as pool jobs, the async runner, the three handlers |
 | `batchstate.cyr` | What a batch holds (2.15.2 split from `batch.cyr`, [ADR 009](../decisions/009-concurrent-batch-inference.md)): one block with its counters, slots, jobs and id, its items' text and its answers, from a keep pool of its own; the registry of the last 64 async ones; the answers' JSON; claims, a reference count and the token it belongs to (2.15.5) |
-| `mcp.cyr` | `/v1/tools/*` via the vendored bote MCP core: `bote_echo`, and since 2.12.1 szál's tool groups that `[mcp] tools` allows (the host-reaching ones only with `[[auth]]` tokens), dispatched one call at a time on the request arena |
+| `mcp.cyr` | `/v1/tools/*` via the vendored bote MCP core: `bote_echo`, and since 2.12.1 szál's tool groups that `[mcp] tools` allows (the host-reaching ones only with `[auth]` tokens), dispatched one call at a time on the request arena |
 | `events.cyr` | Provider event bus (majra pubsub) + recent-events ring: 128 slots each event is copied into and reused as the ring wraps, events built on the stack (2.10.3) |
 | `span.cyr` | The spans of a request (2.15.0, [ADR 023](../decisions/023-a-request-is-a-tree-of-spans.md)): a record on its caller's stack, the request's own (`request_span_end`), a child that has the thread's trace context while it is open (`span_child`), one attempt at a provider (`forward_span_end`) |
 | `otlp.cyr` | OpenTelemetry OTLP spans (opt-in), the pure half: settings, a span and a batch as JSON or as protobuf (2.15.0), the ring of 1024 between them (slots reused as it wraps since 2.11.2) |
@@ -134,15 +135,17 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `outcome.cyr` | Finish reasons mapped from each provider's words, those for a reply it broke off among them (`FIN_ERROR`, 2.14.2), stream usage (Anthropic `message_*`, OpenAI `usage`, Gemini `usageMetadata`, Ollama's final line), the thinking and the text of one OpenAI-shaped or Ollama event (`stream_text_*`, 2.13.1), what a stream with no count of its output is charged (`outcome_charge`, 2.13.1), the Anthropic tool-fragment guard, the number of a streamed call (`outcome_tool_number`, 2.15.5), reasoning that is counted beside the output (`_oc_openai_ctok`, 2.15.5), and what each provider's prompt cache had of a prompt (2.13.0, [ADR 017](../decisions/017-prompt-caching-is-the-clients-to-ask-for.md)) |
 | `keyindex.cyr` | An index over a compiled table of key-first rows (2.9.25): the exact key through a map, then the longest prefix by precomputed key lengths; pricing and metadata look up through it |
 | `pricing.cyr` / `metadata.cyr` | Pricing table (with long-context tiers and cached rates), per-(provider, base_url) cost accumulation, whether a price is a model's own (`pricing_sure`, 2.13.3), what a request needs and what a model can do, the compiled model table — the catalog's fallback, refreshed 2026-10-09, and what `metadata_lend` fills into what an entry does not say (2.10.2) |
-| `hardware.cyr` | ai-hwaccel planning endpoints (placement, cost, training estimate, model-format, requirement-match, simulate, telemetry); available-VRAM accounting + periodic re-detection; `data/models.json`, read once per config load (2.15.2) |
+| `hardware.cyr` | ai-hwaccel planning endpoints (placement, cost, model-format, requirement-match, simulate, telemetry); available-VRAM accounting + periodic re-detection; `data/models.json`, read once per config load (2.15.2) |
 | `config.cyr` | `hoosh.cyml` (TOML) loading: `load_config` and the per-section readers; `config_reload`, the one way to reload (2.15.5) |
 | `tentib_local.cyr` | In-process ternary inference (2.11.0, [ADR 014](../decisions/014-in-process-ternary-inference.md)): a `tentib` route's packed model loaded through tentib's library bundle (bounded, header-peeked, validated, skipped when unchanged, a same-shape reload reusing the model's memory since 2.11.1, loaded for serving only since 2.11.2), byte-token decoding one locked step at a time (one cached decode step per token until the window slides, since 2.11.1), greedy or drawn at the request's `temperature` and `top_p` (`tnt_pick`, 2.14.0), buffered replies and per-character streams, UTF-8 assembly with U+FFFD |
 | `svara_local.cyr` | In-process speech (2.12.2, [ADR 016](../decisions/016-in-process-speech-through-svara.md)): the request's fields, the English G2P engine and three voices (built once), the plan in the request arena (svara's durations, nasalization and crossfades), the render on a fresh synthesis context per request with svara's crossfade streamed out as 16-bit PCM, the WAV header; requests render at once, and the plan and crossfade are svara's own helpers (2.15.2) |
+| `cfgkeys.cyr` | What a config may be (3.0.0, [ADR 026](../decisions/026-the-config-is-the-file.md)): the table of sections, keys and kinds of value, and the check of a file against it, which names every fault at once |
 | `cfgparse.cyr` | config.cyr's self-contained helpers (2.9.18 split): strategy names, `$ENV` expansion, TOML string lists (read with bayan's array parser since 2.9.23), a provider's TLS policy and rate limit; whether a file can be taken, asked before any of it is stored (`_config_check`), a value that is never closed (`_config_open_quote`) and whole numbers in every form (`_config_int`) (2.15.5) |
 | `cli.cyr` | The command line through cmdit (2.12.0, [ADR 015](../decisions/015-command-line-through-cmdit.md)): the global and per-verb handles, and `cli_parse_argv`, a pure parse of the whole argv into a record `main()` acts on (help, version and usage errors before setup; exit 2 for a usage error) |
 | `storage.cyr` | Optional patra persistence (audit chain + budgets, one write for a budget since 2.15.5) |
 | `retry.cyr` | Jittered exponential backoff, gated on retryability (permanent 4xx are not retried, nor an answer that took 300 s or was too long, 2.15.5) |
 | `health.cyr` | Background provider probing + per-route circuit breaker; `router_select` routes around unhealthy backends; `/v1/health`'s verdict and body (2.9.21) |
+| `callers.cyr` | What may be asked, and by whom (3.0.0, [ADR 025](../decisions/025-who-may-call-the-gateway.md)): the verbs of each path (`path_verbs`), 405 and `Allow`, `HEAD`; a web page's `Origin` against `[server] cors_origins`, and `Host` while hoosh listens on loopback without tokens; a preflight's answer |
 | `auth.cyr` | Bearer-token auth (constant-time); a reload's list of tokens is made whole before it is in force (`auth_tokens_new`, 2.15.3); a caller's identity, from the token itself (2.15.5) |
 | `logging.cyr` | Structured operational logging (sakshi) + the coarse clock ticker (`hoosh_now_ms`) |
 
@@ -179,39 +182,13 @@ distlibs:
 
 ---
 
-## API Endpoints (server mode)
+## API endpoints
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v1/chat/completions` | POST | Inference (streaming + non-streaming) |
-| `/v1/batch` | POST | Batch inference (sync; `"async":true` → job id) |
-| `/v1/batch/{id}` | GET | Async batch progress |
-| `/v1/batch/{id}/cancel` | POST | Cancel an async batch |
-| `/v1/events/recent` | GET | Recent provider events (majra pub/sub bus) |
-| `/v1/models` | GET | Model ids across configured providers (the live catalog; local backends asked live) |
-| `/v1/models/catalog` | GET | The model catalog: ids per provider with routes, limits, capabilities, known prices ([ADR 012](../decisions/012-live-model-catalog.md)) |
-| `/v1/models/refresh` | POST | Ask every live route for its models now |
-| `/api/tags` | GET | List models (native Ollama-compatible shape) |
-| `/v1/models/pull` / `/v1/models/delete` | POST | Pull / delete a model (Ollama) |
-| `/v1/training/status` / `/v1/catalog/sync` | POST | Synapse training status / catalog sync |
-| `/v1/health` / `/v1/health/providers` | GET | Gateway / per-provider health, failure counts |
-| `/v1/tokens/check` / `reserve` / `report` | POST | Token budget lifecycle |
-| `/v1/tokens/pools` | GET | List token pools |
-| `/v1/cost/estimate` / `/v1/cost/recommend` | POST | Per-token cost / cheapest capable model |
-| `/v1/cache/stats` | GET | Cache hit/miss/eviction stats |
-| `/v1/tools/list` / `/v1/tools/call` | GET / POST | MCP tool server (bote) |
-| `/v1/costs` / `/v1/costs/reset` | GET / POST | Per-provider spend; audited reset |
-| `/v1/audit` | GET | Audit chain + verification status (opt-in `[audit]`) |
-| `/v1/hardware*` | GET / POST | Detection, placement, simulate, telemetry, cost, model-format |
-| `/metrics` | GET | Prometheus metrics (+ per-provider latency histograms) |
-| `/v1/admin/reload` | POST | Hot-reload config (also on `SIGHUP`); 500 when the file is refused, and nothing changes |
+The [README's table](../../README.md#api-endpoints) is the list, with the verb that each path takes. It is the only one: the wire test asks a gateway for every row of it. In the source it is
+`path_verbs` in `callers.cyr`, and `http_route` in `main.cyr` has a line for each.
 
 ---
 
 ## Consumers
 
-| Project | Usage |
-|---------|-------|
-| **[AGNOS](https://github.com/MacCracken/agnosticos)** | System-wide inference gateway |
-| **[daimon](https://github.com/MacCracken/daimon)** | Inference-routing runtime |
-| All AGNOS consumer apps | Via daimon or direct OpenAI-compatible HTTP |
+The [README](../../README.md#who-uses-this) names them.

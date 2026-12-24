@@ -93,11 +93,10 @@ fn wq_serial_turn(process) {
     return 1;
 }
 
-# GET /v1/queue/status's body (2.9.26): the queue's real depth. `queued` is
-# rust-old's key and `pending` the port's 2.x key, for the same count: jobs waiting for a worker. `processing` is
-# the jobs workers are serving, so the request that asks is one of them. Through 2.9.25 the endpoint answered a
-# constant {"pending":0,"processing":0}. 2.13.3: the two are read one after the other, not under one lock, so jobs that
-# start or end in between can be counted on either side.
+# GET /v1/queue/status's body (2.9.26): the queue's real depth. `queued` is the jobs waiting for a worker (3.0.0: it was
+# there twice, as `pending` too). `processing` is the jobs workers are serving, so the request that asks is one of them.
+# 2.13.3: the two are read one after the other, not under one lock, so jobs that start or end in between can be counted
+# on either side.
 fn wq_status_json() {
     var q = 0;
     var b = 0;
@@ -108,8 +107,6 @@ fn wq_status_json() {
     }
     var sb = sb_room_a(req_arena(), 96);
     str_builder_add_cstr(sb, "{\"queued\":");
-    str_builder_add_int(sb, q);
-    str_builder_add_cstr(sb, ",\"pending\":");
     str_builder_add_int(sb, q);
     str_builder_add_cstr(sb, ",\"processing\":");
     str_builder_add_int(sb, b);

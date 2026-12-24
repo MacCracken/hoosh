@@ -326,21 +326,23 @@ fn _chat_completion_body(model, resp_text, think, ptok, ctok, tool_calls, cost_m
 # provider error text. The message buffer was also truncated before being
 # re-terminated, so a concurrent strlen could splice new bytes onto a stale tail.
 #
-# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 24 bytes:
+# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 80 bytes:
 #   0: status   8: msg cstr   16: 1 when no provider sent that status (provider_err_lost)
+#   24: the word that the provider's own code stands for (3.0.0, refusal_own), or 0   32: its Retry-After, a cstr
 var PROVIDER_ERR_SLOT = 3;
 var PE_STATUS = 0;
 var PE_MSG = 8;
 var PE_LOST = 16;
+const PE_OWN = 24;
+const PE_RETRY = 32;
+const PE_RETRY_CAP = 48;
 
 fn _pe() {
     var e = thread_local_get(PROVIDER_ERR_SLOT);
     if (e == 0) {
-        e = alloc(24);
+        e = alloc(PE_RETRY + PE_RETRY_CAP);
         if (e == 0) { return 0; }
-        store64(e + PE_STATUS, 0);
-        store64(e + PE_MSG, 0);
-        store64(e + PE_LOST, 0);
+        memset(e, 0, PE_RETRY + PE_RETRY_CAP);
         thread_local_set(PROVIDER_ERR_SLOT, e);
     }
     return e;
@@ -368,6 +370,8 @@ fn provider_err_reset() {
     var e = _pe();
     if (e == 0) { return 0; }
     store64(e + PE_STATUS, 0);
+    store64(e + PE_OWN, 0);
+    store8(e + PE_RETRY, 0);
     var m = load64(e + PE_MSG);
     if (m != 0) { store8(m, 0); }
     return 0;
@@ -416,6 +420,8 @@ fn provider_err_set(status, msg, len) {
     if (e == 0) { return 0; }
     store64(e + PE_STATUS, status);
     store64(e + PE_LOST, 0);
+    store64(e + PE_OWN, 0);
+    store8(e + PE_RETRY, 0);
     var buf = load64(e + PE_MSG);
     if (buf == 0) {
         buf = alloc(PROVIDER_ERR_MSG_CAP);
@@ -513,6 +519,162 @@ fn provider_err_client_msg() {
     return sb_cstr(sb);
 }
 
+# ── the answer to a client whose provider refused (3.0.0) ──
+# Through 2.15.5 it was a 502 whatever the provider had said, so a client could not tell a wrong model's name from a
+# dead server, and asked again for what could never work. Now what the client can mend is the provider's own status:
+# 400, 404, 408, 413, 422 and 429. A 5xx stays a 502, and so do a 401 and a 403, which are about hoosh's key and not the
+# client's token. What hoosh itself makes of a provider that did not answer (provider_err_lost) is 502, 503 or 504.
+# `word` is what the refusal is about (upstream_code): Google and xAI answer a wrong key with a 400, and Anthropic an
+# account without credit, and that is no more the client's to mend than a 401.
+fn upstream_answer_status(st, lost, word) {
+    if (st == 400 && (streq(word, "upstream_auth_failed") == 1 || streq(word, "insufficient_quota") == 1)) {
+        return "502";
+    }
+    if (st == 400) { return "400"; }
+    if (st == 404) { return "404"; }
+    if (st == 408) { return "408"; }
+    if (st == 413) { return "413"; }
+    if (st == 422) { return "422"; }
+    if (st == 429) { return "429"; }
+    if (lost == 1 && st == 503) { return "503"; }
+    if (lost == 1 && st == 504) { return "504"; }
+    return "502";
+}
+
+fn _upstream_status_text(status) {
+    var st = atoi(status);
+    if (st == 400) { return "Bad Request"; }
+    if (st == 404) { return "Not Found"; }
+    if (st == 408) { return "Request Timeout"; }
+    if (st == 413) { return "Payload Too Large"; }
+    if (st == 422) { return "Unprocessable Entity"; }
+    if (st == 429) { return "Too Many Requests"; }
+    if (st == 503) { return "Service Unavailable"; }
+    if (st == 504) { return "Gateway Timeout"; }
+    return "Bad Gateway";
+}
+
+# The word for what a provider refused with `st` and `msg`: the `code` of an error's body, and the `reason` of a
+# stream's error, whose `code` is a number. `own` is what its own code says (refusal_own), and goes before both.
+fn upstream_code(st, msg, own) {
+    if (own != 0) { return own; }
+    if (st == 400 || st == 413 || st == 422) {
+        if (_says_too_long(msg) == 1) { return "context_length_exceeded"; }
+        if (_cat_has(msg, "ncorrect API key") == 1 || _cat_has(msg, "API key not valid") == 1) {
+            return "upstream_auth_failed";
+        }
+        if (_cat_has(msg, "credit balance is too low") == 1) { return "insufficient_quota"; }
+        if (st == 413) { return "request_too_large"; }
+        return "invalid_request";
+    }
+    if (st == 401 || st == 403) { return "upstream_auth_failed"; }
+    if (st == 402) { return "insufficient_quota"; }
+    if (st == 404) { return "model_not_found"; }
+    if (st == 408 || st == 504) { return "upstream_timeout"; }
+    if (st == 429) { return "rate_limit_exceeded"; }
+    return "upstream_error";
+}
+
+# 1 when a refusal is about the length of what was asked. No two providers have the same words for it.
+fn _says_too_long(msg) {
+    if (msg == 0) { return 0; }
+    if (_cat_has(msg, "context length") == 1 || _cat_has(msg, "context_length") == 1) { return 1; }
+    if (_cat_has(msg, "context window") == 1 || _cat_has(msg, "context size") == 1) { return 1; }
+    if (_cat_has(msg, "context limit") == 1 || _cat_has(msg, "maximum context") == 1) { return 1; }
+    if (_cat_has(msg, "maximum prompt length") == 1) { return 1; }
+    if (_cat_has(msg, "prompt is too long") == 1 || _cat_has(msg, "nput is too long") == 1) { return 1; }
+    if (_cat_has(msg, "reduce the length") == 1) { return 1; }
+    return _cat_has(msg, "exceeds the maximum number of tokens");
+}
+
+# The word that a provider's own code in p[0..len) stands for, or 0. OpenAI answers 429 for two things, and only one of
+# them passes: a rate, or money that is used up. Its code tells, and Google's reason that a 400 is about the key.
+# p[0..len) is a body or an event with an `error`, or that error alone.
+fn refusal_own(p, len) {
+    var code = _error_code(p, len);
+    if (streq(code, "insufficient_quota") == 1) { return "insufficient_quota"; }
+    if (streq(code, "context_length_exceeded") == 1) { return "context_length_exceeded"; }
+    if (_cmp_substr(p, len, "\"API_KEY_INVALID\"", 17) >= 0) { return "upstream_auth_failed"; }
+    return 0;
+}
+
+# The error's `code` when it is a text, or the one beside it (xAI's `error` is a text); else "".
+fn _error_code(p, len) {
+    var top = _json_ws(p, len, 0);
+    var e = _own_error(p, len);
+    if (e >= 0) {
+        var code = _pe_own_text(req_arena(), p, len, e, "code", 4);
+        if (load8(code) != 0) { return code; }
+    }
+    return _pe_own_text(req_arena(), p, len, top, "code", 4);
+}
+
+fn provider_err_own(p, len) {
+    var e = _pe();
+    if (e != 0) { store64(e + PE_OWN, refusal_own(p, len)); }
+    return 0;
+}
+
+# The word for the last forward's failure (upstream_code): one for a body, a stream's event and a batch's item.
+fn provider_err_code() {
+    var e = _pe();
+    if (e == 0) { return "upstream_unreachable"; }
+    var st = load64(e + PE_STATUS);
+    if (st == 0) { return "upstream_unreachable"; }
+    return upstream_code(st, provider_last_error_msg(), load64(e + PE_OWN));
+}
+
+# The word for an error that came as an event of a stream, p[0..len), and says `msg`: the one that the same error has as
+# a body's (body_error_status).
+fn event_error_word(p, len, msg) {
+    if (streq(_error_code(p, len), "rate_limit_exceeded") == 1) { return "rate_limit_exceeded"; }
+    return upstream_code(body_error_status(p, len), msg, refusal_own(p, len));
+}
+
+# The provider's Retry-After, for the client: seconds, of 7 digits at most, or a date as "Wed, 21 Oct 2026 07:28:00
+# GMT". What is neither is dropped, for it goes in a head.
+fn provider_err_retry(v) {
+    var e = _pe();
+    if (e == 0) { return 0; }
+    store8(e + PE_RETRY, 0);
+    if (v == 0) { return 0; }
+    var n = 0;
+    var digits = 0;
+    while (load8(v + n) != 0) {
+        var c = load8(v + n) & 255;
+        var ok = c == 58 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 32 || c == 44;
+        if (c >= 48 && c <= 57) { digits = digits + 1; }
+        elif (ok == 0) { return 0; }
+        n = n + 1;
+        if (n > 29) { return 0; }
+    }
+    var date = 0;
+    if (n == 29) { date = load8(v + 3) == 44 && memeq(v + 25, " GMT", 4) == 1; }
+    if (date == 0 && (digits != n || n > 7)) { return 0; }
+    memcpy(e + PE_RETRY, v, n + 1);
+    return n;
+}
+
+# What the last forward's failure is answered with: a descriptor in the request arena.
+fn provider_err_resp() {
+    var e = _pe();
+    if (e == 0 || load64(e + PE_STATUS) == 0) {
+        return _resp_err_x("502", "Bad Gateway", "provider backend unreachable", "upstream_error",
+          "upstream_unreachable");
+    }
+    var st = load64(e + PE_STATUS);
+    var code = provider_err_code();
+    var status = upstream_answer_status(st, load64(e + PE_LOST), code);
+    var r = _resp_err_x(status, _upstream_status_text(status), provider_err_client_msg(), "upstream_error", code);
+    if (load8(e + PE_RETRY) != 0) {
+        var sb = sb_room_a(req_arena(), 16 + PE_RETRY_CAP);
+        str_builder_add_cstr(sb, "Retry-After: ");
+        str_builder_add_cstr(sb, e + PE_RETRY);
+        _resp_set_header(r, sb_cstr(sb));
+    }
+    return r;
+}
+
 # sb_add_json_escaped: append `s` as the body of a JSON string. The message came from a provider, so a
 # quote or a control byte in it would otherwise produce a malformed frame and take out the very client
 # this whole file exists to inform.
@@ -545,14 +707,17 @@ fn sb_add_json_escaped(sb, s) {
 # for a mid-stream failure, so an OpenAI-compatible client already knows how to read it, and a client
 # that ignores unknown fields is no worse off than it was. `finish_reason` is `"error"` rather than
 # `"stop"` for clients that branch on that alone. 2.13.1: in `a`, the request arena, as a stream's other chunks.
-fn upstream_error_sse_body(a, model, status, message) {
-    var sb = sb_room_a(a, 256 + strlen(model) + strlen(message) * 2);     # sb_add_json_escaped at most doubles a byte
+# 3.0.0: `reason` is the word that a body has as its `code`. Here `code` is the provider's status, which thoth reads.
+fn upstream_error_sse_body(a, model, status, reason, message) {
+    var sb = sb_room_a(a, 320 + strlen(model) + strlen(message) * 2);     # sb_add_json_escaped at most doubles a byte
     sb_add_chat_head(sb, "chat.completion.chunk");
     str_builder_add_cstr(sb, "\"model\":\"");
     str_builder_add_cstr(sb, model);
     str_builder_add_cstr(sb, "\",\"error\":{\"type\":\"upstream_error\",\"code\":");
     str_builder_add_int(sb, status);
-    str_builder_add_cstr(sb, ",\"message\":\"");
+    str_builder_add_cstr(sb, ",\"reason\":\"");
+    str_builder_add_cstr(sb, reason);
+    str_builder_add_cstr(sb, "\",\"message\":\"");
     sb_add_json_escaped(sb, message);
     str_builder_add_cstr(sb, "\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
     return sb_cstr(sb);

@@ -12,11 +12,14 @@ var _pricing_tbl = 0;
 var _pricing_n = 0;
 var _pricing_ix = 0;     # 2.9.25: keyindex.cyr's index over the table, published last by _pricing_init
 
-# Entry: key(0) in(8) out(16) long_threshold(24) long_in(32) long_out(40) cache_read(48) cache_write(56) — 64 bytes. A
+# Entry: key(0) in(8) out(16) long_threshold(24) long_in(32) long_out(40) cache_read(48) cache_write(56) new_from(64)
+# new_in(72) new_out(80) — 88 bytes. A
 # long-context tier (2.8.0) applies when a request's input exceeds long_threshold tokens; 0 = the model has one flat
 # rate. The cache rates (2.13.0) are thousandths of the input rate in force, so one pair serves both tiers: every
-# provider scales them together. 1000 is the full rate, which is what a model nobody published one for is billed.
-var PRICING_ROW = 64;
+# provider scales them together. 1000 is the full rate, which is what a model nobody published one for is billed. 3.0.0:
+# a price that its page says will change has the day (`new_from`, in seconds since 1970, UTC; 0 for none) and what it is
+# from then on, so that a gateway is right on that day without a release.
+var PRICING_ROW = 88;
 
 fn _pricing_add(arr, idx, key, in_s, out_s) {
     var e = arr + idx * PRICING_ROW;
@@ -28,6 +31,26 @@ fn _pricing_add(arr, idx, key, in_s, out_s) {
     store64(e + 40, 0);
     store64(e + 48, 1000);
     store64(e + 56, 1000);
+    store64(e + 64, 0);
+    store64(e + 72, 0);
+    store64(e + 80, 0);
+    return 0;
+}
+
+fn _pricing_from(arr, idx, from, in_s, out_s) {
+    var e = arr + idx * PRICING_ROW;
+    store64(e + 64, from);
+    store64(e + 72, in_s);
+    store64(e + 80, out_s);
+    return 0;
+}
+
+# What `row` costs at `now` (seconds since 1970) into out[0], out[8].
+fn _pricing_rates(row, now, out) {
+    var at = row + 8;
+    if (load64(row + 64) > 0 && now >= load64(row + 64)) { at = row + 72; }
+    store64(out, load64(at));
+    store64(out + 8, load64(at + 8));
     return 0;
 }
 
@@ -48,7 +71,8 @@ fn _pricing_tier(arr, idx, threshold, in_s, out_s) {
     return 0;
 }
 
-var _PRICING_CAP = 95;
+var _PRICING_CAP = 97;
+const PRICING_2027 = 1798761600;     # 2027-01-01, when Google's introductory prices end
 
 # Built-in pricing table (model id -> input/output $/M x1000). Built once. Returns the table's index.
 #
@@ -91,7 +115,7 @@ fn _pricing_init() {
     # standard tier, no cache or batch discount). [[models]] in hoosh.cyml overrides any of them, and a provider that
     # publishes per-model prices in its list (OpenRouter) is priced by its own. Notes per provider:
     #   OpenAI   prompts over 272K bill the whole request at 2x input / 1.5x output (6.x, 5.6.x, 5.5, 5.4)
-    #   Google   Pro prompts over 200K use the higher tier; the 3.6-3.8 Flash rates double on 2027-01-01
+    #   Google   Pro prompts over 200K use the higher tier; the 3.6-3.8 Flash rates double on 2027-01-01 (_pricing_from)
     #   xAI      prompts of 200K or more use the higher tier; retired grok-3 / grok-4-fast ids bill at grok-4.3 rates
     #   DeepSeek peak-hour cache-miss rates (off-peak is half)
     #   Mistral  Large 4 is a public preview at a sale price
@@ -139,8 +163,10 @@ fn _pricing_init() {
     _pricing_add(arr, 50, "gemini-3.1-pro-preview", 2000, 12000);
     _pricing_tier(arr, 50, 200000, 4000, 18000);
     _pricing_add(arr, 51, "gemini-3-flash-preview", 500, 3000);
-    _pricing_add(arr, 52, "gemini-2.5-pro", 1250, 10000);
-    _pricing_tier(arr, 52, 200000, 2500, 15000);
+    # 3.0.0: Google answers this name with Gemini 3.8 Flash since 2026-12-01, at that model's price, and
+    # gemini-2.5-flash with 3.5 Flash-Lite, whose price was already its own. gemini-3.5-flash and -3.7-flash go to a
+    # newer one too, and there the page names no price: the last one published stays.
+    _pricing_add(arr, 52, "gemini-2.5-pro", 750, 3750);
     _pricing_add(arr, 53, "gemini-2.5-flash", 300, 2500);
     _pricing_add(arr, 54, "gemini-2.5-flash-lite", 100, 400);
     _pricing_add(arr, 55, "grok-4.7", 2000, 6000);
@@ -205,6 +231,15 @@ fn _pricing_init() {
     _pricing_tier(arr, 92, 272000, 60000, 270000);
     _pricing_add(arr, 93, "gpt-5.2-pro", 21000, 168000);
     _pricing_add(arr, 94, "gpt-5.3-codex", 1750, 14000);
+    # 3.0.0, from Anthropic's page on 2026-12-23. By the name they begin with they were billed as Opus 5 and Sonnet 5: a
+    # quarter too much for Opus 5.6, and 2.5 times and twice for what came from the prompt cache.
+    _pricing_add(arr, 95, "claude-opus-5-6", 4000, 20000);
+    _pricing_add(arr, 96, "claude-sonnet-5-6", 2000, 10000);
+    # Gemini 3.6 to 3.8 Flash, and what is answered by them: twice as much from 2027-01-01.
+    _pricing_from(arr, 44, PRICING_2027, 1500, 7500);
+    _pricing_from(arr, 45, PRICING_2027, 1500, 7500);
+    _pricing_from(arr, 46, PRICING_2027, 1500, 7500);
+    _pricing_from(arr, 52, PRICING_2027, 1500, 7500);
     # Cache rates, read and write, in thousandths of input. Anthropic bills a write 1.25 times (twice for an hour,
     # estimate_cost_cached), OpenAI the same from GPT-5.6 on and nothing extra before it; the others write for nothing.
     # A model whose page gives no cached rate (the o-series, Mistral, Groq, older Grok) stays at the full one.
@@ -214,6 +249,7 @@ fn _pricing_init() {
     _pricing_cache(arr, 81, 82, 25, 1250);         # Fable 5.2, Mythos 5.2
     _pricing_cache(arr, 4, 4, 50, 1250);           # Opus 5.5
     _pricing_cache(arr, 12, 12, 50, 1250);         # Sonnet 5.5
+    _pricing_cache(arr, 95, 96, 50, 1250);         # Opus 5.6, Sonnet 5.6
     _pricing_cache(arr, 19, 26, 100, 1250);        # GPT-6 and 5.6
     _pricing_cache(arr, 20, 20, 50, 1250);         # GPT-6.1 Sol
     _pricing_cache(arr, 83, 86, 50, 1250);         # GPT-6.3 and 6.2 Astra, 6.2 Sol, 6.1 Terra
@@ -300,8 +336,9 @@ fn _pricing_find(model, prov, base_url, out) {
         e = catalog_find_priced(prov, base_url, model);
         if (e == 0) {
             if (row != 0) {
-                store64(out, load64(row + 8));
-                store64(out + 8, load64(row + 16));
+                var now = 0;
+                if (load64(row + 64) > 0) { now = clock_epoch_ns() / 1000000000; }     # asked only where a day matters
+                _pricing_rates(row, now, out);
                 return PRICE_TABLE;
             }
             from = PRICE_OTHER;

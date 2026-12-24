@@ -82,7 +82,7 @@ modules = ["dist/cmdit.cyr"]
 # dictionaries), shabda. src/main.cyr includes them in this order. Their sidecars name the stdlib leaves they need
 # (ganita, result, simd, slice), which `cyrius deps` vendors without a line in [deps].stdlib above.
 # - Names, against hoosh, its vendored bundles, tentib's bundles and the stdlib set: goonj's `var ERR_NONE = 0` is the
-#   same 0 as hoosh's enum member (and majra's alias). rosnet's f64_is_finite has the name and arity of one in the
+#   same 0 as majra's alias. rosnet's f64_is_finite has the name and arity of one in the
 #   stdlib's lib/math.cyr, so the build warns `duplicate fn` and rosnet's wins; it answers as the stdlib's does.
 [deps.hisab]
 optional = true
@@ -158,9 +158,7 @@ modules = ["dist/shabda.cyr"]
 # ships no pubsub-only profile, so this is its smallest bundle). Re-sync by
 # fetching dist/majra.cyr at the new tag. majra still exports
 # ratelimit_new/ratelimit_check, which is why src/lib/ratelimit.cyr names its
-# own hoosh_ratelimit_* — no function names overlap. The one shared name is
-# the enum member ERR_NONE (= 0 in both majra and src/lib/types.cyr; majra
-# 2.8.0 renamed its codes MAJRA_ERR_* and keeps ERR_* as aliases until 3.0.0).
+# own hoosh_ratelimit_* — no function names overlap.
 # Powers src/lib/events.cyr.
 #
 # szál's MCP tools (2.12.1) are vendored the same way, at src/vendor/szal-mcp.cyr: szál 2.3.3's `[lib.mcp]` profile

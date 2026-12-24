@@ -25,7 +25,9 @@ var _hw_vram_reserve = 0;
 var _hw_refresh_s = 0;
 var _hw_cache_ttl_s = 300;
 var _hw_last_detect_ms = 0;
+var _hw_mask_seen = 0 - 1;         # what _hw_builder_mask was at the last detection
 var _hw_lock = 0;
+var _hw_detect_lock = 0;           # held by the one thread that detects again
 
 fn hardware_reserve_bytes() { return _hw_vram_reserve; }
 fn hardware_refresh_interval() { return _hw_refresh_s; }
@@ -44,19 +46,14 @@ fn _hw_backend_from_name(name) {
 }
 
 # Build the detection mask from a list of backend names to disable. Returns the
-# mask, and reports any name that matched nothing so a typo is visible rather
-# than silently disabling nothing.
+# mask. A name that matches nothing has refused the config (cfgkeys.cyr).
 fn hardware_configure_backends(names, count) {
     var mask = builder_all();
     var i = 0;
     while (i < count) {
         var nm = load64(names + i * 8);
         var b = _hw_backend_from_name(nm);
-        if (b < 0) {
-            hlog_warn("hardware: unknown backend in disabled_backends, ignoring");
-        } else {
-            mask = mask & (0 - 1 - (1 << b));
-        }
+        if (b >= 0) { mask = mask & (0 - 1 - (1 << b)); }
         i = i + 1;
     }
     _hw_builder_mask = mask;
@@ -72,7 +69,7 @@ fn hardware_configure(vram_reserve, refresh_secs, cache_ttl_secs) {
 
 # ── Data files (2.9.2) ──
 # ai-hwaccel reads data/cloud_pricing.json (POST /v1/hardware/cost) and data/models.json
-# (POST /v1/hardware/models, /compatible-models) through data_file_path(rel): the
+# (POST /v1/hardware/models) through data_file_path(rel): the
 # [hardware] data_dir key when set, else $AI_HWACCEL_DATA_DIR, else the working
 # directory. Either way it is the directory that CONTAINS data/. Through 2.9.1
 # hoosh never set it and the release shipped only the binary, so an installed
@@ -90,9 +87,9 @@ fn hardware_configure_data_dir(dir) {
 }
 
 # The model catalogue (data/models.json), read once per config load (2.15.2). Through 2.15.1 every request to POST
-# /v1/hardware/models and GET /v1/hardware/compatible-models read the file again into 32 KB of the heap that never
-# frees. A file that is missing or empty is not looked for again until the next load either: startup warns of it
-# (hw_check_data_files). Two workers that ask first at once both read it, and one of the two is kept.
+# /v1/hardware/models read the file again into 32 KB of the heap that never frees. A file that is missing or empty is
+# not looked for again until the next load either: startup warns of it (hw_check_data_files). Two workers that ask
+# first at once both read it, and one of the two is kept.
 var _hw_models = 0;
 fn hw_catalogue() {
     var m = _hw_models;
@@ -133,7 +130,7 @@ fn _hw_check_data_file(rel, effect) {
 fn hw_check_data_files() {
     var missing = _hw_check_data_file("data/cloud_pricing.json", "POST /v1/hardware/cost will recommend no instances");
     missing = missing + _hw_check_data_file("data/models.json",
-      "POST /v1/hardware/models and /v1/hardware/compatible-models will find no models");
+      "POST /v1/hardware/models will find no models");
     return missing;
 }
 
@@ -146,6 +143,7 @@ fn hw_check_data_files() {
 # stack (2 MiB since 6.3.13) is above that floor, so the bump never fired.
 fn hw_init() {
     if (_hw_lock == 0) { _hw_lock = mutex_new(); }
+    if (_hw_detect_lock == 0) { _hw_detect_lock = mutex_new(); }
     _hw_registry = _hw_detect();
     _hw_last_detect_ms = clock_now_ms();
     return _hw_registry;
@@ -184,6 +182,7 @@ fn hw_init() {
 # To switch, call registry_detect_threaded_with(_hw_builder_mask) here and make
 # those two consumers order-independent, or sort the profiles into serial order.
 fn _hw_detect() {
+    _hw_mask_seen = _hw_builder_mask;
     if (_hw_builder_mask == 0 - 1) { return registry_detect(); }
     return registry_detect_with(_hw_builder_mask);
 }
@@ -195,7 +194,22 @@ fn _hw_detect() {
 fn hw_refresh() {
     var age = clock_now_ms() - _hw_last_detect_ms;
     if (_hw_cache_ttl_s > 0 && age < _hw_cache_ttl_s * 1000) { return 0; }
+    return _hw_detect_again();
+}
+
+# 3.0.0: a reload that changes [hardware] disabled_backends detects again, whatever the snapshot's age (config_reload).
+# Through 2.15.5 it waited for a refresh that by default never comes, and models went on being placed on a card that the
+# config had taken out.
+fn hw_backends_changed() {
+    if (_hw_registry == 0 || _hw_builder_mask == _hw_mask_seen) { return 0; }
+    return _hw_detect_again();
+}
+
+# One thread at a time: a reload can meet the refresh thread here, and the detector has state of its own.
+fn _hw_detect_again() {
+    if (_hw_detect_lock != 0) { mutex_lock(_hw_detect_lock); }
     var fresh = _hw_detect();
+    if (_hw_detect_lock != 0) { mutex_unlock(_hw_detect_lock); }
     if (fresh == 0) { return 0; }
     # Pointer swap. A reader takes no lock: the bump allocator never frees, so
     # the old registry stays valid for one that grabbed it before the swap. One
@@ -532,17 +546,10 @@ fn _hw_cloud_alternatives(sb, model_params, quant) {
 }
 
 # Largest model_params the planners accept (2.6.13): 10^14, 100 trillion. The
-# estimates multiply what they are given: placement and the simulator by bits per
-# weight (up to 32), training-estimate by 1863 and then by 2^30 per GiB.
-# training-estimate takes millions: 10^8.
-#
-# The headroom, rechecked in 2.9.9 against ai-hwaccel 2.5.6 (the tests pin each
-# number). Placement and the simulator saturate at i64 max instead of wrapping.
-# training-estimate's GPU DPO/RLHF total is 10.5x its base (AdamW's optimizer
-# state alone is 7x). Its bytes stay exact up to about 4.4 x 10^17 parameters,
-# over 4000 times this cap. The cap also keeps every answer a real byte count
-# rather than a saturated one. (2.6.13 measured the older estimators: 5.5x the
-# base, wrapping near 8.4 x 10^14, 8x headroom.)
+# estimates multiply what they are given by bits per weight (up to 32), and
+# saturate at i64 max instead of wrapping (rechecked in 2.9.9 against ai-hwaccel
+# 2.5.6; the tests pin each number). The cap keeps every answer a real byte count
+# rather than a saturated one.
 var HW_MAX_MODEL_PARAMS = 100000000000000;
 
 # Placement recommendation for a model

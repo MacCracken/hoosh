@@ -20,7 +20,7 @@ tests/
 fuzz/*.fcyr             fuzz targets, which CI builds and runs
 scripts/                wire-smoke.py (a real gateway against stub providers), memory-growth.py, distance.py,
                         shutdown-smoke.sh, bench-history.sh, version-bump.sh, sync-bote.sh, sync-szal.sh
-docs/                   architecture, decisions (ADRs), development
+docs/                   architecture, decisions (ADRs), guides, examples, audits, development
 ```
 
 ## Development Workflow

@@ -86,6 +86,14 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             a server wants it signed.
             docs/development/issues/archived/2026-12-22-thoth-a-refusals-reason-is-lost-behind-openrouter-and-mimo.md
             docs/development/issues/archived/2026-12-22-thoth-the-anthropic-kind-drops-thinking-deepseek-asks-for.md
+  statuses  (3.0.0) what a provider refuses is told with its status, its Retry-After and a code, through a chat and embeddings,
+            over plain HTTP and TLS: its 400, 404, 408, 413, 422 and 429 are the client's to know, and the rest a 502.
+  verbs     (3.0.0) the README's table of endpoints, asked of the gateway row by row: each verb that is there is answered,
+            another is a 405 that names it, HEAD goes where GET does, and what is not in the table is a 404. A report of
+            tokens has both numbers; one count has one name.
+  health    (3.0.0) /v1/health is up while any provider can serve a chat.
+  callers   (3.0.0) a web page is refused unless its origin is named, and a host that is not this machine's while hoosh
+            listens here and has no tokens; the preflight; what an answer's head says to whom. ADR 025.
   broken    (2.14.2) a reply that its provider broke off, by an error in its choice, an error beside half a text, or only a
             word for its end, is an error to the client, in the provider's words and never the model's. One that ended
             well beside an error that says nothing is whole. Buffered and streamed, over plain HTTP and TLS.
@@ -113,8 +121,11 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   rests     (2.15.5) a reload that turns the health probe or the hardware detection off leaves the gateway at rest, and one
             that turns them on is heard.
   config    (2.15.5) a config that is refused, at the start and by both ways to reload, which leave the running one whole;
-            what a reload keeps of a token pool, and the catalog of a route it brought; what the log says of a config; where
+            what a reload keeps of a token pool, and the catalog of a route it brought; where
             confidential content may go when a provider of a local type is a hosted one.
+  strict    (3.0.0) a config with anything in it that hoosh does not know refuses the start, and all that is wrong is in the
+            log; the sample is taken with its comments on; who may listen beyond this machine; and after a reload the
+            config is the file and nothing else. ADR 026.
   levels    (2.14.0) reasoning_effort on an Ollama route, against stubs that take and refuse `think` as four versions of
             Ollama do (0.9, 0.14, 0.22, 0.40), with the catalog and without, buffered and streamed, over plain HTTP and
             TLS: every request is answered, a model thinks as asked or as near as it can, and what was refused once is
@@ -126,8 +137,8 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             one, and 3,000 waiting in the queue are served one after another.
   says      (2.15.5) what a provider's reply says is the reply's own: its counts and its end, whatever a tool call's arguments
             have in them; a Gemini word for a failure is an error, buffered and streamed, and is not cached; the route's key is
-            in no error and no log, however a provider quotes it. What a provider is told: the settings of a bare prompt, a tool
-            with no description or parameters. What it is not told is in the log, once. Over plain HTTP and over TLS.
+            in no error and no log, however a provider quotes it. What a provider is told: a tool with no
+            description or parameters. What it is not told is in the log, once. Over plain HTTP and over TLS.
   found     (2.15.5) what the review of that release's fixes found: a config with a quote missing or that cannot be opened is
             refused; a secret with a line end, or none; what a reply that failed took, and what Grok thought, is counted;
             warming's prompt as it was written; pool names; a rate limit over a reload; answers and streams in chunks of
@@ -139,7 +150,9 @@ Exits non-zero when a check failed. No network beyond 127.0.0.1.
 
 Usage: scripts/wire-smoke.py [build/hoosh [run ...]], for example `wire-smoke.py build/hoosh gone ends` for those two.
 """
+import atexit
 import collections
+import http.client
 import http.server
 import json
 import math
@@ -330,9 +343,12 @@ class Gateway:
         self.log = open(os.path.join(self.tmp.name, "gateway.log"), "w")
         self.proc = subprocess.Popen((trusting(trust) if trust else []) + [binary, "serve", "-p", str(self.port), "-c", self.cfg],
                                      stdout=self.log, stderr=self.log, env={**os.environ, **(env or {})})
+        atexit.register(self.kill)                  # a test that gives up leaves no gateway behind
         for _ in range(100):
             try:
                 urllib.request.urlopen(self.url + "/v1/health", timeout=1).read()
+                return
+            except urllib.error.HTTPError:          # a 503: it runs, and has nobody who serves
                 return
             except OSError:
                 time.sleep(0.05)
@@ -354,6 +370,21 @@ class Gateway:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
+
+    def ask(self, method, path, body=None, headers=None):
+        """(status, headers, raw bytes) of a request with any verb and any headers."""
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            c.request(method, path, None if body is None else json.dumps(body), headers or {})
+            r = c.getresponse()
+            return r.status, r.headers, r.read()
+        finally:
+            c.close()
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
 
     def stop(self):
         self.proc.terminate()
@@ -392,7 +423,8 @@ def run_errors(binary):
             st, raw = gw.req("/v1/chat/completions", chat(key))
             doc = strict(raw)
             msg = doc["error"]["message"] if doc else ""
-            check(st == 502 and doc is not None and want in msg and "\\" not in msg, f"chat {key}: parses, says {want!r}")
+            check(st == REFUSALS[key][0] and doc is not None and want in msg and "\\" not in msg,
+                  f"chat {key}: parses, says {want!r}, with the provider's status")
 
         st, raw = gw.req("/v1/chat/completions", chat("spoof"))
         doc = strict(raw)
@@ -412,7 +444,7 @@ def run_errors(binary):
               f"local stream: a refusal is reported in the stream, as the refusal ({told})")
 
         st, raw = gw.req("/v1/embeddings", {"model": "m", "input": "ollama404"})
-        check(strict(raw) is not None and st == 502, "embeddings: parses")
+        check(strict(raw) is not None and st == 404, f"embeddings: parses, with the provider's status ({st})")
 
         st, raw = gw.req("/v1/hardware/cost", {"quantization": "int8"})
         doc = strict(raw)
@@ -424,16 +456,16 @@ def run_errors(binary):
             st, raw = gw.req("/v1/hardware/" + path, dict(asked, quantization="int9"))
             check(st == 400 and "fp32/fp16" in raw.decode(), f"hardware {path}: a quantization that is none is refused ({st} {raw[:80]})")
             check(gw.req("/v1/hardware/" + path, dict(asked, quantization=None))[0] == 200, f"hardware {path}: null is none given")
-        st, raw = gw.req("/v1/hardware/training-estimate", {"method": "lora"})
+        st, raw = gw.req("/v1/hardware/cost", {"quantization": "int8"})
         doc = strict(raw)
-        check(st == 400 and doc is not None and '"7b"' in doc["error"]["message"], "training estimate: hoosh's own quote")
+        check(st == 400 and doc is not None and '"70b"' in doc["error"]["message"], "hardware cost: hoosh's own quote")
 
         batch = {"requests": [chat("fine"), chat("ollama404")]}
         st, raw = gw.req("/v1/batch", batch)
         doc = strict(raw)
         check(st == 200 and doc is not None and len(doc["results"]) == 2
               and doc["results"][0]["body"]["choices"][0]["message"]["content"] == "ok"
-              and "not found" in doc["results"][1]["body"]["error"]["message"],
+              and "not found" in doc["results"][1]["body"]["error"]["message"] and doc["results"][1]["status"] == 404,
               "batch: a failed item leaves the good one readable")
 
         st, raw = gw.req("/v1/batch", dict(batch, **{"async": True}))
@@ -464,7 +496,7 @@ def run_retry(binary):
             st, raw = gw.req("/v1/chat/completions", chat("ollama404", stream=stream))
             took = time.time() - t0
             doc = strict(raw) or strict(sse_events(raw)[0])
-            check(st == (200 if stream else 502) and "not found" in doc["error"]["message"] and ErrorStub.hits.get("ollama404") == 1 and took < 0.15,
+            check(st == (200 if stream else 404) and "not found" in doc["error"]["message"] and ErrorStub.hits.get("ollama404") == 1 and took < 0.15,
                   f"{name}: a permanent refusal is asked once and answered at once ({ErrorStub.hits}, {took:.2f}s)")
         ErrorStub.hits.clear()
         gw.req("/v1/chat/completions", chat("boom500", stream=True))
@@ -634,7 +666,7 @@ def run_race(binary):
     def reader():
         while not stop.is_set():
             try:
-                for path in ("/v1/models/catalog", "/v1/models", "/api/tags"):
+                for path in ("/v1/models/catalog", "/v1/models", "/v1/health/providers"):
                     st, raw = gw.req(path)
                     doc = strict(raw)
                     if st != 200 or doc is None:
@@ -1159,7 +1191,7 @@ def trace_over(binary, protocol, pem):
             traces[f"left {i}"] = f"{0xfade + i:032x}"
             data = json.dumps(body("local", f"slow {i}", stream)).encode()
             s = socket.create_connection(("127.0.0.1", gw.port))
-            s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{traces[f'left {i}']}-00f067aa0ba902b7-01\r\n"
+            s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-{traces[f'left {i}']}-00f067aa0ba902b7-01\r\n"
                       f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
             time.sleep(0.3)
             s.close()
@@ -1285,8 +1317,8 @@ def collector_says(binary, pem):
         batches("application/x-protobuf")
         check(batches("application/x-protobuf", 2) and all(pb_batch(raw) for _, raw in TraceStub.batches), "a reload that says protobuf is heard")
         gw.write_config(route + telemetry + 'otlp_protocol = "grpc"\n')
-        gw.req("/v1/admin/reload", {})
-        check(batches("application/x-protobuf") and "neither http/json nor http/protobuf" in log()[-1], f"... and one that says what hoosh has not, in the log ({log()[-1:]})")
+        st, _ = gw.req("/v1/admin/reload", {})
+        check(st == 500 and batches("application/x-protobuf"), f"... and one that says what hoosh has not is refused, and changes nothing ({st})")
         gw.write_config(route + telemetry)
         gw.req("/v1/admin/reload", {})
         batches("application/json")
@@ -1463,11 +1495,7 @@ def run_splice(binary):
                         got[d["model"]] = spliced(kind, d)
                 want = {m: ({} if a["i"] % 3 == 0 else a) for m, a in sent}
                 check(got == want, f"{kind}: 48 requests from 8 threads, each with its own arguments ({len(got)})")
-            # A prompt that is not a string is sent as its text, and a model that is none is refused.
-            SpliceStub.bodies.clear()
-            st, _ = gw.raw("/v1/chat/completions", b'{"model": "m1", "prompt": ["say \\"hi\\"", {"x": 1}]}')
-            check(st == 200 and strict(SpliceStub.bodies[-1]) is not None and b'say' in SpliceStub.bodies[-1],
-                  f"{kind}: a prompt that is an array is its text, and the body parses")
+            # A model that is no string is refused.
             st, raw = gw.raw("/v1/chat/completions", b'{"model": ["m1\\",\\"x"], "messages": [{"role": "user", "content": "go"}]}')
             doc = strict(raw)
             check(st == 400 and doc is not None and doc["error"]["message"] == "model must be a string",
@@ -1657,7 +1685,7 @@ def run_openai_over(binary, over, pem):
                 st, raw, sent, _ = ask(f"new-range-{stream}", stream, f"{t} {want}", temperature=t)
                 check(st == 200 and b"fine" in raw and sent == asks(want, stream)[0], f"{how}: {t}, of a model that takes 0 to 1: sent {sent}")
             st, raw, sent, _ = ask("new-nonone", stream, tools=tools)
-            check(st == (200 if stream else 502) and b"new-nonone takes no function tools on /v1/chat/completions" in raw
+            check(st == (200 if stream else 400) and b"new-nonone takes no function tools on /v1/chat/completions" in raw
                   and len(sent) == len(asks([1, 2], stream)[0]) + (stream and over == "https") and b"fine" not in raw,
                   f"{how}: a model that takes no tools at all: the client is told so ({len(sent)} requests)")
             for model in ("gpt-6-astra", "gpt-6.1-sol"):
@@ -1802,8 +1830,8 @@ def run_cache(binary):
                   f"{how}: OpenAI's cache is counted, and nothing is asked of it ({gpt})")
         costs = strict(gw.req("/v1/costs")[1])
         rec = {r["provider"]: r for r in costs["records"]}
-        check(costs["total_cached_tokens"] == sum(r["cached_input_tokens"] for r in costs["records"]) > 0
-              and rec["anthropic"]["cache_write_tokens"] > 0 and rec["openai"]["cached_input_tokens"] == 8192,
+        check(costs["total_cached_tokens"] == sum(r["total_cached_tokens"] for r in costs["records"]) > 0
+              and rec["anthropic"]["total_cache_write_tokens"] > 0 and rec["openai"]["total_cached_tokens"] == 8192,
               "GET /v1/costs has them, by provider")
         st, raw = gw.raw("/metrics", None)
         check(b'hoosh_tokens_cached_total{op="read"} ' + str(costs["total_cached_tokens"]).encode() in raw, "and /metrics")
@@ -2210,7 +2238,7 @@ def run_thinking(binary):
             base = f'base_url = "{how}://127.0.0.1:{stub.server_address[1]}"\n' + (f'tls_pinned_certs = "{pem}.crt"\n' if how == "https" else "")
             kinds = [("openai", "gpt-stub"), ("openrouter", "or-stub"), ("vllm", "vl-stub"), ("ollama", "ol-stub"), ("anthropic", "claude-opus-5-5")]
             gw = Gateway(binary, "".join(f'[[providers]]\ntype = "{kind}"\n{base}priority = 1\nmodels = ["{model}"]\ncatalog = "static"\n\n'
-                                         for kind, model in kinds) + '[[retry]]\nmax_retries = 0\n')
+                                         for kind, model in kinds) + '[[budgets]]\nname = "default"\ncapacity = 10000000\n\n[[retry]]\nmax_retries = 0\n')
 
             def ask(what, model="gpt-stub", stream=True, **more):
                 return gw.req("/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": what}], **more})
@@ -2218,7 +2246,7 @@ def run_thinking(binary):
             def charged(provider):
                 rec = {r["provider"]: r for r in strict(gw.req("/v1/costs")[1])["records"]}.get(provider, {})
                 pool = strict(gw.req("/v1/tokens/pools")[1])["pools"][0]
-                return [rec.get("total_input_tokens", 0), rec.get("total_output_tokens", 0), pool["used"]]
+                return [rec.get("total_prompt_tokens", 0), rec.get("total_completion_tokens", 0), pool["used"]]
             try:
                 for what, (_, want) in THOUGHTS.items():
                     if want is None:
@@ -2268,7 +2296,7 @@ def run_thinking(binary):
                     before = charged(kind)
                     b = json.dumps({"model": "claude-opus-5-5" if "Anthropic" in what else "gpt-stub", "stream": True, "max_tokens": 5000,
                                     "messages": [{"role": "user", "content": what}]}).encode()
-                    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+                    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
                     got = b""
                     while b"data: " not in got:
                         got += c.recv(4096)
@@ -2346,7 +2374,7 @@ def leave(port, path, body, after):
     """Ask, and hang up `after` seconds later: what had come, and when the connection was closed."""
     data = json.dumps(body).encode()
     s = socket.create_connection(("127.0.0.1", port))
-    s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+    s.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
     s.settimeout(0.05)
     got, end = b"", time.time() + after
     while time.time() < end:
@@ -2650,7 +2678,7 @@ class KeyedStub(http.server.BaseHTTPRequestHandler):
             self._send(200, {"data": [{"embedding": [0.5, 0.25]}]})
         elif path == "/api/embed":
             self._send(200, {"embeddings": [[0.5, 0.25]]})
-        elif path in ("/api/show", "/api/pull", "/api/delete", "/v1/training/job-1", "/v1/catalog/sync"):
+        elif path in ("/api/show", "/api/pull", "/api/delete"):
             self._send(200, {"status": "success"})
         else:
             self._send(404, {"error": {"message": "nothing at " + path}})
@@ -2707,8 +2735,6 @@ def run_keyed(binary):
                 more.append(("/v1/embeddings", {"model": "far-model", "input": "a"}))
             if kind == "ollama" and how == "http":
                 more += [("/v1/models/pull", {"model": "far-model"}), ("/v1/models/delete", {"model": "far-model"})]
-            if kind == "synapse":
-                more += [("/v1/training/status", {"job_id": "job-1"}), ("/v1/catalog/sync", {})]
             for path, body in more:
                 check(gw.req(path, body)[0] == 200, f"{name}: {path}")
             bad = [s for s in stub.seen if s[2] != stub.want or not s[1].startswith(stub.under + "/")]
@@ -2858,7 +2884,7 @@ def run_kept(binary):
             check(ask("chunks of it") == (200, "chunks of it") and ask("next") == (200, "next") and far.opened == 1, "a chunked answer leaves it open")
             check(ask("ends here") == (200, "ends here") and ask("after") == (200, "after") and far.opened == 2, "Connection: close is heeded")
             st, raw = ask("refuses it")
-            check(st == 502 or st == 400, f"a refusal is a refusal ({st})")
+            check(st == 400, f"a refusal is a refusal ({st})")
             check(b"no refuses it" in raw and ask("after that") == (200, "after that") and far.opened == 3, f"and its connection is not kept ({far.opened})")
             for word in ("leaves", "resets"):
                 for how in (ask, embed):
@@ -2923,13 +2949,13 @@ def run_ends(binary):
         gw = Gateway(binary, "".join(f'[[providers]]\ntype = "{kind}"\nbase_url = "https://127.0.0.1:{stub.server_address[1]}"\ntls_pinned_certs = "{pem}.crt"\n'
                                      f'api_key = "stub"\npriority = 1\nmodels = ["{models}"]\ncatalog = "static"\n\n'
                                      for kind, models in (("anthropic", "claude-*"), ("openai", "gpt-*"), ("google", "gemini-*")))
-                     + '[[retry]]\nmax_retries = 3\nbase_delay_ms = 1\nmax_delay_ms = 4\n')
+                     + '[[budgets]]\nname = "default"\ncapacity = 10000000\n\n[[retry]]\nmax_retries = 3\nbase_delay_ms = 1\nmax_delay_ms = 4\n')
 
         def charged():
             costs, pool = strict(gw.req("/v1/costs")[1])["records"], strict(gw.req("/v1/tokens/pools")[1])["pools"][0]
             asked = re.search(rb"^hoosh_requests_total (\d+)", gw.raw("/metrics", None)[1], re.M)
-            p = sum(r["total_input_tokens"] for r in costs)
-            return [p, sum(r["total_output_tokens"] for r in costs), pool["used"] - p, int(asked[1])]
+            p = sum(r["total_prompt_tokens"] for r in costs)
+            return [p, sum(r["total_completion_tokens"] for r in costs), pool["used"] - p, int(asked[1])]
         try:
             for what, (model, script, asks, reads, ends, want) in ENDS.items():
                 EndStub.script, EndStub.asked = script, ""
@@ -3153,6 +3179,358 @@ def gathered(raw):
     if calls:
         msg["tool_calls"] = [calls[i] for i in sorted(calls)]
     return msg, finish
+
+
+# What a provider refuses with, by a word in the request: status, body, Retry-After; and what the client is to get.
+SAYS_NO = {
+    "bad": (400, {"error": {"message": "no such field"}}, None, 400, "invalid_request"),
+    "long": (400, {"error": {"message": "This model's maximum context length is 8 tokens."}}, None, 400, "context_length_exceeded"),
+    "gone": (404, {"error": {"message": "no such model"}}, None, 404, "model_not_found"),
+    "slow": (408, {"error": {"message": "took too long"}}, None, 408, "upstream_timeout"),
+    "large": (413, {"error": {"message": "too much"}}, None, 413, "request_too_large"),
+    "wrong": (422, {"detail": "not that"}, None, 422, "invalid_request"),
+    "busy": (429, {"error": {"message": "wait"}}, "7", 429, "rate_limit_exceeded"),
+    "spent": (429, {"error": {"message": "pay", "code": "insufficient_quota"}}, None, 429, "insufficient_quota"),
+    "key": (401, {"error": {"message": "whose key is that"}}, None, 502, "upstream_auth_failed"),
+    "down": (503, {"error": {"message": "back soon"}}, "3", 502, "upstream_error"),
+    "broke": (500, {"error": {"message": "oh"}}, None, 502, "upstream_error"),
+    "soon": (429, {"error": {"message": "wait a little"}}, "soon", 429, "rate_limit_exceeded"),
+    "google": (400, {"error": {"code": 400, "message": "API key expired.", "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}, None, 502, "upstream_auth_failed"),
+    "credit": (400, {"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}}, None, 502, "insufficient_quota"),
+    "words": (400, {"error": {"message": "Too many tokens.", "code": "context_length_exceeded"}}, None, 400, "context_length_exceeded"),
+}
+
+
+class NoStub(http.server.BaseHTTPRequestHandler):
+    """A provider that refuses as SAYS_NO has it, whatever it is asked for."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8", "replace")
+        word = next((w for w in SAYS_NO if f"say {w}" in text), None)
+        code, doc, after = SAYS_NO[word][:3] if word else (200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}, None)
+        body = json.dumps(doc).encode()
+        self.send_response(code)
+        if after:
+            self.send_header("retry-AFTER", after)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_DELETE = answer
+
+
+RAW_ERRORS = {                                 # what a 200 has instead of an answer, and what a client is told of it
+    "raw 429": ({"message": "Provider returned error", "code": 429}, (429, "rate_limit_exceeded")),
+    "raw 402": ({"message": "no", "code": 402}, (502, "insufficient_quota")),
+    "raw spent": ({"message": "no", "code": "insufficient_quota"}, (502, "insufficient_quota")),
+    "raw long": ({"message": "maximum context length is 8 tokens", "code": 400}, (400, "context_length_exceeded")),
+    "raw oh": ({"message": "oh"}, (502, "upstream_error")),
+}
+
+
+class RawStub(http.server.BaseHTTPRequestHandler):
+    """A provider that sends the bytes of the word it is asked, and closes."""
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        word = re.search(r"raw \w+", text)[0]
+        if word in RAW_ERRORS:
+            body, kind = json.dumps({"error": RAW_ERRORS[word][0]}).encode(), "application/json"
+            if '"stream":true' in text.replace(" ", ""):
+                body, kind = b"data: " + body + b"\n\n", "text/event-stream"
+            out = f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+        else:
+            out = {"raw cut": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}", "raw text": b"what is that?\r\n\r\n", "raw empty": b"HTTP/1.1 429 X\r\nContent-Length: 0\r\n\r\n"}[word]
+        self.wfile.write(out)
+        self.close_connection = True
+
+
+def endpoints():
+    """The README's table: [(verb, path)], one for each verb of a row."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "README.md"), encoding="utf-8") as f:
+        text = f.read()
+    rows = re.findall(r"^\| ([A-Z, ]+) \| `([^`]+)` \|", text[text.index("## API endpoints"):], re.M)
+    return [(verb, path) for verbs, path in rows for verb in verbs.split(", ")]
+
+
+def run_verbs(binary):
+    """3.0.0: the README's table is what the gateway answers, verb by verb, and nothing else is."""
+    print("verbs")
+    table = endpoints()
+    paths = {}
+    for verb, path in table:
+        if path != "*":
+            paths.setdefault(path, set()).add(verb)
+    check(len(paths) >= 30 and ("OPTIONS", "*") in table, f"the README has a table of endpoints ({len(paths)} paths)")
+    stub = serve(ErrorStub)
+    gw = Gateway(binary, f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\nmodels = ["*"]\n\n'
+                         '[[budgets]]\nname = "p"\ncapacity = 1000\n\n[audit]\nenabled = true\nsigning_key = "k"\n')
+    try:
+        for path, verbs in paths.items():
+            real = path.replace("{id}", "0a1b")
+            allowed = sorted(verbs | ({"HEAD"} if "GET" in verbs else set()) | {"OPTIONS"})
+            for verb in ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "get"):
+                st, heads, raw = gw.ask(verb, real, {} if verb == "POST" else None)
+                doc = strict(raw) or {}
+                if verb in allowed:
+                    # What the endpoint thinks of an empty request is its own affair, but it is the endpoint that answers.
+                    check(st != 405 and doc.get("error", {}).get("message") != "not found" and (raw == b"") == (verb == "HEAD"), f"{verb} {path} is answered ({st}, {len(raw)} bytes)")
+                else:
+                    allow = sorted((heads["Allow"] or "").split(", "))
+                    check(st == 405 and allow == allowed and (doc.get("error") or {}).get("code") == ("method_not_allowed" if verb != "HEAD" else None), f"{verb} {path} is a 405 that allows {allowed} ({st}, {allow})")
+            if "GET" in verbs:
+                (st, heads, raw), (hst, hheads, hraw) = gw.ask("GET", real), gw.ask("HEAD", real)
+                keep = ("Content-Type", "Connection")
+                check(st == hst and not hraw and [heads[k] for k in keep] == [hheads[k] for k in keep] and int(hheads["Content-Length"]) > 0, f"HEAD {path} has the head of its GET ({st} {hst} {hheads['Content-Length']})")
+            st, heads, raw = gw.ask("OPTIONS", real)
+            check((st, raw, sorted(heads["Allow"].split(", "))) == (204, b"", allowed) and not [h for h in heads if h.lower().startswith("access-control")], f"OPTIONS {path} says which verbs, and nothing of other origins ({st} {dict(heads)})")
+        for path in ("/api/tags", "/v1/health/heartbeat", "/v1/hardware/compatible-models", "/v1/hardware/training-estimate", "/v1/training/status", "/v1/catalog/sync", "/v1/nothing", "/v1/batch/", "/v1/Models"):
+            for verb in ("GET", "POST", "HEAD", "OPTIONS"):
+                st, _, raw = gw.ask(verb, path, {} if verb == "POST" else None)
+                check(st == 404 and (verb == "HEAD" or strict(raw)["error"]["code"] == "not_found"), f"{verb} {path} is a 404 ({st})")
+
+        # A GET that did what a POST does.
+        used = lambda: {p["name"]: p for p in strict(gw.req("/v1/tokens/pools")[1])["pools"]}["p"]
+        gw.req("/v1/chat/completions", {**chat("fine"), "pool": "p", "max_tokens": 20})
+        before = strict(gw.req("/v1/costs")[1])["total_requests"]
+        gw.ask("GET", "/v1/costs/reset")
+        check(before > 0 and strict(gw.req("/v1/costs")[1])["total_requests"] == before, "a GET of /v1/costs/reset resets nothing")
+        check(gw.ask("POST", "/v1/costs/reset")[0] == 200 and strict(gw.req("/v1/costs")[1])["total_requests"] == 0, "and a POST with no body does")
+
+        # A report of tokens has both numbers, or nothing is done.
+        base = used()["used"]
+        check(strict(gw.req("/v1/tokens/reserve", {"pool": "p", "tokens": 100})[1])["reserved"] is True and used()["reserved"] == 100, f"what is held is in the pools ({used()})")
+        for bad in ({}, {"reserved": 100}, {"actual": 5}, {"reserved": 100, "actual": None}, {"reserved": "x", "actual": 5}, {"reserved": 100, "actual": -5}, {"prompt_tokens": 5}):
+            st, raw = gw.req("/v1/tokens/report", {"pool": "p", **bad})
+            check(st == 400 and "'reserved' and 'actual'" in strict(raw)["error"]["message"] and (used()["used"], used()["reserved"]) == (base, 100), f"a report of {bad} is refused, and nothing is counted ({st})")
+        for path in ("check", "reserve"):
+            st, raw = gw.req("/v1/tokens/" + path, {"pool": "p"})
+            check(st == 400 and "'tokens'" in strict(raw)["error"]["message"], f"{path} without a number is refused ({st})")
+        check(gw.req("/v1/tokens/report", {"pool": "p", "reserved": 100, "actual": 0})[0] == 200 and (used()["used"], used()["reserved"]) == (base, 0), f"a 0 that is written counts ({used()})")
+
+        # One name for one count.
+        gw.req("/v1/chat/completions", chat("fine"))
+        doc = strict(gw.req("/v1/costs")[1])
+        shared = {k for k in doc if k.startswith("total_")}
+        check(all(shared <= set(r) and all(doc[k] == sum(r[k] for r in doc["records"]) for k in shared if k != "total_cost_usd") for r in doc["records"]) and doc["records"], f"a record of /v1/costs has the names of the totals, which are their sums ({doc})")
+        size = strict(gw.req("/v1/hardware/models")[1])["models"][0]
+        check(set(size) == {"size", "quantization", "memory_required_bytes", "can_run"}, f"/v1/hardware/models has the POST's names ({size})")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+def run_health(binary):
+    """3.0.0: /v1/health is about the gateway: up while anybody can serve a chat."""
+    print("health")
+    up, gone = serve(ErrorStub), serve(ErrorStub)
+    dead = gone.server_address[1]
+    gone.shutdown()
+    gone.server_close()
+
+    def route(port, n):
+        return f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{port}"\npriority = {n}\nmodels = ["*"]\n\n'
+    for what, cfg, want in (("the first provider down, the second up", route(dead, 1) + route(up.server_address[1], 2), (200, "ok", 2, 1, 1)),
+                            ("both down", route(dead, 1) + route(dead, 2), (503, "degraded", 2, 0, 2)),
+                            ("up", route(up.server_address[1], 1), (200, "ok", 1, 1, 0)),
+                            ("a model that is not there", '[[providers]]\ntype = "tentib"\nmodel_file = "/nonexistent-hoosh/m.tpk"\npriority = 1\nmodels = ["m"]\n\n', (503, "degraded", 1, 0, 1)),
+                            ("nobody wanted", route(dead, 1).replace("priority", "enabled = false\npriority"), (200, "ok", 1, 0, 0)),
+                            ("a voice alone", '[[providers]]\ntype = "svara"\npriority = 1\n\n', (200, "ok", 1, 0, 0))):
+        gw = Gateway(binary, cfg + "[[retry]]\nmax_retries = 0\n", probe_secs=1)
+        try:
+            for _ in range(80):
+                st, heads, raw = gw.ask("GET", "/v1/health")
+                d = strict(raw)
+                got = (st, d["status"], d["providers_configured"], d["providers_up"], d["providers_down"])
+                if got == want:
+                    break
+                time.sleep(0.1)
+            check(got == want, f"{what}: {want} ({got})")
+            check(gw.ask("HEAD", "/v1/health")[0] == want[0], f"{what}: and to a HEAD")
+            if want[3]:
+                check(gw.req("/v1/chat/completions", chat("fine"))[0] == 200, f"{what}: a chat is served")
+        finally:
+            gw.stop()
+    up.shutdown()
+
+
+def run_callers(binary):
+    """3.0.0: a web page may use the gateway when its origin is named, and a name that is not this machine's is nobody's."""
+    print("callers")
+    stub = serve(ErrorStub)
+    routes = f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\nmodels = ["*"]\n\n'
+    evil, page = {"Origin": "https://evil.example"}, {"Origin": "https://chat.example"}
+    pre = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,authorization,x-stainless-os"}
+
+    def cors(heads):
+        return {k.lower(): v for k, v in heads.items() if k.lower().startswith("access-control") or k.lower() == "vary"}
+
+    def hits():
+        return ErrorStub.hits.get("html404", 0)
+    asks = (("POST", "/v1/chat/completions", chat("html404")), ("POST", "/v1/chat/completions", chat("html404", stream=True)), ("GET", "/v1/costs", None), ("POST", "/v1/costs/reset", None),
+            ("POST", "/v1/admin/reload", None), ("GET", "/v1/health", None), ("GET", "/metrics", None), ("HEAD", "/v1/models", None), ("GET", "/v1/nothing", None), ("OPTIONS", "/v1/chat/completions", None))
+    # No [server] key but what Gateway writes: nobody is named.
+    gw = Gateway(binary, routes)
+    try:
+        for verb, path, body in asks:
+            was = hits()
+            for who in (evil, page, {"Origin": "null"}, {"Origin": "http://localhost:3000"}, {"Origin": gw.url}):
+                st, heads, raw = gw.ask(verb, path, body, {**who, **(pre if verb == "OPTIONS" else {})})
+                check(st == 403 and not cors(heads) and hits() == was and (verb == "HEAD" or strict(raw)["error"]["code"] == "origin_not_allowed"), f"{verb} {path} of the page {who['Origin']} is refused ({st} {cors(heads)})")
+            st, heads, raw = gw.ask(verb, path, body)
+            check(st != 403 and not cors(heads), f"{verb} {path} of a program is answered as ever ({st})")
+        for host, ok in (("localhost", 1), (f"localhost:{gw.port}", 1), ("127.0.0.1:1", 1), ("[::1]:8088", 1), ("evil.example", 0), (f"evil.example:{gw.port}", 0), ("localhost.evil.example", 0), ("0.0.0.0", 0)):
+            for verb, path, body in asks[1:4]:
+                st, heads, raw = gw.ask(verb, path, body, {"Host": host})
+                check((st != 403) == bool(ok) and (ok or strict(raw)["error"]["code"] == "host_not_allowed"), f"{verb} {path} asked of {host} is {'answered' if ok else 'refused'} ({st})")
+        # A page's request is refused from its head: its body, which may never come, is not waited for.
+        t = time.time()
+        got, _ = spoken(gw.port, [b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 1000\r\n\r\n"])
+        check(b" 403 " in got[:20] and time.time() - t < 3.5, f"... before its body has come ({got[:20]}, {time.time() - t:.1f} s)")
+        old, _ = spoken(gw.port, [b"GET /v1/models HTTP/1.0\r\n\r\n"])
+        check(b" 200 " in old[:20], f"a program of HTTP/1.0 names no host, and is answered ({old[:20]})")
+    finally:
+        gw.stop()
+
+    named = 'cors_origins = ["https://chat.example", "http://localhost:3000"]\n'
+    gw = Gateway(binary, named + "\n" + routes + '[auth]\ntokens = ["t"]\n')
+    try:
+        key = {"Authorization": "Bearer t"}
+        for verb, path, body in asks:
+            for who in (page, {"Origin": "http://localhost:3000"}):
+                if verb == "OPTIONS":
+                    st, heads, raw = gw.ask(verb, path, None, {**who, **pre})
+                    c = cors(heads)
+                    check(st == 204 and c.get("access-control-allow-origin") == who["Origin"] and "POST" in c.get("access-control-allow-methods", "") and c.get("access-control-allow-headers") == pre["Access-Control-Request-Headers"]
+                          and "Origin" in c.get("vary", ""), f"the preflight of {who['Origin']}, which has no token, is allowed what it asks ({st} {c})")
+                    continue
+                st, heads, raw = gw.ask(verb, path, body, {**who, **key})
+                check(st != 403 and cors(heads).get("access-control-allow-origin") == who["Origin"] and "X-Hoosh-Cache" in cors(heads).get("access-control-expose-headers", ""), f"{verb} {path} of {who['Origin']} is answered, and the page may read it ({st})")
+            st, heads, _ = gw.ask(verb, path, body, {**evil, **key})
+            check(st == 403 and not cors(heads), f"{verb} {path}: another page is refused, though it has the token ({st})")
+            st, heads, _ = gw.ask(verb, path, body, key)
+            check(st != 403 and not cors(heads), f"{verb} {path}: a program's answer says nothing of origins ({st})")
+        st, heads, raw = gw.ask("POST", "/v1/chat/completions", chat("x"), page)
+        check(st == 401 and cors(heads).get("access-control-allow-origin") == page["Origin"], f"a named page without the token is told so ({st})")
+        st, heads, raw = gw.ask("OPTIONS", "/v1/models", None, {**page, "Access-Control-Request-Headers": "x\tbad(header)"})
+        check(st == 204 and cors(heads)["access-control-allow-headers"] == "Content-Type, Authorization", f"what is no header's name is not said back ({cors(heads)})")
+        check(gw.ask("GET", "/v1/models", None, {**key, "Host": "gateway.example"})[0] == 200, "with a token, the gateway may be asked by any name")
+        # A reload hears of a new name, and of one that is gone.
+        with open(gw.cfg) as f:
+            cfg = f.read()
+        with open(gw.cfg, "w") as f:
+            f.write(cfg.replace("https://chat.example", "https://new.example"))
+        got = gw.ask("POST", "/v1/admin/reload", None, key)[0], gw.ask("GET", "/v1/models", None, {**page, **key})[0], gw.ask("GET", "/v1/models", None, {**key, "Origin": "https://new.example"})[0]
+        check(got == (200, 403, 200), f"a reload changes the names ({got})")
+        # What hoosh does not have, a named page is told by the 404 itself, and not by a preflight that fails.
+        new = {"Origin": "https://new.example"}
+        st, heads, _ = gw.ask("OPTIONS", "/v1/responses", None, {**new, **pre})
+        check(st == 204 and cors(heads).get("access-control-allow-origin") == new["Origin"], f"a named page may ask for a path hoosh does not have ({st})")
+        st, heads, raw = gw.ask("POST", "/v1/responses", {}, {**new, **key})
+        check(st == 404 and cors(heads).get("access-control-allow-origin") == new["Origin"] and strict(raw)["error"]["code"] == "not_found", f"... and reads that it is not there ({st})")
+        check(gw.ask("OPTIONS", "/v1/responses", None, key)[0] == 404, "a program's OPTIONS there is a 404")
+        with open(gw.cfg, "w") as f:
+            f.write(cfg.replace("https://chat.example", "https://Chat.Example"))
+        gw.ask("POST", "/v1/admin/reload", None, key)
+        st, heads, _ = gw.ask("GET", "/v1/models", None, {**page, **key})
+        check(st == 200 and cors(heads).get("access-control-allow-origin") == page["Origin"], f"a name in large letters is said back as the browser wrote it ({st} {cors(heads)})")
+        gw.ask("GET", "/v1/models", None, {"Origin": "https://who\"\xe9.example/" + "x" * 200, **key})
+        with open(gw.log.name) as f:
+            told = [x for x in f if "refused, with origin: " in x]
+        check(told and told[-1].split("origin: ")[1].strip() == ("https://who\"?.example/" + "x" * 200)[:100], f"the log has the name that came ({told[-1:]})")
+    finally:
+        gw.stop()
+    stub.shutdown()
+
+
+def run_statuses(binary):
+    """3.0.0: what a provider refuses is the client's to know: its status, its Retry-After, and a word for a program."""
+    print("statuses")
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for how, tls in (("http", None), ("https", pem)):
+            stub = serve(NoStub, tls)
+            gw = Gateway(binary, shape_route("vllm", stub.server_address[1], tls) + "[[retry]]\nmax_retries = 0\n")
+            try:
+                for word, (_, doc, after, want, code) in SAYS_NO.items():
+                    for path, body in (("chat/completions", chat(f"say {word}")), ("embeddings", {"model": "m", "input": f"say {word}"})):
+                        st, heads, raw = gw.ask("POST", "/v1/" + path, body)
+                        err = (strict(raw) or {}).get("error", {})
+                        check((st, err.get("code"), err.get("type"), heads["Retry-After"]) == (want, code, "upstream_error", after if after != "soon" else None)
+                              and err["message"].startswith(f"upstream provider returned HTTP {SAYS_NO[word][0]}: "),
+                              f"{how}, {path}: {word}: {want} {code} ({st}, {heads['Retry-After']}, {err})")
+                    st, raw = gw.req("/v1/chat/completions", chat(f"say {word}", stream=True))
+                    told = [d["error"] for d in map(strict, sse_events(raw)) if d and "error" in d]
+                    check(st == 200 and [(e["code"], e["type"]) for e in told] == [(SAYS_NO[word][0], "upstream_error")]
+                          and told[0]["reason"] == code, f"{how}: {word}, streamed: the number and the word ({told})")
+                st, raw = gw.req("/v1/batch", {"requests": [chat("say busy"), chat("fine"), chat("say gone")]})
+                got = [r["status"] for r in strict(raw)["results"]]
+                check(st == 200 and got == [429, 200, 404], f"{how}: a batch's items have them too ({got})")
+            finally:
+                gw.stop()
+                stub.shutdown()
+        # One failure has one word, whoever asks and however it comes.
+        for how, tls in (("http", None), ("https", pem)):
+            stub, gone = serve(RawStub, tls), serve(RawStub, tls)
+            gone.shutdown()
+            gone.server_close()
+            gw = Gateway(binary, shape_route("vllm", stub.server_address[1], tls, '"m"') + shape_route("vllm", gone.server_address[1], tls, '"gone"') + "[[retry]]\nmax_retries = 0\n")
+
+            def asked(word, stream=False, path="chat/completions"):
+                body = {"model": "m", "input": word} if path == "embeddings" else chat(word, stream=stream)
+                st, _, raw = gw.ask("POST", "/v1/" + path, body | {"model": "gone" if word == "gone" else "m"})
+                if stream:
+                    return [d["error"]["reason"] for d in map(strict, sse_events(raw)) if d and "error" in d]
+                return st, strict(raw)["error"]["code"]
+            try:
+                # sandhi has one word for a TLS connection that broke and for none, so over https both are unreachable.
+                broke = (502, "upstream_unreachable" if tls else "upstream_error")
+                for word, want in (("raw cut", broke), ("raw text", (502, "upstream_error")), ("raw empty", (429, "rate_limit_exceeded")), ("gone", (502, "upstream_unreachable"))):
+                    got = [asked(word), asked(word, path="embeddings")]
+                    check(got == [want, want], f"{how}, {word}: {want} for a chat and for an embedding ({got})")
+                for word, want in (("raw empty", ["rate_limit_exceeded"]), ("gone", ["upstream_unreachable"])):
+                    got = asked(word, True)
+                    check(got == want, f"{how}, {word}: {want} for a stream ({got})")
+                for word, (_, want) in RAW_ERRORS.items():
+                    got = [asked(word), asked(word, True)]
+                    check(got == [want, [want[1]]], f"{how}, 200 and {word}: {want}, streamed too ({got})")
+            finally:
+                gw.stop()
+                stub.shutdown()
+        # A model server that is asked to fetch or drop a model, and hoosh's own refusals.
+        stub = serve(NoStub)
+        gw = Gateway(binary, shape_route("ollama", stub.server_address[1], models='"a*"') + "[[providers]]\ntype = \"vllm\"\n"
+                     f'base_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["b*"]\nrate_limit = 1\n\n'
+                     '[[budgets]]\nname = "small"\ncapacity = 10\n\n[dlp]\nenabled = true\n')
+        try:
+            for path in ("pull", "delete"):
+                st, heads, raw = gw.ask("POST", "/v1/models/" + path, {"model": "say gone"})
+                err = strict(raw)["error"]
+                check(st == 404 and "no such model" in err["message"] and err["code"] == "model_not_found", f"{path}: the model server's own refusal ({st}, {err})")
+            told = {}
+            for name, body in (("a model nobody serves", chat("hi") | {"model": "zzz"}), ("not JSON", None), ("no such pool", chat("hi") | {"model": "a", "pool": "none"}),
+                               ("a pool that is spent", chat("hi") | {"model": "a", "pool": "small"}), ("one a minute", chat("one") | {"model": "b"}),
+                               ("two a minute", chat("two") | {"model": "b"})):
+                st, heads, raw = gw.ask("POST", "/v1/chat/completions", body)
+                err = (strict(raw) or {}).get("error", {})
+                told[name] = (st, err.get("type"), err.get("code"), heads["Retry-After"])
+            wait = told["two a minute"][3]
+            check(told == {"a model nobody serves": (404, "invalid_request_error", "model_not_found", None),
+                           "not JSON": (400, "invalid_request_error", "invalid_request", None),
+                           "no such pool": (400, "invalid_request_error", "pool_not_found", None),
+                           "a pool that is spent": (429, "rate_limit_error", "budget_exceeded", None),
+                           "one a minute": (200, None, None, None),
+                           "two a minute": (429, "rate_limit_error", "rate_limit_exceeded", wait)} and 50 <= int(wait) <= 60,
+                  f"hoosh's own refusals say whose fault it is, and when to come back ({told})")
+        finally:
+            gw.stop()
+            stub.shutdown()
 
 
 def shape_route(kind, port, pem=None, models='"*"'):
@@ -3740,7 +4118,7 @@ def run_reasons(binary):
                             check(st == 200 and told == [want], f"{how}, {model}, streamed: the reason is the provider's own ({told})")
                         else:
                             msg = (strict(raw) or {}).get("error", {}).get("message")
-                            check(st == 502 and msg == f"upstream provider returned HTTP 400: {want}", f"{how}, {model}, buffered: the reason is the provider's own ({msg})")
+                            check(st == 400 and msg == f"upstream provider returned HTTP 400: {want}", f"{how}, {model}, buffered: the reason is the provider's own ({msg})")
                 with open(gw.log.name, "rb") as f:
                     log = f.read().decode("utf-8", "replace")
                 check(all(w in log for w in (behind, mimo)), f"{how}: and it is in hoosh's log")
@@ -3998,7 +4376,7 @@ def run_vision(binary):
             big_body = json.dumps({"model": "m1", "messages": [picture(big, "expected")]}).encode()
             for data in (body, big_body):
                 c = socket.create_connection(("127.0.0.1", gw.port), timeout=15)
-                c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(data))
+                c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(data))
                 first = c.recv(100)
                 c.sendall(data)
                 rest = b""
@@ -4044,7 +4422,7 @@ def run_client(binary):
             code, out = ask("gemini-3.8-flash")
             check(code == 1 and "HTTP 401" in out, f"without the token: refused, and it says so ({out})")
             code, out = ask("gemini-refuse", "sesame")
-            check(code == 1 and "HTTP 502" in out and "not today" in out, f"the provider's refusal, in its words ({out})")
+            check(code == 1 and "HTTP 400" in out and "not today" in out, f"the provider's refusal, in its words ({out})")
             code, out = ask("m", "sesame", url="http://127.0.0.1:1")
             check(code == 1 and "HTTP 0" in out, f"no gateway ({out})")
         finally:
@@ -4372,7 +4750,7 @@ def run_workers(binary):
                 type(gw).line = "workers = 9\n"
                 gw.write_config(route)
                 code, _ = gw.req("/v1/admin/reload", {})
-                check(code == 200 and "restart it to change them" in log(gw) and threads(gw) == count[line],
+                check(code == 200 and "`workers` in [server] is read when the gateway starts" in log(gw) and threads(gw) == count[line],
                       "a reload with another number says that it takes a restart")
             elif "500" in line:
                 check("workers is held to between 1 and 64" in log(gw), "workers = 500 is held to 64, and says so")
@@ -4701,7 +5079,7 @@ def run_inbound(binary):
     def chat_of(text, token=b"Authorization: Bearer k\r\n", more=b"", extra=0):
         """(head, body) of a chat. `extra` is added to the length that the head says."""
         body = json.dumps({"model": "m", "messages": [{"role": "user", "content": text}]}).encode()
-        return (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + more + token
+        return (b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n" + more + token
                 + b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (len(body) + extra), body)
     try:
         # A head in pieces: the token and the length count wherever they come.
@@ -4732,10 +5110,10 @@ def run_inbound(binary):
         got, first = spoken(gw.port, [head])
         check(status_of(got) == 401 and first < 1, f"without a token, the body is not waited for: 401 ({got[:60]}, {first})")
         for what in (b"GET /v1/health", b"POST /v1/health", b"GET /metrics", b"OPTIONS /v1/chat/completions"):
-            got, first = spoken(gw.port, [what + b" HTTP/1.1\r\nHost: x\r\nContent-Length: 60000\r\n\r\n{"])
-            want = 204 if what.startswith(b"OPT") else 200
+            got, first = spoken(gw.port, [what + b" HTTP/1.1\r\nHost: localhost\r\nContent-Length: 60000\r\n\r\n{"])
+            want = {b"OPT": 204, b"POS": 405}.get(what[:3], 200)
             check(status_of(got) == want and first < 1, f"nor by {what.decode()}, which needs none: {want} ({got[:60]}, {first})")
-        got, _ = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", b"{}"], 0.05)
+        got, _ = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n", b"{}"], 0.05)
         check(status_of(got) == 200, f"and one whose body comes is answered as before ({got[:60]})")
         head, body = chat_of("cut short", extra=10)
         got, first = spoken(gw.port, [head + body], shut=True)
@@ -4759,7 +5137,7 @@ def run_inbound(binary):
         # Connections that say nothing hold a worker for 5 seconds, not for 30.
         mute = [socket.create_connection(("127.0.0.1", gw.port)) for _ in range(16)]
         time.sleep(0.2)
-        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n"], wait=9)
+        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n"], wait=9)
         check(status_of(got) == 200 and first < 8, f"behind 16 silent connections, health is answered in {first and round(first, 1)} s")
         for c in mute:
             c.close()
@@ -4771,7 +5149,7 @@ def run_inbound(binary):
 
         def preflights(n):
             for _ in range(n):
-                spoken(gw.port, [b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n"])
+                spoken(gw.port, [b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n"])
         preflights(500)
         was = held()
         preflights(3000)
@@ -4798,7 +5176,7 @@ def run_inbound(binary):
         spent = busy() - was
         for c in many:
             c.close()
-        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n"], wait=8)
+        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n"], wait=8)
         with open(gw.log.name) as f:
             told = f.read().count("no file descriptor")
         check(spent < 0.4 and status_of(got) == 200, f"with no descriptor left it waits, {spent:.2f} s of CPU in 1.5, and serves again after ({got[:40]})")
@@ -4816,7 +5194,7 @@ def run_programs(binary):
 
     def post(path, doc):
         data = json.dumps(doc).encode()
-        return b"POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Length: %d\r\n\r\n" % (path.encode(), len(data)) + data
+        return b"POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer k\r\nContent-Length: %d\r\n\r\n" % (path.encode(), len(data)) + data
 
     def program(secs):
         """Start `sleep secs` through a tool, and return its pid and when it began."""
@@ -4974,7 +5352,7 @@ def run_lost(binary):
             st, said, took = ask("stays open")
             check((st, said) == (200, "stays open") and took < 2, f"a server that leaves its connection open is not waited for ({st}, {took:.1f} s)")
             st, said, took = ask("refuses it")
-            check(st == 502 and "no such thing" in said and took < 2, f"... nor is its refusal ({st}, {said!r}, {took:.1f} s)")
+            check(st == 400 and "no such thing" in said and took < 2, f"... nor is its refusal ({st}, {said!r}, {took:.1f} s)")
             st, said, _ = ask("chunks of it")
             check((st, said) == (200, "chunks of it"), f"an answer in chunks is put together ({st}, {str(said)[:80]!r})")
             for model, k in (("near", near), ("far", far)):
@@ -5041,7 +5419,7 @@ def run_rests(binary):
         gw.stop()
     gw = Gateway(binary, base + hardware.format(1), probe_secs=1)
     try:
-        for probe, again, what in ((0, 1, "the health probe"), (1, 0, "the hardware"), (-5, 0, "both")):
+        for probe, again, what in ((0, 1, "the health probe"), (1, 0, "the hardware"), (0, 0, "both")):
             reload(probe, again)
             time.sleep(1.2)
             share = cpu(1)
@@ -5179,8 +5557,8 @@ def run_tenants(binary):
         gw.write_config(turn_route(stub) + tokens.format('["bob", "carol"]'))
         check(ask("alice", "/v1/admin/reload", {})[0] == 200 and ask("alice", "/v1/models")[0] == 401, "a reload that takes a token away")
         told = one("bob", "whose"), one("carol", "whose")
-        check(told[0] == bobs, f"leaves the next one its own cached answers ({told[0]!r}, {bobs!r}, {alices!r})")
-        check(told[1] not in (alices, bobs), f"and gives nobody's to the one in its place ({told[1]!r})")
+        check(told[0] not in (alices, bobs), f"empties the cache, as each reload does (3.0.0) ({told[0]!r}, {bobs!r}, {alices!r})")
+        check(told[1] not in (alices, bobs, told[0]), f"and gives nobody's to the one in its place ({told[1]!r})")
         check(ask("bob", "/v1/batch/" + bid) == nobodys, "nor the batches")
         check(gw.proc.poll() is None, "the gateway stayed up")
     finally:
@@ -5227,7 +5605,7 @@ def run_shared(binary):
     def send(path, doc):
         raw = json.dumps(doc).encode()
         c = socket.create_connection(("127.0.0.1", gw.port), timeout=20)
-        c.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
+        c.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
         return c
 
     def answer(c):
@@ -5273,10 +5651,10 @@ def run_shared(binary):
         busy = "it is gone"
         for _ in range(50 if gw.proc.poll() is None else 0):
             busy = strict(gw.req("/v1/queue/status")[1])
-            if busy == {"queued": 0, "pending": 0, "processing": 1}:
+            if busy == {"queued": 0, "processing": 1}:
                 break
             time.sleep(0.05)
-        check(busy == {"queued": 0, "pending": 0, "processing": 1}, f"and nothing of them is left in it ({busy})")
+        check(busy == {"queued": 0, "processing": 1}, f"and nothing of them is left in it ({busy})")
         t0 = time.time()
         gw.proc.terminate()
         gw.proc.wait(timeout=10)
@@ -5299,6 +5677,204 @@ class SlowListStub(ListStub):
         self.answer({"object": "list", "data": [{"id": i, "object": "model"} for i in self.mine]})
 
 
+def run_strict(binary):
+    """3.0.0: hoosh starts with a config it knows every word of, and after a reload the config is the file and nothing else. ADR 026."""
+    print("strict")
+    stub = serve(ErrorStub)
+    route = f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\npriority = 1\nmodels = ["*"]\ncatalog = "static"\n\n'
+
+    def run(cfg, *args, verb="info", env=None, port=None):
+        """The exit code and all that is said of `hoosh <verb>` with this config, or with none for a cfg of None."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mine.cyml")
+            if cfg is not None:
+                with open(path, "w") as f:
+                    f.write(cfg)
+            try:
+                got = subprocess.run([binary, verb, "-c", path, *args], capture_output=True, text=True, timeout=3, env={**os.environ, **(env or {})})
+                return got.returncode, got.stdout + got.stderr
+            except subprocess.TimeoutExpired as e:
+                return None, (e.stdout or b"").decode() + (e.stderr or b"").decode()
+
+    # Every key of the sample, the ones in its comments too, is one hoosh takes.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hoosh.cyml"), encoding="utf-8") as f:
+        sample = f.read()
+    whole = re.sub(r"^#\s?(\[\[?\w+\]?\]\n|\w+ += )", r"\1", sample, flags=re.M).replace('path = "hoosh.patra"', "").replace('type = "svara"', 'type = "ollama"')
+    names = {"CONSUMER_A_KEY": "a", "CONSUMER_B_KEY": "b"}
+    code, said = run(whole, env=names)
+    check(code == 0 and "[ERROR] config: `" not in said and whole.count("\n[") >= 30, f"the sample config, with its comments on, is taken ({code}, {whole.count(chr(10) + '[')} sections, {[x for x in said.splitlines() if 'ERROR' in x][:3]})")
+    check(run(sample)[0] == 0, "and as it is")
+    code, said = run(whole, env={"CONSUMER_A_KEY": "a"})
+    check(code == 1 and "`tokens` in [auth] has one, number 2" in said, f"but not when a token's variable is not set ({code})")
+
+    # What it says is wrong, all at once, and that nothing of it is in force.
+    types = [b for a in run("", verb="info")[1].splitlines() if " providers: " in a for b in a.split(": ")[1].split(", ")]
+    code, said = run('[[providers]]\ntype = "gemini"\n')
+    check(code == 1 and len(types) == 19 and all(t in said for t in types), f"a type hoosh does not have: it names those it has ({[t for t in types if t not in said]})")
+    slips = {'port = "80a"': "`port` in [server] is no whole number: 80a", "helth_check = 5": "`helth_check` in [server] is none of its keys: bind, port, strategy,", 'strategy = "fastest"': "`strategy` in [server] is none of priority|round-robin|",
+             'cors_origins = ["*"]': "`cors_origins` in [server] has one that names every page there is", "[retry]\nmax_retries = -1": "`max_retries` in [retry] is below 0", "[dlp]\nenabled = yes": "`enabled` in [dlp] is neither true nor false: yes",
+             "[[budgets]]\nname = \"p\"": "`capacity` in [budgets] (block 1) is missing", "[[providers]]\nrate_limit_rpm = 600": "`rate_limit_rpm` in [providers] (block 1) is none of its keys: type, base_url,",
+             '[[providers]]\ntype = "opnai"\napi_key = "sk-very-secret"\nmodels = ["a", ""]': "`type` in [providers] (block 2) is no provider type hoosh has"}
+    code, said = run("[server]\n" + "\n".join(slips))
+    for slip, why in slips.items():
+        check(why in said, f"{slip!r}: {why}")
+    check(code == 1 and "sk-very-secret" not in said and said.count("[ERROR]") - said.count("[ERROR] config: ...") == len(slips) + 1 and "hoosh cannot use the config" in said, f"each slip is told of, and no secret is ({code}, {said.count('[ERROR]')})")
+    for line, why in (("port 9000", "line 2 is neither a [section] nor a key"), ("bind =", "line 2 has a key with no value"), ('bind = "127.0.0.1" "0.0.0.0"', "line 2 has something behind its value")):
+        code, said = run(f"[server]\n{line}\n")
+        check(code == 1 and why in said, f"{line}: {why} ({code})")
+    for text, why in (("[dlp] enabled = true\n", "line 1 has something behind its section"), ('[auth]\ntokens = [\n  "tokA"\n  "tokB",\n]\n', "line 4 has something in a list with no comma before it: one, a quote or a ] is missing"),
+                      ('[auth]\ntokens = [{name = "ci", token = "a"}]\n', "line 2 is in a list that has a list or a table in it"), ('[[providers]]\ntype = "openai"\napi_key = sk-abc"\n', "line 3 has a value with a quote missing"),
+                      ('[[budgets]]\nname = "a"\ncapacity = 9223372036854775808\n', "`capacity` in [budgets] (block 1) is too large"), ('[server]\ncors_origins = ["https://chat.example:443"]\n', "a browser leaves out")):
+        code, said = run(text)
+        check(code == 1 and why in said and "tokA" not in said and "sk-abc" not in said, f"{text!r}: {why} ({code})")
+    code, said = run('[auth]\ntokens = ["a", "$ecret-Xy9"]\n')
+    check(code == 1 and "`tokens` in [auth] has one, number 2" in said and "Xy9" not in said, f"a token of 2.x that begins with a $ is not told ({code})")
+    for verb in ("info", "models", "health", "serve"):
+        code, said = run(None, verb=verb)
+        check(code == 1 and "there is no config at" in said, f"{verb} -c with no such file ({code} {said[:80]})")
+    here = tempfile.mkdtemp()
+    try:
+        got = subprocess.run([os.path.abspath(binary), "info"], capture_output=True, text=True, timeout=3, cwd=here)
+        check(got.returncode == 0, "without -c and without a hoosh.cyml the defaults are used")
+    finally:
+        os.rmdir(here)
+
+    # Open to other machines only when the config says who may.
+    probe = Server(("127.0.0.1", 0), ErrorStub)
+    port = str(probe.server_address[1])
+    probe.server_close()
+    open_to = '[server]\nbind = "0.0.0.0"\nhealth_check_interval_secs = 0\n\n' + route
+    for what, cfg, args, starts in (("0.0.0.0 with no [auth]", open_to, (), 0), ("--bind over a config of this machine", open_to.replace("0.0.0.0", "127.0.0.1"), ("--bind", "0.0.0.0"), 0), ("with tokens", open_to + '[auth]\ntokens = ["t"]\n', (), 1),
+                                    ("with tokens = []", open_to + "[auth]\ntokens = []\n", (), 1), ("127.0.0.2", open_to.replace("0.0.0.0", "127.0.0.2"), (), 1), ("localhost", open_to.replace("0.0.0.0", "localhost"), (), 1), ("an address that is none", open_to.replace("0.0.0.0", "127.0.0.1:80"), (), 0), ("an address of --bind that is none", route, ("--bind", "::1"), 0)):
+        code, said = run(cfg, "-p", port, *args, verb="serve")
+        if not args:
+            check(run(cfg)[0] == 1 - starts, f"{what}: info says so beforehand")
+        if starts:
+            check(code is None and "listening on" in said and ("tokens = []" in said) == (what == "with tokens = []"), f"{what}: it serves ({code} {said[:100]!r})")
+        else:
+            check(code == 1 and "listening on" not in said and ("Write `tokens" in said or what.startswith("an address")), f"{what}: it does not start, and says what to write ({code} {said[:100]!r})")
+
+    # A reload is as a start: what the file no longer says is as if it never had.
+    gw = Gateway(binary, "")
+    try:
+        def lines():
+            with open(gw.log.name) as f:
+                return f.read().splitlines()
+
+        def reload(cfg):
+            with open(gw.cfg, "w") as f:
+                f.write(cfg)
+            n = len(lines())
+            st = gw.ask("POST", "/v1/admin/reload", None, key)[0]
+            return st, lines()[n:]
+        key = {"Authorization": "Bearer t"}
+        base = f'[server]\nbind = "127.0.0.1"\nport = {gw.port}\n'
+        bare = base + "health_check_interval_secs = 0\n\n" + route
+        full = (base + 'health_check_interval_secs = 7\nstrategy = "lowest-latency"\nmax_body_bytes = 70000\ncors_origins = ["https://chat.example"]\n\n' + route.replace('["*"]', '["llama*"]')
+                + '[[budgets]]\nname = "default"\ncapacity = 5000\n\n[[budgets]]\nname = "team"\ncapacity = 3000\n\n[cache]\nmax_entries = 7\nttl_secs = 9\n\n[dlp]\nenabled = true\n\n[[dlp_pattern]]\nname = "x"\npattern = "bluejay"\nlevel = "restricted"\n\n'
+                  '[compression]\nenabled = true\n\n[logging]\nlevel = "debug"\n\n[auth]\ntokens = ["t"]\n\n[mcp]\ntools = ["json"]\n\n[retry]\nmax_retries = 0\n')
+
+        def state():
+            def get(path):
+                return strict(gw.ask("GET", path, None, key)[2])
+
+            def post(path, body, **more):
+                return gw.ask("POST", path, body, {**key, **more})[0]
+            ErrorStub.hits.clear()
+            boom = post("/v1/chat/completions", chat("boom500"))
+            return {"pools": sorted((p["name"], p["capacity"]) for p in get("/v1/tokens/pools")["pools"]), "cache": get("/v1/cache/stats")["ttl_secs"], "probe": get("/v1/health/providers")["check_interval_secs"],
+                    "bird": post("/v1/chat/completions", chat("the bluejay flies")), "big": post("/v1/chat/completions", chat("x" * 80000)), "page": post("/v1/chat/completions", chat("hi"), Origin="https://chat.example"),
+                    "other model": post("/v1/chat/completions", {**chat("hi"), "model": "gemma3"}), "pool": post("/v1/chat/completions", {**chat("hi"), "pool": "team"}), "default": post("/v1/chat/completions", {**chat("hi"), "pool": "default"}),
+                    "tools": len(get("/v1/tools/list")["result"]["tools"]) > 1, "tries": ErrorStub.hits.get("boom500"), "boom": boom, "stranger": gw.ask("GET", "/v1/costs")[0]}
+        at_start = {"pools": [], "cache": 300, "probe": 0, "bird": 200, "big": 200, "page": 403, "other model": 200, "pool": 400, "default": 400, "tools": False, "tries": 4, "boom": 502, "stranger": 200}
+        with_all = {"pools": [("default", 5000), ("team", 3000)], "cache": 9, "probe": 7, "bird": 403, "big": 413, "page": 200, "other model": 404, "pool": 200, "default": 200, "tools": True, "tries": 1, "boom": 502, "stranger": 401}
+        got = state() if reload(bare)[0] == 200 else None
+        check(got == at_start, f"a config with a route alone ({got})")
+        st, new = reload(full)
+        got = state()
+        check(st == 200 and got == with_all, f"one with everything ({st} {got})")
+        check(any("[DEBUG]" in x for x in lines()), "its log level is heard")
+        # The tokens stay, though their section is gone; and the log says so, and that DLP is off.
+        st, new = reload(bare)
+        got = state()
+        check(st == 200 and got == {**at_start, "stranger": 401}, f"the first one again: all of the other is gone, but for the tokens ({st} {got})")
+        for word in ("SECURITY: [auth] is no longer in the config", "SECURITY: the config has no [dlp] that is enabled any more"):
+            check(len([x for x in new if word in x]) == 1, f"the log says it: {word}")
+        n = len(lines())
+        gw.ask("GET", "/v1/models", None, key)
+        check(not any("[DEBUG]" in x for x in lines()[n:]), "the log level is the usual one again")
+        # A pool that stays keeps what it has used, and one that went and comes back begins anew.
+        reload(full)
+        used = lambda: {p["name"]: p["used"] for p in strict(gw.ask("GET", "/v1/tokens/pools", None, key)[2])["pools"]}
+        for name in ("default", "team"):
+            gw.ask("POST", "/v1/tokens/report", {"pool": name, "reserved": 0, "actual": 33}, key)
+        was = used()
+        reload(full.replace('name = "team"', 'name = "crew"').replace("capacity = 5000", "capacity = 6000"))
+        check(used() == {"default": was["default"], "crew": 0} and was["default"] >= 33, f"a reload keeps what a pool has used ({was} {used()})")
+        reload(full.replace("capacity = 3000", "capacity = 9223372036854775807"))
+        check(used() == {"default": was["default"], "team": 0}, f"but for one that was gone ({used()})")
+        check(max(p["capacity"] for p in strict(gw.ask("GET", "/v1/tokens/pools", None, key)[2])["pools"]) == 9223372036854775807, "and a pool may be as large as a number is")
+        # What a start alone reads.
+        st, new = reload(full.replace(f"port = {gw.port}", "port = 1").replace("bind = ", "workers = 3\nbind = ") + '\n[storage]\npath = "/nonexistent-hoosh/x.db"\n\n[audit]\nenabled = true\n')
+        for word in ("`port` in [server]", "`workers` in [server]", "`path` in [storage]", "`enabled` in [audit]"):
+            check(len([x for x in new if word in x and "is read when the gateway starts" in x and "[WARN]" in x]) == 1, f"the log says that it waits for a restart: {word}")
+        check(st == 200 and not any("`bind`" in x for x in new) and gw.ask("GET", "/v1/audit", None, key)[0] == 404, f"and the gateway stays where it is ({st})")
+        st, new = reload(full + "[auth]\ntokens = []\n")
+        check(st == 500 and gw.ask("GET", "/v1/costs")[0] == 401, f"a second [auth] that lets everybody in is refused ({st})")
+        st, new = reload(full.replace('"127.0.0.1"', '"127.0.0.1:80"', 1))
+        check(st == 500 and any("`bind` in [server] is no IPv4 address, and no name of one: 127.0.0.1:80" in x for x in new), f"an address that is none is refused ({st} {new[:1]})")
+        st, new = reload(full.replace('"127.0.0.1"', '"0.0.0.0"', 1).replace('[auth]\ntokens = ["t"]\n', "").replace('[mcp]\ntools = ["json"]\n', ""))
+        check(st == 200 and any("hoosh will not start with this file" in x for x in new), f"a file that no start would take is told of ({st})")
+        st, new = reload(full.replace('tokens = ["t"]', "tokens = []"))
+        check(st == 200 and gw.ask("GET", "/v1/costs")[0] == 200, f"and the one is taken ({st})")
+    finally:
+        gw.stop()
+
+    # With storage, a pool that a reload takes out and another puts back goes on from what it had used, as after a start.
+    with tempfile.TemporaryDirectory() as d:
+        kept = f'[storage]\npath = "{d}/x.db"\n\n'
+        gw = Gateway(binary, route + kept)
+        try:
+            with open(gw.cfg) as f:
+                less = f.read()
+            for cfg in (less + '[[budgets]]\nname = "team"\ncapacity = 1000\n', less, less + '[[budgets]]\nname = "team"\ncapacity = 1000\n'):
+                with open(gw.cfg, "w") as f:
+                    f.write(cfg)
+                gw.ask("POST", "/v1/admin/reload")
+                if cfg == less:
+                    continue
+                pools = strict(gw.ask("GET", "/v1/tokens/pools")[2])["pools"]
+                if pools[0]["used"] == 0:
+                    gw.ask("POST", "/v1/tokens/report", {"pool": "team", "reserved": 0, "actual": 900})
+            check([(p["name"], p["used"]) for p in pools] == [("team", 900)], f"a pool that comes back has what storage has of it ({pools})")
+        finally:
+            gw.stop()
+
+    def until(ok, secs):
+        end = time.time() + secs
+        while not ok() and time.time() < end:
+            time.sleep(0.02)
+    # Started with no config, a gateway knows what it runs with when it is given one.
+    with tempfile.TemporaryDirectory() as d:
+        p = subprocess.Popen([os.path.abspath(binary), "serve", "-p", port], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            said = []
+            threading.Thread(target=lambda: said.extend(p.stdout), daemon=True).start()
+            until(lambda: any("serving on" in x for x in said), 5)
+            for cfg, waits in (('[audit]\nenabled = true\n\n[server]\nworkers = 3\nbind = "127.0.0.1"\n', {"`enabled`", "`workers`"}), ("[server]\nport = 8088\n", set()), ('[storage]\npath = "x.db"\n', {"`path`"})):
+                with open(os.path.join(d, "hoosh.cyml"), "w") as f:
+                    f.write(cfg)
+                n = len(said)
+                p.send_signal(signal.SIGHUP)
+                until(lambda: any("config reloaded" in x for x in said[n:]), 5)
+                got = {x.split("config: ")[1].split(" ")[0] for x in said[n:] if "is read when the gateway starts" in x}
+                check(got == waits, f"a gateway that began without a config says what waits for a restart ({got}, not {waits})")
+        finally:
+            p.terminate()
+            p.wait(10)
+    stub.shutdown()
+
+
 def run_config(binary):
     """2.15.5: a config is looked over before any of it is in force; a refused one changes nothing, by either way to reload."""
     print("config")
@@ -5310,9 +5886,14 @@ def run_config(binary):
     good = route(stub.server_address[1])
     auth = '[[auth]]\ntokens = ["secret"]\n\n'
     dlp = '[dlp]\nenabled = true\n\n[[dlp_pattern]]\nname = "x"\npattern = "%s"\nlevel = "restricted"\n\n'
-    bad = {"a list that is not closed": (route(stub.server_address[1]).replace('["*"]', '["*"') + auth, "`models` in [providers]"),
-           "an [auth] with a misspelt key": (good + '[[auth]]\ntoken = "secret"\n', "[auth] gives no token"),
-           "an [auth] with an empty token": (good + '[[auth]]\ntokens = [""]\n', "[auth] gives no token"),
+    bad = {"a list that is not closed": (route(stub.server_address[1]).replace('["*"]', '["*"') + auth, "a quote or a ] is missing"),
+           "an [auth] with a misspelt key": (good + '[[auth]]\ntoken = "secret"\n', "`token` in [auth] is none of its keys: tokens"),
+           "an [auth] with an empty token": (good + '[[auth]]\ntokens = [""]\n', "`tokens` in [auth] has an empty text in it"),
+           "an [auth] with nothing in it": (good + "[[auth]]\n# tokens = []\n", "[auth] gives no token"),
+           "a token that is a variable nobody set": (good + '[[auth]]\ntokens = ["$HOOSH_NO_SUCH_VARIABLE"]\n', "a $ and the name of a variable that is not set"),
+           "a second [auth]": (good + auth + '[auth]\ntokens = ["other"]\n', "[auth] is there twice"),
+           "a section in other letters": (good + '[Auth]\ntokens = ["secret"]\n', "hoosh knows no section [Auth]"),
+           "a provider type nobody has": (good + route(1, "opnai") + auth, '`type` in [providers] (block 2) is no provider type'),
            "a TLS bundle that is not there": (good + route(1, "openai", 'tls_pinned_certs = "/nonexistent-hoosh/ca"\n').replace("http:", "https:") + auth,
                                              "tls_pinned_certs bundle not found")}
 
@@ -5408,29 +5989,6 @@ def run_config(binary):
         code, new = reload(good + "[[auth]]\ntokens = []\n", "SIGHUP")
         check(any("SECURITY" in x and "tokens = []" in x for x in new) and ask("/v1/costs", token=None)[0] == 200,
               "tokens = [] is taken: every caller is let in, and the log warns of it")
-    finally:
-        gw.stop()
-
-    # What was passed over without a word, or is on its way out.
-    many = ", ".join(f'"t{i}"' for i in range(33))
-    gw = Gateway(binary, good + route(far.server_address[1], "opnai", "rate_limit_rpm = 600\n") + f"[[auth]]\ntokens = [{many}]\n\n"
-                 "[retry]\nmax_retries = -1\n")
-    try:
-        code, raw = ask("/v1/chat/completions", say("hello"), "t31")
-        check(code == 200, f"a max_retries below 0 is none: the request is still made ({code} {raw[:60]})")
-        check(ask("/v1/costs", token="t32")[0] == 401, "the 33rd token is none")
-        for word in ("max_retries is below 0", "`tokens` takes 32", 'no provider type is named "opnai"', "rate_limit_rpm is rust-old's name"):
-            check(len([x for x in lines(gw) if "[WARN]" in x and word in x]) == 1, f"the log has it once: {word}")
-        check(not any("without -p" in x for x in lines(gw)), "and nothing of a port, given with -p")
-        gw.proc.terminate()
-        gw.proc.wait(timeout=10)
-        with open(gw.log.name, "a") as log:
-            gw.proc = subprocess.Popen([binary, "serve", str(gw.port), "-c", gw.cfg], stdout=log, stderr=log)
-        for _ in range(100):
-            if any("without -p" in x for x in lines(gw)):
-                break
-            time.sleep(0.05)
-        check(any("[WARN]" in x and "without -p goes in 3.0.0" in x for x in lines(gw)), "a port without -p is told of")
     finally:
         gw.stop()
 
@@ -5575,22 +6133,22 @@ def run_asked(binary):
             for how, more, path in (("a chat", "", None), ("a stream", ', "stream": true', None), ("a batch", "", "/v1/batch")):
                 st, raw, sent = ask(f'"messages": {wrong}{more}', *([path] if path else []))
                 check(st == (200 if path else 400) and no_list in raw and not sent, f"{how} whose messages are {wrong}: {no_list} ({st}, {raw[:150]}, {len(sent)} sent)")
-        st, raw, sent = ask('"messages": null, "prompt": "real"')
-        check(st == 200 and [m["content"] for r in sent for m in r["messages"]] == ["real"], f"null is as if there were none: the prompt is asked ({st}, {sent})")
-        st, raw, sent = ask('"messages": null')
-        check(st == 400 and "messages array is required" in raw and not sent, f"... and with no prompt it is refused ({st}, {raw})")
+        for more in ('"messages": null', '"prompt": "real"', '"messages": null, "prompt": "real"', '"prompt": "real", "stream": true'):
+            st, raw, sent = ask(more)
+            says = "a prompt is sent as [{" if "prompt" in more else "messages array is required"
+            check(st == 400 and says in strict(raw.encode())["error"]["message"] and not sent, f"no messages is refused, and a bare prompt with what to send ({more}: {st}, {raw})")
 
         # Any value where another belongs: an answer that is JSON, and no fault of the gateway's.
-        fields = {"/v1/chat/completions": ("model", "messages", "prompt", "stream", "temperature", "max_tokens", "tools", "tool_choice", "reasoning_effort", "stream_options"),
+        fields = {"/v1/chat/completions": ("model", "messages", "stream", "temperature", "max_tokens", "tools", "tool_choice", "reasoning_effort", "stream_options"),
                   "/v1/embeddings": ("model", "input"), "/v1/audio/speech": ("model", "input", "voice", "response_format", "speed"), "/v1/batch": ("requests", "async"),
                   "/v1/tokens/check": ("pool", "tokens"), "/v1/tokens/reserve": ("pool", "tokens"), "/v1/tokens/report": ("pool", "reserved", "actual"),
                   "/v1/hardware/placement": ("model", "model_params", "quantization"), "/v1/hardware/cost": ("model", "quantization"), "/v1/hardware/models": ("model", "quantization"),
-                  "/v1/hardware/training-estimate": ("model", "model_params_m", "method", "target"), "/v1/hardware/requirement-match": ("requirement", "min_chips"),
+                  "/v1/hardware/requirement-match": ("requirement", "min_chips"),
                   "/v1/hardware/simulate": ("model_params", "quantization", "remove_count", "add_devices"), "/v1/models/pull": ("model",), "/v1/models/delete": ("model",),
-                  "/v1/training/status": ("job_id",), "/v1/cost/estimate": ("model", "input_tokens", "output_tokens"), "/v1/cost/recommend": ("input_tokens", "max_output_tokens", "uses_tools"),
+                  "/v1/cost/estimate": ("model", "input_tokens", "output_tokens"), "/v1/cost/recommend": ("input_tokens", "max_output_tokens", "uses_tools"),
                   "/v1/tools/call": ("name", "arguments")}
         fine = {"model": '"m"', "messages": '[{"role":"user","content":"hi"}]', "input": '"hi"', "requests": "[{}]", "pool": '"p"', "tokens": "5", "reserved": "5", "actual": "5",
-                "model_params": "7000000000", "requirement": '"gpu"', "job_id": '"j"', "input_tokens": "5", "output_tokens": "5", "max_output_tokens": "5", "name": '"hoosh_list_models"'}
+                "model_params": "7000000000", "requirement": '"gpu"', "input_tokens": "5", "output_tokens": "5", "max_output_tokens": "5", "name": '"hoosh_list_models"'}
         broken = []
         for path, names in fields.items():
             for name in names:
@@ -5905,11 +6463,6 @@ def says_of(how, stub, gw, kinds, key):
     st, raw = ask("google", "SAY-MALFORMED", stream=True)
     check(word in raw and b"half" in raw and b'"finish_reason":"stop"' not in raw, f"{how} google: and in a stream ({raw[-200:]})")
 
-    for kind, m in kinds.items():
-        stub.seen.clear()
-        st, raw = gw.req("/v1/chat/completions", {"model": m, "prompt": 'say "hi"\n', "max_tokens": 77, "temperature": 0.5})
-        sent = json.dumps(stub.seen[0][1]) if stub.seen else ""
-        check(st == 200 and "77" in sent and "0.5" in sent and json.dumps('say "hi"\n') in sent, f"{how} {kind}: a bare prompt goes with its settings ({st} {sent})")
     tool = [{"type": "function", "function": {"name": "now"}}, {"type": "function", "function": {"name": "at", "parameters": {"type": "object", "properties": {"x": {"description": "a place"}}}}}]
     ask("anthropic", "tools", tools=tool)
     got = stub.seen[0][1].get("tools")
@@ -6089,7 +6642,7 @@ def run_prices(binary):
 
     def costs(gw):
         doc = strict(gw.req("/v1/costs")[1]) or {}
-        return doc, {r["provider"]: (r["total_input_tokens"], r["total_cost_micro_usd"], r["request_count"]) for r in doc.get("records", [])}
+        return doc, {r["provider"]: (r["total_prompt_tokens"], r["total_cost_micro_usd"], r["total_requests"]) for r in doc.get("records", [])}
     routes = {"groq": one_route("groq", dear.server_address[1], models=[model], api_key="k", catalog="live"),
               "openrouter": one_route("openrouter", cheap.server_address[1], models=[model], api_key="k", catalog="live")}
     for order in (("groq", "openrouter"), ("openrouter", "groq")):
@@ -6316,7 +6869,7 @@ def found_configs(binary, port):
         code, log = starts(binary, folder, good.replace(f':{port}"', f":{port}"))
         check(code == 1 and "line 3 has a value with a quote missing" in log, f"config: a quote is missing: it is refused, with its line ({code})")
         code, log = starts(binary, folder, good + '[auth]\ntokens = ["secret, "other"]\n')
-        check(code == 1 and "a quote missing" in log, f"config: ... in a list of tokens ({code})")
+        check(code == 1 and "a quote or a ] is missing" in log, f"config: ... in a list of tokens ({code})")
         if os.geteuid() != 0:
             code, log = starts(binary, folder, good, mode=0)
             check(code == 1 and "cannot open" in log, f"config: a file that cannot be opened is not one that is not there ({code})")
@@ -6350,7 +6903,7 @@ def found_counts(binary, port, quiet):
     pools = '[[budgets]]\nname = "team \\"a\\" \\\\ caf\u00e9"\ncapacity = 100000\n\n[[budgets]]\nname = "default"\ncapacity = 1000000\n\n'
     warm = '[[warming]]\nmodel = "w"\nprompt = "Say \\"hi\\"\\ntwice"\n\n'
     WordStub.asked.clear()
-    gw = Gateway(binary, quiet + pools + warm + one_route("google", port, models=["gemini-2.5-pro"], api_key="k") + one_route("xai", port, models=["grok-4"], api_key="k")
+    gw = Gateway(binary, quiet + pools + warm + one_route("google", port, models=["gemini-2.5-pro"], api_key="k") + one_route("grok", port, models=["grok-4"], api_key="k")
                  + one_route("anthropic", port, "/none", models=["w-none"], api_key="k") + one_route("vllm", port, models=["w", "llama3"]))
     try:
         for _ in range(100):
@@ -6372,10 +6925,10 @@ def found_counts(binary, port, quiet):
         was = used()
         st, _ = gw.req("/v1/chat/completions", ask)
         c = cost("google")
-        check(st == 502 and used() - was == 2 * 5020 and c["request_count"] == 2 and c["total_cost_micro_usd"] > 0, f"counts: a reply Gemini broke off is paid for, each time ({st}, {used() - was}, {c})")
+        check(st == 502 and used() - was == 2 * 5020 and c["total_requests"] == 2 and c["total_cost_micro_usd"] > 0, f"counts: a reply Gemini broke off is paid for, each time ({st}, {used() - was}, {c})")
         was = used()
         gw.req("/v1/chat/completions", {**ask, "stream": True})
-        check(used() - was == 5020 and cost("google")["request_count"] == 3, f"counts: ... in a stream too ({used() - was})")
+        check(used() - was == 5020 and cost("google")["total_requests"] == 3, f"counts: ... in a stream too ({used() - was})")
         for stream in (False, True):
             was = used()
             gw.req("/v1/chat/completions", {**chat("think"), "model": "grok-4", "stream": stream})
@@ -6384,7 +6937,7 @@ def found_counts(binary, port, quiet):
         name = 'team "a" \\ caf\u00e9'
         listed = [[p.get("name", p.get("pool")) for p in (strict(gw.req("/v1/tokens/pools")[1]) or {}).get("pools", [])]]
         check(name in listed[0], f"pools: a name with a quote is JSON ({listed})")
-        for path in ("/v1/costs", "/v1/health/heartbeat", "/api/tags"):
+        for path in ("/v1/costs", "/v1/health/providers", "/v1/tokens/pools"):
             check(strict(gw.req(path)[1]) is not None, f"pools: ... in {path}")
         for how in (True, False):
             st, _ = gw.raw("/v1/chat/completions", json.dumps({**chat("hi"), "model": "w", "pool": name}, ensure_ascii=how).encode())
@@ -6474,7 +7027,7 @@ def found_wire(binary, port, quiet):
         body = json.dumps({"model": "e", "input": "one"}).encode()
         second = b"GET /v1/costs HTTP/1.1\r\nAuthorization: Bearer mine\r\n\r\n"
         c = socket.create_connection(("127.0.0.1", gw.port), timeout=10)
-        c.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: h\r\nContent-Length: %d\r\n\r\n" % len(body) + body + second)
+        c.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body + second)
         got = b""
         while part := c.recv(65536):
             got += part
@@ -6561,6 +7114,10 @@ if __name__ == "__main__":
     run_gemini(bin_path)
     run_replay(bin_path)
     run_reasons(bin_path)
+    run_statuses(bin_path)
+    run_verbs(bin_path)
+    run_health(bin_path)
+    run_callers(bin_path)
     run_broken(bin_path)
     run_responses(bin_path)
     run_vision(bin_path)
@@ -6579,6 +7136,7 @@ if __name__ == "__main__":
     run_tenants(bin_path)
     run_shared(bin_path)
     run_config(bin_path)
+    run_strict(bin_path)
 
     run_asked(bin_path)
     run_says(bin_path)

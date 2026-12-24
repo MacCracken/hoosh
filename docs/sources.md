@@ -22,6 +22,17 @@ Citations for the specifications and algorithms hoosh implements, by the module 
   - `http/json` and `http/protobuf` are the names of `OTEL_EXPORTER_OTLP_PROTOCOL`, and `application/x-protobuf` the second's content type.
     <https://opentelemetry.io/docs/specs/otel/protocol/exporter/>
 
+## What a provider's refusal is about — `src/lib/provider_err.cyr` (`upstream_code`, `refusal_own`)
+
+- **A wrong key that is a 400.** Asked with a key that is none on 2026-12-23: Google answers 400, "API key not valid. Please pass a valid API
+  key.", and xAI 400, "Incorrect API key provided." OpenAI, Anthropic, Groq, Mistral, DeepSeek and OpenRouter answer 401. Google's error has an
+  `ErrorInfo` with the `reason` `API_KEY_INVALID` beside it.
+  <https://discuss.ai.google.dev/t/subject-newly-created-gemini-api-key-returns-400-api-key-invalid/206655>
+- **An account without credit that is a 400.** Anthropic: `invalid_request_error`, "Your credit balance is too low to access the Anthropic API."
+  <https://github.com/anthropics/claude-code/issues/867>, <https://portkey.ai/error-library/anthropic-400-credit-balance-too-low>
+- **Too long a prompt.** Each provider has its own sentence; `_says_too_long` has the ones hoosh knows, and OpenAI's code
+  `context_length_exceeded` goes before them. xAI's "maximum prompt length" is from memory: no page of xAI's was found that has it.
+
 ## Ids — `src/lib/trace.cyr` (`_trace_mix`, `_trace_id64`)
 
 - **SplitMix64's finalizer**: Guy L. Steele Jr., Doug Lea and Christine H. Flood, "Fast Splittable Pseudorandom Number
@@ -69,6 +80,15 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **Eight bytes at a time**: the zero-byte test `(x - 0x01…01) & ~x & 0x80…80` and its less-than form, from Sean Eron
   Anderson's *Bit Twiddling Hacks* (*Determine if a word has a zero byte*, *… a byte less than n*).
   <https://graphics.stanford.edu/~seander/bithacks.html>
+
+## Prices and shutdowns — `src/lib/pricing.cyr`, `src/lib/metadata.cyr`
+
+Read 2026-12-23, for 3.0.0:
+
+- **Anthropic**, *Pricing*: Claude Opus 5.6 and Sonnet 5.6, with their cache rates. <https://platform.claude.com/docs/en/about-claude/pricing>
+- **Google**, *Pricing* and *Deprecations*: which names a newer model answers, and the rates of Gemini 3.6 to 3.8 Flash from 2027-01-01.
+  <https://aistudio.google.com/docs/pricing>, <https://ai.google.dev/gemini-api/docs/deprecations>
+- **OpenAI**, *Deprecations*: `gpt-4o`, `gpt-4.1` and their minis go on 2027-01-14. <https://developers.openai.com/api/docs/deprecations>
 
 ## Prompt caching — `src/lib/outcome.cyr`, `src/lib/pricing.cyr`, `src/lib/provider.cyr`
 

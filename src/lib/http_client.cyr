@@ -32,6 +32,7 @@ var HTTP_RESP_MOST = 8388608;
 var LOCAL_HTTP_SLOT = 7;
 var LH_RESP = 0;         # the parsed response record, 32 bytes (lib/http.cyr's _http_parse_into), 64 reserved
 const LH_LOST = 32;      # 2.15.5: why the last request had no answer (http_lost)
+const LH_HEAD = 40;      # 3.0.0: the last answer's head, its address and length (http_answer_header_a)
 const LH_WASTE = 64;     # 2.15.5: what this request's attempts took that gave no answer (FWST_*)
 var LH_HDR = 128;        # the request header, LH_HDR_CAP bytes
 const LH_HDR_CAP = 8192; # 2.13.4: 2048 until a key went in it, and a signed token can be longer than that
@@ -192,13 +193,39 @@ fn _answer_whole(buf, total, w) {
 }
 
 # 1 when the head h[0..n) has a line that begins with `name`, given in lower case.
-fn _head_has(h, n, name, nlen) {
-    var i = 0;
+fn _head_has(h, n, name, nlen) { return _head_line(h, n, 0, name, nlen) > 0; }
+
+# Where the value begins of the first line at or after h[from] that begins with `name` ("host:", in lower case), or 0
+# when the head has none.
+fn _head_line(h, n, from, name, nlen) {
+    var i = from;
     while (i + nlen < n) {
-        if (load8(h + i) == 10 && _hdr_ci_eq(h + i + 1, name, nlen) == 1) { return 1; }
+        if (load8(h + i) == 10 && _hdr_ci_eq(h + i + 1, name, nlen) == 1) { return i + 1 + nlen; }
         i = i + 1;
     }
     return 0;
+}
+
+# The value that begins at h[at], without the blanks around it, as a cstr in `a`; "" when there is none.
+fn _head_value_a(a, h, n, at) {
+    if (at <= 0) { return ""; }
+    while (at < n && (load8(h + at) == 32 || load8(h + at) == 9)) { at = at + 1; }
+    var end = at;
+    while (end < n && load8(h + end) != 13 && load8(h + end) != 10) { end = end + 1; }
+    while (end > at && (load8(h + end - 1) == 32 || load8(h + end - 1) == 9)) { end = end - 1; }
+    var v = _mem_keep_a(a, h + at, end - at);
+    if (v == 0) { return ""; }
+    return v;
+}
+
+# The value of a header of this thread's last http answer, `name` in lower case with its colon; "" for none.
+fn http_answer_header_a(a, name) {
+    var scr = _local_http_scratch();
+    if (scr == 0) { return ""; }
+    var h = load64(scr + LH_HEAD);
+    var n = load64(scr + LH_HEAD + 8);
+    if (h == 0) { return ""; }
+    return _head_value_a(a, h, n, _head_line(h, n, 0, name, strlen(name)));
 }
 
 # The chunks that have come, put together where the body begins. 1 at the last one, which has no bytes. A server may
@@ -421,6 +448,7 @@ fn _http_req(route, method, base_url, path, body, body_len, wait_s) {
     sock_set_nodelay(fd, 1);        # 2.15.5: the body goes with the head, not a round trip later (upstream_read_tls)
     var scr = _local_http_scratch();
     if (scr == 0) { sock_close(fd); return 0; }
+    store64(scr + LH_HEAD, 0);
     var hdr = scr + LH_HDR;
     var hlen = _build_req_header(hdr, method, base_url, path, host, route, body_len, LH_HDR_CAP);
     if (hlen < 0) { sock_close(fd); return 0; }
@@ -467,7 +495,13 @@ fn _http_req(route, method, base_url, path, body, body_len, wait_s) {
         total = load64(&aw + AW_END);
     }
     store8(rbuf + total, 0);
-    return _http_parse_into(scr + LH_RESP, rbuf, total);
+    store64(scr + LH_HEAD, rbuf);
+    store64(scr + LH_HEAD + 8, load64(&aw + AW_HEAD));
+    var resp = _http_parse_into(scr + LH_RESP, rbuf, total);
+    if (resp != 0) {
+        if (http_status(resp) > 0) { return resp; }
+    }
+    return _http_lost_set(HTTP_LOST_CUT);                 # 3.0.0: it answered, and not in HTTP
 }
 
 # 1 when the head h[0..n) is in and its status is not one of success. It is the answer then, whatever is missing of its

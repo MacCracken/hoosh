@@ -65,6 +65,7 @@ include "src/lib/route.cyr"
 include "src/lib/cache.cyr"
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"
+include "src/lib/callers.cyr"
 include "src/lib/tentib_local.cyr"
 include "src/lib/events.cyr"
 include "src/lib/hardware.cyr"
@@ -84,6 +85,7 @@ include "src/lib/responses.cyr"
 include "src/lib/retry.cyr"
 include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
+include "src/lib/cfgkeys.cyr"
 include "src/lib/cfgparse.cyr"
 include "src/lib/wq.cyr"
 include "src/lib/batchstate.cyr"
@@ -188,7 +190,7 @@ fn _hammer(m, n, whole) {
     var cut = compact_messages_a(a, m, n, 1, CHARS_PER_TOKEN_X10);
     var kept = prune_tool_pairs_a(a, m, n);
     var np[8];
-    tnt_prompt_a(a, m, n, 0, &np);
+    tnt_prompt_a(a, m, n, &np);
     dlp_scan_level_json(m, n);
     if (is == 0) { return 0; }
     _jsons = _jsons + 1;

@@ -73,6 +73,8 @@ fn TNT_UNCHANGED() { return 1; }
 fn TNT_ERR_READ() { return 0 - 100; }
 # The model's vocabulary is not the byte-identity one (V != 256).
 fn TNT_ERR_VOCAB() { return 0 - 101; }
+# The file does not say what its tokens are (3.0.0): written before tentib 1.4.0, or without tx_pack_set_vocab.
+fn TNT_ERR_UNDECLARED() { return 0 - 102; }
 
 # The fields of a generation record (tnt_gen_begin), in bytes.
 fn TNT_G_WIN() { return 0; }     # the window: up to T token ids (bytes), i64 each
@@ -99,7 +101,6 @@ var _tnt_path_cap = 0;   # the bytes that buffer holds
 var _tnt_size = 0;       # its size in bytes
 var _tnt_rb[2];          # the file buffer, { ptr, cap }, reused by every load (file_read_whole_into)
 var _tnt_digest[4];      # the SHA-256 of the loaded model's file
-var _tnt_declared = 0;   # 1 when the loaded model's file declares the byte vocabulary (tentib >= 1.4.0)
 var _tnt_reused = 0;     # 1 when the last load replaced a model of the same shape (tentib reused its memory)
 var _tnt_gen_seq = 0;    # the last generation id handed out (under _tnt_lock)
 var _tnt_dec_owner = 0;  # the generation whose sequence tentib's decode cache holds; 0 = none (under _tnt_lock)
@@ -113,8 +114,6 @@ fn tnt_ready() { return _tnt_ready; }
 fn tnt_context() { return _tnt_T; }
 # The loaded model's file, or 0. Its buffer is rewritten by the next load of another path.
 fn tnt_path() { return _tnt_path; }
-# 1 when the loaded model's file declares the byte vocabulary; 0 when it declares none (bytes are assumed).
-fn tnt_vocab_declared() { return _tnt_declared; }
 # 1 when the last load replaced a model of the same V, T, C, F, so tentib overwrote its buffers instead of allocating.
 fn tnt_load_reused() { return _tnt_reused; }
 # The tokens decoded each way since the process started: out[0] by one cached step, out[1] by taking the cache over
@@ -168,6 +167,9 @@ fn _tnt_load_held(path) {
     var pr = tx_pack_peek(buf, n, &info);
     if (pr != 0) { return pr; }
     if (load64(&info) != TNT_VOCAB()) { return TNT_ERR_VOCAB(); }
+    # 3.0.0: through 2.15.5 a file that says nothing was taken for bytes. A model of 256 tokens of another kind answered
+    # nonsense, and nobody was told why.
+    if (load64(&info + 32) != pk_vocab_bytes()) { return TNT_ERR_UNDECLARED(); }
     # A reload re-reads every file: when this one holds the model serving, loading it again would only allocate a
     # second copy of the model and stop every reply in progress.
     var dg[32];
@@ -192,8 +194,6 @@ fn _tnt_load_held(path) {
     tx_pack_dims(&dims);
     _tnt_V = load64(&dims); _tnt_T = load64(&dims + 8); _tnt_C = load64(&dims + 16); _tnt_F = load64(&dims + 24);
     _tnt_size = n;
-    _tnt_declared = 0;
-    if (tx_pack_vocab() == pk_vocab_bytes()) { _tnt_declared = 1; }
     _tnt_reused = same;
     _tnt_epoch = _tnt_epoch + 1;
     tx_dec_reset();              # here, not on a reply: sizes the cache for this model if none so large exists yet
@@ -217,6 +217,9 @@ fn tnt_status_text(rc) {
     if (rc == TNT_UNCHANGED()) { return "unchanged (the file holds the model serving)"; }
     if (rc == TNT_ERR_READ()) { return "the file could not be read (missing, unreadable, or larger than 256 MiB)"; }
     if (rc == TNT_ERR_VOCAB()) { return "the model's vocabulary is not the byte one (V must be 256)"; }
+    if (rc == TNT_ERR_UNDECLARED()) {
+        return "the file does not say what its tokens are: write it again with tentib 1.4.0 or later, as bytes";
+    }
     if (rc == pk_err_length()) { return "not a whole tentib model (wrong length)"; }
     if (rc == pk_err_magic()) { return "not a tentib packed model"; }
     if (rc == pk_err_version()) { return "a tentib format version this hoosh does not read"; }
@@ -231,19 +234,13 @@ fn tnt_status_text(rc) {
 
 # ---- prompt ----------------------------------------------------------------------------------------------------
 
-# The prompt a request gives a byte model: every message's text, decoded, joined by "\n"; or `prompt` (a cstr) when
-# there are no messages. In `a`; its length goes to *lenp.
+# The prompt a request gives a byte model: every message's text, decoded, joined by "\n". In `a`; its length goes to
+# *lenp.
 #
 # 2.15.5: a message's text is its content, or that of the content's text parts with a "\n" between two (turn_text). A
 # list of parts, which many clients always send, was left out, so the model went on from an empty prompt; and the
 # first "content" anywhere in a message was taken for its own.
-fn tnt_prompt_a(a, messages_raw, messages_len, prompt, lenp) {
-    if (messages_raw == 0 || messages_len <= 0) {
-        var pl = 0;
-        if (prompt != 0) { pl = strlen(prompt); }
-        store64(lenp, pl);
-        return prompt;
-    }
+fn tnt_prompt_a(a, messages_raw, messages_len, lenp) {
     store64(lenp, 0);
     var sb = sb_room_a(a, messages_len + 1);
     var t[TURN_SIZE];
@@ -556,16 +553,16 @@ fn tnt_utf8_finish(u, sb) {
 # finish(40) and no cached tokens (48, 56, 64), in the request arena. 0 when no model is loaded or it was reloaded
 # mid-reply (retryable: the retry serves the new model); provider_err holds why. 0 too when the client has left, which
 # is looked at each CW_LOOK_MS (2.15.5): a reply went on to its last token for nobody, and held a worker.
-fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
+fn tnt_forward(route, model, messages_raw, messages_len, gen) {
     var t0 = clock_now_ns();
     var a = req_arena();
     provider_err_reset();
     var plenb[8];
-    var pb = tnt_prompt_a(a, messages_raw, messages_len, prompt, &plenb);
+    var pb = tnt_prompt_a(a, messages_raw, messages_len, &plenb);
     var plen = load64(&plenb);
     var g = tnt_gen_begin(a, pb, plen);
     if (g == 0) {
-        provider_err_set(503, "tentib: no model is loaded", 26);
+        provider_err_lost(503, "tentib: no model is loaded");
         return FWD_PERMANENT;
     }
     tnt_gen_sampling(a, g, gen);
@@ -582,7 +579,7 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
         }
         var b = tnt_gen_step(g);
         if (b < 0) {
-            provider_err_set(503, "tentib: the model was reloaded during the reply", 47);
+            provider_err_lost(503, "tentib: the model was reloaded during the reply");
             return 0;
         }
         if (b == 0) { finish = FIN_STOP; break; }
@@ -621,7 +618,7 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
 fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     var a = req_arena();
     var plenb[8];
-    var pb = tnt_prompt_a(a, messages_raw, messages_len, 0, &plenb);
+    var pb = tnt_prompt_a(a, messages_raw, messages_len, &plenb);
     var plen = load64(&plenb);
     var g = tnt_gen_begin(a, pb, plen);
     if (g == 0) { return 0; }
@@ -636,7 +633,7 @@ fn tnt_stream(cfd, model, messages_raw, messages_len, gen, oc) {
     while (n < maxn) {
         var b = tnt_gen_step(g);
         if (b < 0) {
-            _sse_error_chunk(cfd, model, oc, 503, "tentib: the model was reloaded during the reply");
+            _sse_error_chunk(cfd, model, oc, 503, "upstream_error", "tentib: the model was reloaded during the reply");
             finish = FIN_ERROR;                 # 2.14.2: "length" through 2.14.1, in a chunk after the error's
             break;
         }

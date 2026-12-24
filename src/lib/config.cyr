@@ -3,8 +3,15 @@
 #           self-contained helpers since 2.9.18)
 # Reads every section hoosh.cyml describes: load_config, in the order it takes them, and config_reload, which a running
 # gateway takes them again with.
+#
+# 3.0.0: a config is its file and nothing else. What the file does not say is as at a start without it, on a reload too:
+# through 2.x a section that was taken out kept its last word until a restart. Two exceptions, both in the log: [auth]
+# stays in force, so that no reload opens a gateway by a section's absence, and what only a start reads
+# (_config_start_only).
 
 var _route_strategy = 0;   # STRAT_PRIORITY
+var _auth_none_said = 0;   # 1 when the config has `tokens = []`: whoever wrote it lets everybody in (cmd_serve)
+var _log_level_start = 0;  # the level without [logging]: HOOSH_LOG's, or sakshi's own (main.cyr)
 
 # One [[models]] block -> a CATSRC_CONFIG catalog entry, or 0 (refused, with a warning). Keys:
 #   id = "claude-opus-5-5"          required; the id a client sends
@@ -21,10 +28,7 @@ var _route_strategy = 0;   # STRAT_PRIORITY
 #   listed = false                  known for lookups, not offered by /v1/models/catalog
 fn _config_model(mp) {
     var mid = bayan_toml_get_by_cstr(mp, "id");
-    if (mid == 0) {
-        hlog_warn("config: a [[models]] block has no id — ignored");
-        return 0;
-    }
+    if (mid == 0) { return 0; }
     var idc = to_cstr(mid);
     if (catalog_id_ok(idc) == 0) {
         hlog_warn("config: a [[models]] id holds a space, quote, backslash or non-printable byte — ignored");
@@ -41,8 +45,6 @@ fn _config_model(mp) {
             store64(e + CAT_E_OUT_PRICE, opv);
             var cp = bayan_toml_get_by_cstr(mp, "cached_input_per_mtok");      # 2.13.0: optional
             if (cp != 0) { store64(e + CAT_E_CR_PRICE, catalog_usd_per_mtok_scaled(to_cstr(cp))); }
-        } else {
-            hlog_warn("config: a [[models]] price is not a plain decimal (USD per million tokens): unpriced");
         }
     } elif (ip != 0 || op != 0) {
         hlog_warn("config: a [[models]] block sets only one of input_per_mtok / output_per_mtok: unpriced");
@@ -73,7 +75,6 @@ fn _config_model(mp) {
         if (str_eq_cstr(ki, "chat") == 1) { store64(e + CAT_E_KIND, CAT_KIND_CHAT); }
         elif (str_eq_cstr(ki, "embedding") == 1) { store64(e + CAT_E_KIND, CAT_KIND_EMBEDDING); }
         elif (str_eq_cstr(ki, "other") == 1) { store64(e + CAT_E_KIND, CAT_KIND_OTHER); }
-        else { hlog_warn("config: a [[models]] kind is not chat, embedding or other: ignored"); }
     }
     var re = bayan_toml_get_by_cstr(mp, "reasoning");
     if (re != 0) {
@@ -99,9 +100,86 @@ fn _config_models(msecs) {
     return 0;
 }
 
+# The value of `key` in the first section called `name`, as a Str, or 0 when there is none.
+fn _config_get(sections, name, key) {
+    var secs = bayan_toml_get_sections_by_cstr(sections, name);
+    if (vec_len(secs) == 0) { return 0; }
+    return bayan_toml_get_by_cstr(toml_section_pairs(vec_get(secs, 0)), key);
+}
+# The same as a whole number, or as 1 for true and 0 for false; `other` when the file does not say.
+fn _config_get_int(sections, name, key, other) {
+    var v = _config_get(sections, name, key);
+    if (v == 0) { return other; }
+    return _config_int(v);
+}
+fn _config_get_bool(sections, name, key, other) {
+    var v = _config_get(sections, name, key);
+    if (v == 0) { return other; }
+    return str_eq_cstr(v, "true");
+}
+
+# What only a start reads. A reload cannot move the listener, make threads, or open another file for what is kept, and
+# it says so when the file has another value for one of them than what runs: the start's, or what it is without one.
+const CFG_START_KEYS = 7;
+fn _config_start_key(i) {
+    if (i == 0) { return "server bind"; }
+    if (i == 1) { return "server port"; }
+    if (i == 2) { return "server workers"; }
+    if (i == 3) { return "storage path"; }
+    if (i == 4) { return "audit enabled"; }
+    if (i == 5) { return "audit max_entries"; }
+    return "audit signing_key";
+}
+fn _config_start_else(i) {
+    if (i == 0) { return "127.0.0.1"; }
+    if (i == 1) { return "8088"; }
+    if (i == 2) { return "16"; }
+    if (i == 4) { return "false"; }
+    if (i == 5) { return "10000"; }
+    return "";
+}
+var _config_started = 0;       # their values at the start, CFG_START_KEYS Strs
+fn _config_start_only(sections, starting) {
+    var now = alloc(CFG_START_KEYS * 8);
+    var i = 0;
+    while (i < CFG_START_KEYS) {
+        var both = _config_start_key(i);
+        var n = _toml_word_len(both);
+        var name = str_new(both, n);
+        var v = 0;
+        if (sections != 0) { v = _config_get(sections, to_cstr(name), both + n + 1); }
+        if (v == 0) { v = str_from(_config_start_else(i)); }
+        store64(now + i * 8, v);
+        if (starting == 0 && _config_started != 0) {
+            if (str_eq(load64(_config_started + i * 8), v) == 0) {
+                var sb = _ck_at(str_from(both + n + 1), name, 0);
+                str_builder_add_cstr(sb, "is read when the gateway starts: restart it to change that");
+                hlog_warn(to_cstr(str_builder_build(sb)));
+            }
+        }
+        i = i + 1;
+    }
+    if (starting == 1) { _config_started = now; }
+    return 0;
+}
+fn _toml_word_len(s) {
+    var n = 0;
+    while (load8(s + n) != 0 && load8(s + n) != 32) { n = n + 1; }
+    return n;
+}
+
+# The one route of a gateway whose config has no [[providers]]: Ollama, where it listens by default.
+fn _config_default_router() {
+    var routes = alloc(8);
+    store64(routes, route_new(PROV_OLLAMA, 1, provider_default_url(PROV_OLLAMA)));
+    _met_providers = 1;
+    return router_new(routes, 1, _route_strategy);
+}
+
 # Put the file at `path` in force. Returns 1, or 0 when it cannot be read or is refused, and the log says why: then
 # nothing of it is in force (2.15.5, cfgparse.cyr _config_check). Everything below only stores: what could refuse a file
-# belongs in _config_check. On a reload, under _chat_lock (config_reload).
+# belongs in _config_check. On a reload, under _chat_lock (config_reload). A start without a file is main.cyr's to tell
+# (_config_start_only), or the first file that a reload finds would be taken for the one it began with.
 fn load_config(path) {
     var sections = _config_read(path);
     if (sections == 0) { return 0; }
@@ -111,67 +189,44 @@ fn load_config(path) {
     }
     var seen[CFG_SEEN_SIZE];
     if (_config_check(sections, &seen) == 0) { return 0; }
+    var starting = _listen_fd < 0;
+    _config_start_only(sections, starting);
 
-    # Parse [[server]] section
-    var srv_secs = bayan_toml_get_sections_by_cstr(sections, "server");
-    if (vec_len(srv_secs) > 0) {
-        var srv = toml_section_pairs(vec_get(srv_secs, 0));
-        # bind and port apply at startup only: a reload cannot move the listener. 2.9.13: a reload used to rewrite
-        # them anyway, which aimed SIGTERM's wake-up connection at the wrong port (see main.cyr _listen_fd).
-        var port_str = bayan_toml_get_by_cstr(srv, "port");
-        if (port_str != 0 && _listen_fd < 0) { _http_port = _config_int(port_str); }
-        var strat_str = bayan_toml_get_by_cstr(srv, "strategy");
-        if (strat_str != 0) { _route_strategy = strategy_from_str(to_cstr(strat_str)); }
-        # Listen address. Was parsed by NO ONE before 2.5.1 — hoosh.cyml shipped
-        # `bind = "127.0.0.1"` while main.cyr bound INADDR_ANY, so the gateway
-        # listened on every interface regardless of what the config claimed.
-        # "0.0.0.0" packs to 0 (INADDR_ANY); host_addr also accepts a hostname.
-        var bind_str = bayan_toml_get_by_cstr(srv, "bind");
-        if (bind_str != 0 && _listen_fd < 0) { _http_bind = host_addr(to_cstr(bind_str)); }
-        # 2.5.5: background health-probe cadence. 0 disables probing, which
-        # leaves every route optimistically healthy (pre-2.5.5 behavior).
-        var hci_str = bayan_toml_get_by_cstr(srv, "health_check_interval_secs");
-        if (hci_str != 0) { health_configure(_config_int(hci_str)); }
-        # 2.13.2: the largest request body, in bytes (http_server.cyr). A reload changes it.
-        var mbb_str = bayan_toml_get_by_cstr(srv, "max_body_bytes");
-        if (mbb_str != 0) {
-            var mbb = _config_int(mbb_str);
-            if (request_body_limit_set(mbb) != mbb) {
-                hlog_warn("config: [server] max_body_bytes is held to between 65536 and 67108864");
-            }
-        }
-        # 2.13.3: how many threads serve requests (wq.cyr). They are made once, at startup, so a reload that has
-        # another number says that it changes nothing.
-        var wk_str = bayan_toml_get_by_cstr(srv, "workers");
-        if (wk_str != 0) {
-            var wk = _config_int(wk_str);
-            if (_listen_fd < 0) {
-                WORKER_COUNT = workers_held(wk);
-                if (WORKER_COUNT != wk) { hlog_warn("config: [server] workers is held to between 1 and 64"); }
-            } elif (workers_held(wk) != WORKER_COUNT) {
-                hlog_warn("config: [server] workers is read when the gateway starts: restart it to change them");
-            }
-        }
+    # [server]. bind, port and workers at the start alone. 2.9.13: a reload used to rewrite the first two, which aimed
+    # SIGTERM's wake-up connection at the wrong port (see main.cyr _listen_fd).
+    if (starting == 1) {
+        _http_port = _config_get_int(sections, "server", "port", _http_port);
+        # "0.0.0.0" packs to 0 (INADDR_ANY); a name is looked up. main.cyr has asked whether it is one (bind_addr).
+        var bind_str = _config_get(sections, "server", "bind");
+        if (bind_str != 0) { _http_bind = bind_addr(to_cstr(bind_str)); }
+        # 2.13.3: how many threads serve requests (wq.cyr).
+        var wk = _config_get_int(sections, "server", "workers", WORKER_COUNT);
+        WORKER_COUNT = workers_held(wk);
+        if (WORKER_COUNT != wk) { hlog_warn("config: [server] workers is held to between 1 and 64"); }
     }
+    _route_strategy = STRAT_PRIORITY;
+    var strat_str = _config_get(sections, "server", "strategy");
+    if (strat_str != 0) { _route_strategy = strategy_from_str(to_cstr(strat_str)); }
+    # 2.5.5: background health-probe cadence. 0 disables probing, which leaves every route optimistically healthy.
+    health_configure(_config_get_int(sections, "server", "health_check_interval_secs", HEALTH_INTERVAL_S));
+    # 2.13.2: the largest request body, in bytes (http_server.cyr).
+    var mbb = _config_get_int(sections, "server", "max_body_bytes", REQUEST_BODY_USUAL);
+    if (request_body_limit_set(mbb) != mbb) {
+        hlog_warn("config: [server] max_body_bytes is held to between 65536 and 67108864");
+    }
+    # 3.0.0: the web pages that may use the gateway (callers.cyr), by one store: a request sees the old names or the
+    # new.
+    atomic_store(&_cors_origins, load64(&seen + CFG_ORIGINS));
 
-    # Parse [storage] section — opt-in patra persistence (path only)
-    var stor_secs = bayan_toml_get_sections_by_cstr(sections, "storage");
-    if (vec_len(stor_secs) > 0) {
-        var sp = toml_section_pairs(vec_get(stor_secs, 0));
-        var path_str = bayan_toml_get_by_cstr(sp, "path");
-        if (path_str != 0) { _storage_path = to_cstr(path_str); }
-    }
+    # [storage] — opt-in patra persistence, opened once.
+    var path_str = _config_get(sections, "storage", "path");
+    if (path_str != 0 && starting == 1) { _storage_path = to_cstr(path_str); }
 
-    # Parse [logging] section — sets the sakshi operational log level
-    var log_secs = bayan_toml_get_sections_by_cstr(sections, "logging");
-    if (vec_len(log_secs) > 0) {
-        var lp = toml_section_pairs(vec_get(log_secs, 0));
-        var lvl_str = bayan_toml_get_by_cstr(lp, "level");
-        if (lvl_str != 0) {
-            var lvl = hlog_level_from_str(to_cstr(lvl_str));
-            if (lvl >= 0) { sakshi_set_level(lvl); }
-        }
-    }
+    # [logging] — the sakshi operational log level.
+    var lvl = _log_level_start;
+    var lvl_str = _config_get(sections, "logging", "level");
+    if (lvl_str != 0) { lvl = hlog_level_from_str(to_cstr(lvl_str)); }
+    sakshi_set_level(lvl);
 
     # Parse [telemetry] section — OpenTelemetry OTLP/HTTP export (off by
     # default; enabled when otlp_endpoint is set).
@@ -196,25 +251,14 @@ fn load_config(path) {
     _otlp_service = service;
     _otlp_endpoint = to;
 
-    # Parse [dlp] section — Data Loss Prevention scanner (off by default).
-    # 2.15.3: put in force with the patterns below, all at once (dlp.cyr). A config without the section leaves both as
-    # they are.
-    var dlp_secs = bayan_toml_get_sections_by_cstr(sections, "dlp");
-    var den = dlp_is_enabled();
-    var dlvl = dlp_default_level();
-    if (vec_len(dlp_secs) > 0) {
-        var dp = toml_section_pairs(vec_get(dlp_secs, 0));
-        var den_str = bayan_toml_get_by_cstr(dp, "enabled");
-        var dlvl_str = bayan_toml_get_by_cstr(dp, "default_level");
-        den = 0;
-        if (den_str != 0) {
-            if (str_eq_cstr(den_str, "true") == 1) { den = 1; }
-        }
-        dlvl = CLASS_PUBLIC;
-        if (dlvl_str != 0) {
-            var parsed = dlp_class_from_str(to_cstr(dlvl_str));
-            if (parsed >= 0) { dlvl = parsed; }
-        }
+    # [dlp] — Data Loss Prevention scanner (off by default).
+    # 2.15.3: put in force with the patterns below, all at once (dlp.cyr).
+    var den = _config_get_bool(sections, "dlp", "enabled", 0);
+    var dlvl = CLASS_PUBLIC;
+    var dlvl_str = _config_get(sections, "dlp", "default_level");
+    if (dlvl_str != 0) { dlvl = dlp_class_from_str(to_cstr(dlvl_str)); }
+    if (dlp_is_enabled() == 1 && den == 0) {
+        hlog_warn("SECURITY: the config has no [dlp] that is enabled any more: nothing is scanned from now on");
     }
 
     # Parse [[dlp_pattern]] sections (2.5.10) — caller-supplied patterns beyond
@@ -241,85 +285,43 @@ fn load_config(path) {
     }
     dlp_configure(den, dlvl, dpats);
 
-    # Parse [semantic_cache] section — embedding-similarity cache (off by default).
-    var sem_secs = bayan_toml_get_sections_by_cstr(sections, "semantic_cache");
-    if (vec_len(sem_secs) > 0) {
-        var sp = toml_section_pairs(vec_get(sem_secs, 0));
-        var sen_str = bayan_toml_get_by_cstr(sp, "enabled");
-        var sen = 0;
-        if (sen_str != 0) {
-            if (str_eq_cstr(sen_str, "true") == 1) { sen = 1; }
-        }
-        var sthr = 850;
-        var sthr_str = bayan_toml_get_by_cstr(sp, "threshold");
-        if (sthr_str != 0) {
-            var ts = to_cstr(sthr_str);
-            var tval, tend = _sem_parse_num(ts, 0, strlen(ts));
-            sthr = tval / 10;
-        }
-        var smodel = 0;
-        var smodel_str = bayan_toml_get_by_cstr(sp, "embedding_model");
-        if (smodel_str != 0) { smodel = to_cstr(smodel_str); }
-        var smax = 0;
-        var smax_str = bayan_toml_get_by_cstr(sp, "max_search");
-        if (smax_str != 0) { smax = _config_int(smax_str); }
-        semantic_configure(sen, sthr, smodel, smax);
+    # [semantic_cache] — embedding-similarity cache (off by default).
+    var sthr = 850;
+    var sthr_str = _config_get(sections, "semantic_cache", "threshold");
+    if (sthr_str != 0) {
+        var ts = to_cstr(sthr_str);
+        var tval, tend = _sem_parse_num(ts, 0, strlen(ts));
+        sthr = tval / 10;
     }
+    var smodel = 0;
+    var smodel_str = _config_get(sections, "semantic_cache", "embedding_model");
+    if (smodel_str != 0) { smodel = to_cstr(smodel_str); }
+    semantic_configure(_config_get_bool(sections, "semantic_cache", "enabled", 0), sthr, smodel,
+      _config_get_int(sections, "semantic_cache", "max_search", 0));
 
-    # Parse [compression] section — prompt whitespace compression (off by default).
-    var comp_secs = bayan_toml_get_sections_by_cstr(sections, "compression");
-    if (vec_len(comp_secs) > 0) {
-        var cmp = toml_section_pairs(vec_get(comp_secs, 0));
-        var cmp_en_str = bayan_toml_get_by_cstr(cmp, "enabled");
-        var cmp_en = 0;
-        if (cmp_en_str != 0) {
-            if (str_eq_cstr(cmp_en_str, "true") == 1) { cmp_en = 1; }
-        }
-        compression_configure(cmp_en);
-    }
+    # [compression] — prompt whitespace compression (off by default).
+    compression_configure(_config_get_bool(sections, "compression", "enabled", 0));
 
-    # Parse [[warming]] sections — cache warming prompts (model + prompt).
+    # [[warming]] — prompts to answer into the cache at the start (warming_run), so a reload has no use for them.
     var warm_secs = bayan_toml_get_sections_by_cstr(sections, "warming");
     var wi = 0;
-    while (wi < vec_len(warm_secs)) {
+    while (starting == 1 && wi < vec_len(warm_secs)) {
         var wp = toml_section_pairs(vec_get(warm_secs, wi));
-        var wmodel = bayan_toml_get_by_cstr(wp, "model");
-        var wprompt = bayan_toml_get_by_cstr(wp, "prompt");
-        if (wmodel != 0 && wprompt != 0) {
-            warming_add(to_cstr(wmodel), to_cstr(wprompt));
-        }
+        warming_add(to_cstr(bayan_toml_get_by_cstr(wp, "model")), to_cstr(bayan_toml_get_by_cstr(wp, "prompt")));
         wi = wi + 1;
     }
 
-    # Parse [[cache]] section
-    var cache_secs = bayan_toml_get_sections_by_cstr(sections, "cache");
-    if (vec_len(cache_secs) > 0) {
-        var cache_p = toml_section_pairs(vec_get(cache_secs, 0));
-        var max_str = bayan_toml_get_by_cstr(cache_p, "max_entries");
-        var enabled_str = bayan_toml_get_by_cstr(cache_p, "enabled");
-        var max_e = 10000;
-        var enabled = 1;
-        if (max_str != 0) { max_e = _config_int(max_str); }
-        if (enabled_str != 0) {
-            if (str_eq_cstr(enabled_str, "false") == 1) { enabled = 0; }
-        }
-        # 2.5.4: ttl_secs is finally READ. hoosh.cyml has shipped `ttl_secs =
-        # 300` since the port while nothing parsed it, so cached responses never
-        # expired. 0 (or a negative) disables expiry explicitly.
-        var ttl_secs = 300;
-        var ttl_str = bayan_toml_get_by_cstr(cache_p, "ttl_secs");
-        if (ttl_str != 0) { ttl_secs = _config_int(ttl_str); }
-        # 2.15.1: a reload whose file has this section empties the cache there is; through 2.15.0 it made another and
-        # left the old one's memory.
-        if (_cache == 0) { _cache = cache_new(max_e, enabled, ttl_secs); }
-        else { cache_reconfigure(_cache, max_e, enabled, ttl_secs); }
-    }
+    # [cache]. 2.5.4: ttl_secs is finally READ: hoosh.cyml had shipped `ttl_secs = 300` since the port while nothing
+    # parsed it. 0 disables expiry.
+    # 2.15.1: a reload empties the cache there is; through 2.15.0 it made another and left the old one's memory. 3.0.0:
+    # each reload does, whether the file has the section or not.
+    cache_reconfigure(_cache, _config_get_int(sections, "cache", "max_entries", 10000),
+      _config_get_bool(sections, "cache", "enabled", 1), _config_get_int(sections, "cache", "ttl_secs", 300));
 
     # Parse [[providers]] sections
     var prov_secs = bayan_toml_get_sections_by_cstr(sections, "providers");
     var route_count = vec_len(prov_secs);
     var tentib_loaded = 0;      # 2.11.0: tentib holds one model per process: the first route whose model loads serves
-    var old_rpm = 0;            # 2.15.5: whether a block has rate_limit_rpm
     if (route_count > 0) {
         var routes = alloc(route_count * 8);
         var ri = 0;
@@ -328,13 +330,6 @@ fn load_config(path) {
             var ppri_str = bayan_toml_get_by_cstr(pp, "priority");
 
             var ptype = _config_provider_type(pp);
-            if (ptype < 0) {                # 2.15.5: it was, and is, a route all the same; now the log says so
-                var usb = str_builder_new();
-                str_builder_add_cstr(usb, "config: no provider type is named \"");
-                str_builder_add(usb, bayan_toml_get_by_cstr(pp, "type"));
-                str_builder_add_cstr(usb, "\": its route is an OpenAI-compatible one, called unknown");
-                hlog_warn(to_cstr(str_builder_build(usb)));
-            }
             var purl = _config_provider_url(pp, ptype);
             var ppri = 1;
             if (ppri_str != 0) { ppri = _config_int(ppri_str); }
@@ -366,12 +361,9 @@ fn load_config(path) {
                 }
             }
 
-            # Parse rate limit (RPM): cfgparse.cyr's _config_rate_limit_str (2.9.18).
-            var rpm_str = _config_rate_limit_str(pp);
-            if (bayan_toml_get_by_cstr(pp, "rate_limit_rpm") != 0) { old_rpm = 1; }
-            if (rpm_str != 0) {
-                route_set_rate_limit(route, _config_int(rpm_str));
-            }
+            # Requests a minute.
+            var rpm_str = bayan_toml_get_by_cstr(pp, "rate_limit");
+            if (rpm_str != 0) { route_set_rate_limit(route, _config_int(rpm_str)); }
 
             store64(route + ROUTE_TLS_POLICY, load64(load64(&seen + CFG_POLICIES) + ri * 8));
 
@@ -386,8 +378,7 @@ fn load_config(path) {
             var pcat_str = bayan_toml_get_by_cstr(pp, "catalog");
             if (pcat_str != 0) {
                 if (str_eq_cstr(pcat_str, "static") == 1) { route_set_catalog_live(route, 0); }
-                elif (str_eq_cstr(pcat_str, "live") == 1) { route_set_catalog_live(route, 1); }
-                else { hlog_warn("config: [[providers]] catalog must be \"live\" or \"static\" (default kept)"); }
+                else { route_set_catalog_live(route, 1); }
             }
 
             # 2.14.1: responses = true (a server with OpenAI's Responses API) | false (one without).
@@ -402,10 +393,10 @@ fn load_config(path) {
                 var mf_str = bayan_toml_get_by_cstr(pp, "model_file");
                 if (mf_str == 0) {
                     hlog_error("config: a tentib provider needs model_file; route disabled");
-                    route_set_enabled(route, 0);
+                    route_load_failed(route);
                 } elif (tentib_loaded == 1) {
                     hlog_error("config: only one tentib provider can be served per process; route disabled");
-                    route_set_enabled(route, 0);
+                    route_load_failed(route);
                 } else {
                     var mf = to_cstr(mf_str);
                     store64(route + ROUTE_BASE_URL, mf);
@@ -413,9 +404,8 @@ fn load_config(path) {
                     if (trc == 0) {
                         tentib_loaded = 1;
                         # A model of a new shape keeps its memory for the life of the process; one of the shape
-                        # serving reuses that model's (ADR 014). Say which, how much, and whether the file declares
-                        # the byte vocabulary or it is assumed. Two lines: the logger cuts a line at 256 bytes, and
-                        # the path's length is the operator's.
+                        # serving reuses that model's (ADR 014). Say which, and how much. Two lines: the logger cuts
+                        # a line at 256 bytes, and the path's length is the operator's.
                         var lsb = str_builder_new();
                         str_builder_add_cstr(lsb, "config: tentib model loaded: ");
                         str_builder_add_cstr(lsb, mf);
@@ -423,11 +413,7 @@ fn load_config(path) {
                         var msb = str_builder_new();
                         str_builder_add_cstr(msb, "config: tentib model: context ");
                         str_builder_add_int(msb, tnt_context());
-                        if (tnt_vocab_declared() == 1) {
-                            str_builder_add_cstr(msb, " tokens, byte vocabulary declared, ");
-                        } else {
-                            str_builder_add_cstr(msb, " tokens, byte vocabulary assumed, ");
-                        }
+                        str_builder_add_cstr(msb, " tokens, ");
                         str_builder_add_int(msb, tnt_model_bytes());
                         if (tnt_load_reused() == 1) {
                             str_builder_add_cstr(msb, " bytes of model memory (the replaced model's, reused)");
@@ -446,7 +432,7 @@ fn load_config(path) {
                         str_builder_add_cstr(esb, tnt_status_text(trc));
                         str_builder_add_cstr(esb, "; route disabled");
                         hlog_error(to_cstr(str_builder_build(esb)));
-                        route_set_enabled(route, 0);
+                        route_load_failed(route);
                     }
                 }
             }
@@ -466,7 +452,7 @@ fn load_config(path) {
                         hlog_info(to_cstr(str_builder_build(ssb)));
                     } else {
                         hlog_error("config: svara speech could not be loaded (memory); route disabled");
-                        route_set_enabled(route, 0);
+                        route_load_failed(route);
                     }
                 }
             }
@@ -489,172 +475,107 @@ fn load_config(path) {
         }
         _router = router_new(routes, route_count, _route_strategy);
         _met_providers = route_count;
-    }
-    if (old_rpm == 1) {
-        hlog_warn("config: [[providers]] rate_limit_rpm is rust-old's name and goes in 3.0.0; write rate_limit");
-    }
+    } else { _router = _config_default_router(); }
 
-    # Parse [catalog] (2.8.0) — how often the live model catalog asks the providers again. 0 = only at startup,
-    # on a reload and on POST /v1/models/refresh.
-    var cats_secs = bayan_toml_get_sections_by_cstr(sections, "catalog");
-    if (vec_len(cats_secs) > 0) {
-        var catp = toml_section_pairs(vec_get(cats_secs, 0));
-        var crs_str = bayan_toml_get_by_cstr(catp, "refresh_secs");
-        if (crs_str != 0) { catalog_configure(_config_int(crs_str)); }
-    }
+    # [catalog] (2.8.0) — how often the live model catalog asks the providers again. 0 = only at startup, on a reload
+    # and on POST /v1/models/refresh.
+    catalog_configure(_config_get_int(sections, "catalog", "refresh_secs", CAT_REFRESH_S));
 
     # Parse [[models]] (2.8.0) — the operator's own word on a model: its price, context window and tier, and
     # whether the catalog offers it. Replaced whole on every load, so a block deleted before a reload is gone.
     _config_models(bayan_toml_get_sections_by_cstr(sections, "models"));
 
-    # Parse [[budgets]] sections
+    # [[budgets]] — the token pools, whole: one whose block is gone is gone (3.0.0), and one that stays keeps what
+    # it has used. A request under way that holds tokens of a pool that goes gives them back to it, and nobody else
+    # sees it.
+    var pools = budget_new();
     var bud_secs = bayan_toml_get_sections_by_cstr(sections, "budgets");
     var bi = 0;
     while (bi < vec_len(bud_secs)) {
         var bp = toml_section_pairs(vec_get(bud_secs, bi));
-        var bname = bayan_toml_get_by_cstr(bp, "name");
-        var bcap_str = bayan_toml_get_by_cstr(bp, "capacity");
-        if (bname != 0) {
-            if (bcap_str != 0) {
-                budget_set_pool(_budget, to_cstr(bname), _config_int(bcap_str));
-            }
-        }
+        budget_set_pool(pools, _budget, to_cstr(bayan_toml_get_by_cstr(bp, "name")),
+          _config_int(bayan_toml_get_by_cstr(bp, "capacity")));
         bi = bi + 1;
     }
+    _budget = pools;
 
-    # Parse [[retry]] section
-    var retry_secs = bayan_toml_get_sections_by_cstr(sections, "retry");
-    if (vec_len(retry_secs) > 0) {
-        var rp = toml_section_pairs(vec_get(retry_secs, 0));
-        var mr_str = bayan_toml_get_by_cstr(rp, "max_retries");
-        var bd_str = bayan_toml_get_by_cstr(rp, "base_delay_ms");
-        var md_str = bayan_toml_get_by_cstr(rp, "max_delay_ms");
-        var mr = 3;
-        var bd = 500;
-        var md = 30000;
-        if (mr_str != 0) { mr = _config_int(mr_str); }
-        if (mr < 0) {           # 2.15.5: not even a first try was made, so every request was a 502
-            hlog_warn("config: [retry] max_retries is below 0, and is taken as 0");
-            mr = 0;
-        }
-        if (bd_str != 0) { bd = _config_int(bd_str); }
-        if (md_str != 0) { md = _config_int(md_str); }
-        # 2.5.7: jitter_factor, written as a fraction ("0.5") and carried x100.
-        var jf = 50;
-        var jf_str = bayan_toml_get_by_cstr(rp, "jitter_factor");
-        if (jf_str != 0) {
-            var js = to_cstr(jf_str);
-            var jval, jend = _sem_parse_num(js, 0, strlen(js));
-            jf = jval / 100;
-            if (jf < 0) { jf = 0; }
-        }
-        _retry_cfg = retry_config_new_x(mr, bd, md, jf);
+    # [retry]. 2.5.7: jitter_factor, written as a fraction ("0.5") and carried x100.
+    var jf = 50;
+    var jf_str = _config_get(sections, "retry", "jitter_factor");
+    if (jf_str != 0) {
+        var js = to_cstr(jf_str);
+        var jval, jend = _sem_parse_num(js, 0, strlen(js));
+        jf = jval / 100;
     }
+    _retry_cfg = retry_config_new_x(_config_get_int(sections, "retry", "max_retries", 3),
+      _config_get_int(sections, "retry", "base_delay_ms", 500),
+      _config_get_int(sections, "retry", "max_delay_ms", 30000), jf);
 
-    # Parse [hardware] section (2.5.7). Detection has already run by the time
-    # config is parsed on the reload path, so disabled_backends takes effect at
-    # the next hw_init/hw_refresh.
-    var hw_secs = bayan_toml_get_sections_by_cstr(sections, "hardware");
-    # 2.9.2: data_dir — where ai-hwaccel finds data/cloud_pricing.json and
-    # data/models.json. Applied on every load, so an absent key (or a removed one,
-    # on reload) means $AI_HWACCEL_DATA_DIR, then the working directory.
+    # [hardware] (2.5.7). Detection has already run when a reload comes, and config_reload runs it again when
+    # disabled_backends has changed.
+    # 2.9.2: data_dir — where ai-hwaccel finds data/cloud_pricing.json and data/models.json. Without it
+    # $AI_HWACCEL_DATA_DIR, then the working directory.
     var hw_data_dir = 0;
-    if (vec_len(hw_secs) > 0) {
-        var hdp = toml_section_pairs(vec_get(hw_secs, 0));
-        var dd_str = bayan_toml_get_by_cstr(hdp, "data_dir");
-        if (dd_str != 0) {
-            if (str_len(dd_str) > 0) { hw_data_dir = to_cstr(dd_str); }
-        }
+    var dd_str = _config_get(sections, "hardware", "data_dir");
+    if (dd_str != 0) {
+        if (str_len(dd_str) > 0) { hw_data_dir = to_cstr(dd_str); }
     }
     hardware_configure_data_dir(hw_data_dir);
+    hardware_configure(_config_get_int(sections, "hardware", "vram_reserve_bytes", 0),
+      _config_get_int(sections, "hardware", "refresh_interval_secs", 0),
+      _config_get_int(sections, "hardware", "cache_ttl_secs", 300));
+    var dbs = alloc(MAX_DISABLED_BACKENDS * 8);
+    var dbn = 0;
+    var hw_secs = bayan_toml_get_sections_by_cstr(sections, "hardware");
     if (vec_len(hw_secs) > 0) {
         var hp = toml_section_pairs(vec_get(hw_secs, 0));
-        var vr = 0 - 1;
-        var vr_str = bayan_toml_get_by_cstr(hp, "vram_reserve_bytes");
-        if (vr_str != 0) { vr = _config_int(vr_str); }
-        var ri = 0 - 1;
-        var ri_str = bayan_toml_get_by_cstr(hp, "refresh_interval_secs");
-        if (ri_str != 0) { ri = _config_int(ri_str); }
-        var ct = 0 - 1;
-        var ct_str = bayan_toml_get_by_cstr(hp, "cache_ttl_secs");
-        if (ct_str != 0) { ct = _config_int(ct_str); }
-        hardware_configure(vr, ri, ct);
-        var db_str = bayan_toml_get_by_cstr(hp, "disabled_backends");
-        if (db_str != 0) {
-            var dbs = alloc(MAX_DISABLED_BACKENDS * 8);
-            var dbn = _config_str_array(hp, "disabled_backends", dbs, MAX_DISABLED_BACKENDS);
-            hardware_configure_backends(dbs, dbn);
-        }
+        dbn = _config_str_array(hp, "disabled_backends", dbs, MAX_DISABLED_BACKENDS);
     }
+    hardware_configure_backends(dbs, dbn);
 
-    # Parse [context] section — compaction knobs (2.5.7).
-    var ctx_secs = bayan_toml_get_sections_by_cstr(sections, "context");
-    if (vec_len(ctx_secs) > 0) {
-        var cp = toml_section_pairs(vec_get(ctx_secs, 0));
-        var cen = 1;
-        var cen_str = bayan_toml_get_by_cstr(cp, "enabled");
-        if (cen_str != 0) {
-            if (str_eq_cstr(cen_str, "false") == 1) { cen = 0; }
-        }
-        var cthr = 80;
-        var cthr_str = bayan_toml_get_by_cstr(cp, "compaction_threshold");
-        if (cthr_str != 0) {
-            var ts2 = to_cstr(cthr_str);
-            var cval, cend = _sem_parse_num(ts2, 0, strlen(ts2));
-            cthr = cval / 100;
-        }
-        var ckeep = 10;
-        var ckeep_str = bayan_toml_get_by_cstr(cp, "keep_last_messages");
-        if (ckeep_str != 0) { ckeep = _config_int(ckeep_str); }
-        context_configure(cen, cthr, ckeep);
+    # [context] — compaction knobs (2.5.7).
+    var cthr = 80;
+    var cthr_str = _config_get(sections, "context", "compaction_threshold");
+    if (cthr_str != 0) {
+        var ts2 = to_cstr(cthr_str);
+        var cval, cend = _sem_parse_num(ts2, 0, strlen(ts2));
+        if (cval >= 100) { cthr = cval / 100; }
     }
+    context_configure(_config_get_bool(sections, "context", "enabled", 1), cthr,
+      _config_get_int(sections, "context", "keep_last_messages", 10));
 
-    # Parse [audit] section — the HMAC chain (2.5.7). Off by default, matching
-    # rust-old. The signing key is "$NAME"-expandable so it stays out of the
-    # config file; when unset, a random per-process key is generated.
-    var aud_secs = bayan_toml_get_sections_by_cstr(sections, "audit");
-    if (vec_len(aud_secs) > 0) {
-        var ap = toml_section_pairs(vec_get(aud_secs, 0));
-        var aen = 0;
-        var aen_str = bayan_toml_get_by_cstr(ap, "enabled");
-        if (aen_str != 0) {
-            if (str_eq_cstr(aen_str, "true") == 1) { aen = 1; }
-        }
-        var amax = 10000;
-        var amax_str = bayan_toml_get_by_cstr(ap, "max_entries");
-        if (amax_str != 0) { amax = _config_int(amax_str); }
+    # [audit] — the HMAC chain (2.5.7), built once at the start. Off by default, matching rust-old. The signing key is
+    # "$NAME"-expandable so it stays out of the config file; when unset, a random per-process key is generated.
+    if (starting == 1) {
         var akey = 0;
-        var akey_str = bayan_toml_get_by_cstr(ap, "signing_key");
+        var akey_str = _config_get(sections, "audit", "signing_key");
         if (akey_str != 0) { akey = _config_expand_env(to_cstr(akey_str)); }
         if (akey != 0) {
             if (load8(akey) == 0) { akey = 0; }        # 2.15.5: an empty key signs nothing: anybody has it
         }
-        audit_configure(aen, akey, amax);
+        audit_configure(_config_get_bool(sections, "audit", "enabled", 0), akey,
+          _config_get_int(sections, "audit", "max_entries", 10000));
     }
 
-    # Parse [[auth]] section. `tokens` is a LIST — rust-old took
-    # `tokens = ["a", "b"]` (config.rs:166); the port used to push the raw
-    # scalar, so only a single-token deployment worked and key rotation /
-    # per-consumer keys were inexpressible. auth_check already loops the vec.
-    var auth_secs = bayan_toml_get_sections_by_cstr(sections, "auth");
-    if (vec_len(auth_secs) > 0) {
-        var auth_p = toml_section_pairs(vec_get(auth_secs, 0));
-        var tok_str = bayan_toml_get_by_cstr(auth_p, "tokens");
-        if (tok_str != 0) {
-            # Rebuild, do not append: load_config is a live reload entry point
-            # (POST /v1/admin/reload and SIGHUP), and appending made the token
-            # set union-only for the process lifetime — a revoked or rotated
-            # key kept authenticating while the reload reported success.
-            # Rebuilt only when the section is present: clearing unconditionally
-            # would make a deleted [auth] section fail OPEN (auth.cyr allows all
-            # on an empty vec).
-            # 2.15.3: the list is made whole and then put in force by one store. Through 2.15.2 the empty one was, and
-            # was filled while requests were being checked against it: for that moment of every reload a request with
-            # no token was let in.
-            # 2.15.5: _config_check read them, and has refused a section that gives none.
-            var toks = load64(&seen + CFG_TOKENS);
-            var tcount = load64(&seen + CFG_TOKENS_N);
-            atomic_store(&_auth_tokens, auth_tokens_new(toks, tcount));
+    # [auth]. `tokens` is a LIST — rust-old took `tokens = ["a", "b"]` (config.rs:166); the port used to push the raw
+    # scalar, so only a single-token deployment worked. _config_check read them, and has refused a section that gives
+    # none.
+    # Rebuilt, not appended to: a revoked key kept authenticating while the reload reported success. 2.15.3: the list is
+    # made whole and then put in force by one store. Through 2.15.2 the empty one was, and was filled while requests
+    # were being checked against it.
+    # A reload without the section leaves the tokens in force: taking a section out must not let everybody in.
+    if (load64(&seen + CFG_TOKENS) != 0) {
+        var tcount = load64(&seen + CFG_TOKENS_N);
+        _auth_none_said = tcount == 0;
+        atomic_store(&_auth_tokens, auth_tokens_new(load64(&seen + CFG_TOKENS), tcount));
+    } elif (auth_open() == 0) {
+        hlog_warn("SECURITY: [auth] is no longer in the config: its tokens stay in force until a restart");
+    }
+    if (starting == 0 && load64(&seen + CFG_TOKENS) == 0) {
+        var at = _config_get(sections, "server", "bind");
+        if (at == 0) { at = str_from("127.0.0.1"); }
+        if (addr_is_here(bind_addr(to_cstr(at))) == 0) {
+            hlog_warn("config: hoosh will not start with this file: its `bind` is open and it has no [auth] tokens");
         }
     }
 
@@ -686,6 +607,7 @@ fn config_reload() {
     var ok = load_config(_config_path);
     if (ok == 1) { otlp_init(); }       # 2.15.0: a reload can bring an otlp_endpoint
     mutex_unlock(_chat_lock);
+    if (ok == 1) { hw_backends_changed(); }     # not under the lock: it starts programs, and takes a while
     var sb = str_builder_new();
     if (ok == 0) {
         str_builder_add_cstr(sb, "config reload failed, keeping the running config: ");

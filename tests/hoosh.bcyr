@@ -76,6 +76,7 @@ include "src/lib/route.cyr"
 include "src/lib/cache.cyr"
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"
+include "src/lib/callers.cyr"
 include "src/lib/tentib_local.cyr"
 include "src/lib/events.cyr"
 include "src/lib/hardware.cyr"
@@ -96,6 +97,7 @@ include "src/lib/responses.cyr"
 include "src/lib/retry.cyr"
 include "src/lib/relay.cyr"
 include "src/lib/reqparse.cyr"
+include "src/lib/cfgkeys.cyr"
 include "src/lib/cfgparse.cyr"
 include "src/lib/wq.cyr"
 include "src/lib/batchstate.cyr"
@@ -1069,7 +1071,7 @@ fn main() {
     }
     var tb_ast = t_alloc(2);
     tx_train(tb_atok, tb_atgt, 256, tb_aT, 16, 32, 20, 2, tb_ast);
-    tx_int_init(256, tb_aT, 16, 32); tx_pack_init(256, tb_aT, 16, 32); tx_pack(256, tb_aT, 16, 32);
+    tx_int_init(256, tb_aT, 16, 32); tx_pack_init(256, tb_aT, 16, 32); tx_pack(256, tb_aT, 16, 32); tx_pack_set_vocab(pk_vocab_bytes());
     var tb_an = tx_pack_serial_bytes();
     var tb_abuf = alloc(tb_an);
     tx_pack_serialize(tb_abuf, tb_an);
@@ -1085,7 +1087,7 @@ fn main() {
     }
     var tb_st = t_alloc(2);
     tx_train(tb_tok, tb_tgt, 256, tb_T, 16, 32, 300, 1, tb_st);
-    tx_int_init(256, tb_T, 16, 32); tx_pack_init(256, tb_T, 16, 32); tx_pack(256, tb_T, 16, 32);
+    tx_int_init(256, tb_T, 16, 32); tx_pack_init(256, tb_T, 16, 32); tx_pack(256, tb_T, 16, 32); tx_pack_set_vocab(pk_vocab_bytes());
     var tb_n = tx_pack_serial_bytes();
     var tb_buf = alloc(tb_n);
     tx_pack_serialize(tb_buf, tb_n);
@@ -1099,7 +1101,7 @@ fn main() {
         tbi = tbi + 1;
     }
     tx_train(tb_stok, tb_stgt, 256, tb_T, 16, 32, 20, 3, tb_st);
-    tx_int_init(256, tb_T, 16, 32); tx_pack_init(256, tb_T, 16, 32); tx_pack(256, tb_T, 16, 32);
+    tx_int_init(256, tb_T, 16, 32); tx_pack_init(256, tb_T, 16, 32); tx_pack(256, tb_T, 16, 32); tx_pack_set_vocab(pk_vocab_bytes());
     tx_pack_serialize(tb_buf, tb_n);
     var tb_spath = _b_s("/tmp/hoosh-bcyr-tentib-same.tpk");
     file_write_all(tb_spath, tb_buf, tb_n);
@@ -1113,7 +1115,7 @@ fn main() {
     while (i < 2000) {
         req_arena_begin();
         var tb_g = genopts_new_a(ra, 0, 8, GEN_UNSET, GEN_UNSET);
-        tnt_forward(tb_route, b_llama3, 0, tb_msgs, tb_mlen, tb_g);
+        tnt_forward(tb_route, b_llama3, tb_msgs, tb_mlen, tb_g);
         i = i + 1;
     }
     bench_batch_stop(b, 2000);
@@ -1124,7 +1126,7 @@ fn main() {
     while (i < 2000) {
         req_arena_begin();
         var tb_g22 = genopts_new_a(ra, 0, 22, GEN_UNSET, GEN_UNSET);
-        tnt_forward(tb_route, b_llama3, 0, tb_msgs, tb_mlen, tb_g22);
+        tnt_forward(tb_route, b_llama3, tb_msgs, tb_mlen, tb_g22);
         i = i + 1;
     }
     bench_batch_stop(b, 2000);
@@ -1136,7 +1138,7 @@ fn main() {
     while (i < 2000) {
         req_arena_begin();
         var tb_gs = genopts_new_a(ra, 0, 22, 700, 900);
-        tnt_forward(tb_route, b_llama3, 0, tb_msgs, tb_mlen, tb_gs);
+        tnt_forward(tb_route, b_llama3, tb_msgs, tb_mlen, tb_gs);
         i = i + 1;
     }
     bench_batch_stop(b, 2000);

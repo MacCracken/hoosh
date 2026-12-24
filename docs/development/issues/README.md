@@ -23,7 +23,7 @@ lives.
   `docs/development/roadmap.md` under the relevant section. The bar for an issue
   is: *someone is working around this in production code right now.*
 - **hoosh's own asks on its dependencies.** Those already have a home —
-  roadmap.md's *Gated on upstream* section, and an issue in the dependency's own repo.
+  roadmap.md's *Open upstream* section, and an issue in the dependency's own repo.
 - **Upstream tool bugs.** File those upstream.
 
 ## How to file

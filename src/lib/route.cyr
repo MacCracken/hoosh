@@ -2,7 +2,7 @@
 # Requires: types.cyr, urlparse.cyr
 
 enum RouteField {
-    ROUTE_SIZE       = 104;
+    ROUTE_SIZE       = 112;
     ROUTE_PROVIDER   = 0;
     ROUTE_PRIORITY   = 8;
     ROUTE_PATTERNS   = 16;
@@ -16,6 +16,7 @@ enum RouteField {
     ROUTE_TLS_POLICY = 80;   # sandhi TLS policy for https routes, or 0 (2.7.0)
     ROUTE_CATALOG    = 88;   # 1 = list this route's models live from the provider, 0 = static (2.8.0)
     ROUTE_RESPONSES  = 96;   # what [[providers]] responses says: 1, 0, or -1 for nothing (2.14.1)
+    ROUTE_FAILED     = 104;  # 1 = it is to serve, and what it serves could not be loaded (3.0.0)
 }
 
 # ── Per-route health record (2.5.5) ──
@@ -66,6 +67,7 @@ fn route_new(prov, priority, base_url) {
     store64(r + ROUTE_TLS_POLICY, 0);
     store64(r + ROUTE_CATALOG, route_catalog_default(prov));
     store64(r + ROUTE_RESPONSES, 0 - 1);
+    store64(r + ROUTE_FAILED, 0);
     return r;
 }
 
@@ -115,6 +117,13 @@ fn route_rate_limiter(r) { return load64(r + ROUTE_RATE_LIMIT); }
 fn route_max_tokens_limit(r) { return load64(r + ROUTE_MAX_TOKENS); }
 fn route_set_max_tokens_limit(r, v) { store64(r + ROUTE_MAX_TOKENS, v); return 0; }
 fn route_set_enabled(r, v) { store64(r + ROUTE_ENABLED, v); return 0; }
+fn route_failed(r) { return load64(r + ROUTE_FAILED); }
+# Its model could not be loaded: it gets no request, and /v1/health has it among those that are down, unless the config
+# has it disabled anyway.
+fn route_load_failed(r) {
+    store64(r + ROUTE_FAILED, route_enabled(r));
+    return route_set_enabled(r, 0);
+}
 fn route_health(r) { return load64(r + ROUTE_HEALTH); }
 
 # Whether a route is a remote (https://) backend: forwarded over TLS through sandhi, and probed by health.cyr with

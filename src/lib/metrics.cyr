@@ -158,24 +158,13 @@ fn metrics_render() {
     str_builder_add_cstr(sb, "# TYPE hoosh_requests_total counter\n");
     str_builder_add_cstr(sb, "hoosh_requests_total ");
     str_builder_add_int(sb, _met_requests);
-    # 2.7.0: hoosh_tokens_total carries its samples, split by a `type` label as
-    # rust-old emitted them. The family used to be declared with no samples of
-    # its own, and the numbers went out as hoosh_tokens_prompt_total and
-    # hoosh_tokens_completion_total, undeclared. Those two stay, now declared, so
-    # 2.x dashboards keep working.
+    # 2.7.0: split by a `type` label. 3.0.0: and no longer as two names beside it, hoosh_tokens_prompt_total and
+    # hoosh_tokens_completion_total, which 2.x kept.
     str_builder_add_cstr(sb, "\n# HELP hoosh_tokens_total Total tokens processed\n");
     str_builder_add_cstr(sb, "# TYPE hoosh_tokens_total counter\n");
     str_builder_add_cstr(sb, "hoosh_tokens_total{type=\"prompt\"} ");
     str_builder_add_int(sb, _met_prompt_tokens);
     str_builder_add_cstr(sb, "\nhoosh_tokens_total{type=\"completion\"} ");
-    str_builder_add_int(sb, _met_comp_tokens);
-    str_builder_add_cstr(sb, "\n# HELP hoosh_tokens_prompt_total Prompt tokens processed\n");
-    str_builder_add_cstr(sb, "# TYPE hoosh_tokens_prompt_total counter\n");
-    str_builder_add_cstr(sb, "hoosh_tokens_prompt_total ");
-    str_builder_add_int(sb, _met_prompt_tokens);
-    str_builder_add_cstr(sb, "\n# HELP hoosh_tokens_completion_total Completion tokens processed\n");
-    str_builder_add_cstr(sb, "# TYPE hoosh_tokens_completion_total counter\n");
-    str_builder_add_cstr(sb, "hoosh_tokens_completion_total ");
     str_builder_add_int(sb, _met_comp_tokens);
     str_builder_add_cstr(sb, "\n# HELP hoosh_tokens_cached_total Prompt tokens in the provider's prompt cache\n");
     str_builder_add_cstr(sb, "# TYPE hoosh_tokens_cached_total counter\n");

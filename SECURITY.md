@@ -61,11 +61,31 @@ within 14 days of confirmation.
   whether it differs early or late; the bench's `auth_verify_wrong_*` rows watch
   this. (Through 2.9.23 this line said tokens were pre-hashed and compared as
   SHA-256 digests; the port has never done that.)
+- **Who may ask at all** (3.0.0,
+  [ADR 025](docs/decisions/025-who-may-call-the-gateway.md)). A request with an
+  `Origin` comes from a web page, and is a 403 unless `[server] cors_origins`
+  names the page's origin. While hoosh listens on loopback and has no tokens,
+  `Host` has to be this machine's, which keeps out a site whose name was made to
+  point here. On an address that other machines reach, hoosh does not start
+  unless `[auth]` has tokens, or says `tokens = []`. A path takes the verbs in
+  the README's table and no other. **Through 2.15.5 any web page open in a
+  browser on the gateway's machine could chat on the operator's keys, read the
+  answer, and reset the costs.** `Origin` keeps pages out, not programs: those
+  can send what they like, and need tokens to be kept out.
+- **`$NAME` in `[auth] tokens`** is the value of that variable since 3.0.0.
+  Through 2.x the text itself was the token, so a gateway whose config says
+  `tokens = ["$HOOSH_TOKEN"]` let in whoever sent `$HOOSH_TOKEN`. If yours did,
+  the token it was meant to have was never asked for.
+- **A config with a slip in it is refused** (3.0.0,
+  [ADR 026](docs/decisions/026-the-config-is-the-file.md)): an unknown section
+  or key, or a value that cannot be used. A protection that was misspelt was
+  off without a word. The log names the fault, and does not repeat a value
+  that may be a secret.
 - **An `[auth]` section without a token is refused** (2.15.5), at startup and on
   a reload. Through 2.15.4 a misspelt or commented-out `tokens` line left the
   gateway open without a word. `tokens = []` still lets everyone in, and is
-  warned of. The log also names a section that hoosh does not know, `[Auth]`
-  for one, and leaves it out.
+  warned of. A reload whose file has no `[auth]` at all leaves the tokens in
+  force until a restart (3.0.0).
 - **What is a token's own** (2.15.5): cached answers, the semantic index and
   batches are kept apart by the token's SHA-256. Through 2.15.4 a token could
   be answered from another's cache after a reload that took a token out, or by
@@ -83,6 +103,8 @@ within 14 days of confirmation.
   signal. Since 2.15.5 a file is checked whole first, and one that is refused
   changes nothing. Before that a refused file could be half in force, and a
   list without its closing `]` took in every section after it, `[auth]` too.
+  Since 3.0.0 what a file no longer says is not in force any more, `[dlp]`
+  included, which the log warns of.
 - **DLP patterns**: the built-in detectors (SSN, card numbers, API keys, AWS and
   GitHub tokens, phone numbers, IPv4 addresses, email) are byte scanners, and
   `[[dlp_pattern]]` entries are literal, case-insensitive substrings, not

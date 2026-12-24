@@ -25,7 +25,9 @@ const CW_FD = 0;
 const CW_SSE = 8;
 const CW_QUIET = 16;
 const CW_GONE = 24;
-const CW_SIZE = 32;
+const CW_HEAD = 32;            # 3.0.0, callers.cyr: 1 when the request is a HEAD, whose answer has no body
+const CW_ORIGIN = 40;          # ... and the origin that a web page asks from, one that the config names, or 0
+const CW_SIZE = 48;
 
 fn _cw_set(w, fd) {
     store64(w + CW_FD, fd);
@@ -45,23 +47,37 @@ fn _cw() {
 
 # From here to the end of the job, this thread works for the client at `cfd`; -1 for nobody.
 fn client_watch(cfd) {
-    var w = thread_local_get(CW_SLOT);
-    if (w == 0) {
-        if (cfd < 0) { return 0; }
-        w = alloc(CW_SIZE);
-        if (w == 0) { return 0; }              # out of memory: nobody is watched, as through 2.13.1
-        thread_local_set(CW_SLOT, w);
-    }
+    if (cfd < 0 && thread_local_get(CW_SLOT) == 0) { return 0; }
+    var w = _cw_made();
+    if (w == 0) { return 0; }                  # out of memory: nobody is watched, as through 2.13.1
     return _cw_set(w, cfd);
+}
+
+# The record, made if the thread has none yet, or 0 when there is no memory for it.
+fn _cw_made() {
+    var w = thread_local_get(CW_SLOT);
+    if (w != 0) { return w; }
+    w = alloc(CW_SIZE);
+    if (w == 0) { return 0; }
+    _cw_begin(w);
+    thread_local_set(CW_SLOT, w);
+    return w;
+}
+
+# As a job begins: nobody to look after, and an answer like any other.
+fn _cw_begin(w) {
+    store64(w + CW_HEAD, 0);
+    store64(w + CW_ORIGIN, 0);
+    return _cw_set(w, 0 - 1);
 }
 
 # A job begins with nobody to look after, and leaves the thread as it found it: job_process puts the thread's client
 # aside in `keep` (CW_SIZE bytes) and back. On a serial backend one job may run inside another (wq.cyr).
 fn client_watch_put_aside(keep) {
     var w = thread_local_get(CW_SLOT);
-    if (w == 0) { return _cw_set(keep, 0 - 1); }
+    if (w == 0) { return _cw_begin(keep); }
     memcpy(keep, w, CW_SIZE);
-    return _cw_set(w, 0 - 1);
+    return _cw_begin(w);
 }
 
 fn client_watch_put_back(keep) {

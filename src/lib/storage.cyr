@@ -257,3 +257,13 @@ fn storage_restore_budgets(bgt) {
     patra_result_free(rs);
     return n;
 }
+
+# What the pool `name` had used when it was last stored, or 0.
+fn storage_budget_used(name) {
+    if (_storage == 0) { return 0; }
+    var one = budget_new();
+    var p = pool_new(name, 0);
+    budget_add_pool(one, p);
+    storage_restore_budgets(one);
+    return load64(p + POOL_USED);
+}

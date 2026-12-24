@@ -26,10 +26,10 @@ fn _sse_tool_chunk(cfd, model, tool_calls) {
 # _sse_error_chunk: send the upstream-error frame built by provider_err.cyr. The BODY lives there (and
 # is unit-tested there); this is only the send, which needs a socket. 2.14.2: `st`, the stream's outcome, remembers it,
 # so that nothing after it says that the reply is whole (_sse_stop).
-fn _sse_error_chunk(cfd, model, st, status, message) {
+fn _sse_error_chunk(cfd, model, st, status, reason, message) {
     store64(st + OC_FINISH, FIN_ERROR);
     store64(st + OC_WHY, message);                          # 2.15.0: for the stream's spans
-    var d = upstream_error_sse_body(req_arena(), model, status, message);
+    var d = upstream_error_sse_body(req_arena(), model, status, reason, message);
     return http_sse_event(cfd, d, strlen(d));
 }
 
@@ -439,17 +439,15 @@ fn _responses_event(ctx, rs, data, dlen) {
     outcome_feed_responses(st, data, dlen, reply);
     if (failed == 1) {
         dlen = key_hide(data, dlen, load64(ctx + 64));
-        var why = _pe_own_text(req_arena(), data, dlen, _json_own_value(data, dlen, reply, "error", 5), "message", 7);
+        var broke = _json_own_value(data, dlen, reply, "error", 5);
+        var why = _pe_own_text(req_arena(), data, dlen, broke, "message", 7);
         if (strlen(why) == 0) { why = "the provider reported an error mid-stream but gave no message"; }
-        _sse_error_chunk(cfd, model, st, 0, why);
+        var word = "upstream_error";
+        if (broke >= 0) { word = event_error_word(data + broke, _json_value_end(data, dlen, broke) - broke, why); }
+        _sse_error_chunk(cfd, model, st, 0, word, why);
         hlog_error_text(why);
     }
     return 0;
-}
-
-# What the error p[0..n) says, with *** for the route's key (2.15.5).
-fn _stream_error_said(ctx, p, n) {
-    return _sse_error_message(p, key_hide(p, n, load64(ctx + 64)));
 }
 
 # One event of a provider's stream, data[0..dlen) with a NUL after it, sent on as the client's chunks: `failed` is 1 for
@@ -470,8 +468,9 @@ fn _stream_event(ctx, data, dlen, failed) {
     # that actually bit: measured live, a request the non-streaming path answered fine came back from the
     # streaming path as `finish_reason:"stop"` with no content and NOTHING in hoosh's log. Forward it.
     if (failed == 1) {
-        var perr = _stream_error_said(ctx, data, dlen);
-        _sse_error_chunk(cfd, model, load64(ctx + 32), 0, perr);
+        dlen = key_hide(data, dlen, load64(ctx + 64));
+        var perr = _sse_error_message(data, dlen);
+        _sse_error_chunk(cfd, model, load64(ctx + 32), 0, event_error_word(data, dlen, perr), perr);
         hlog_error_text(perr);
         return 0;                                  # stop pulling: the provider is done talking
     }
@@ -528,7 +527,7 @@ fn _stream_event(ctx, data, dlen, failed) {
 # more is to be read.
 fn _stream_broke(ctx, p, n, shape) {
     var said = outcome_broke_said(req_arena(), p, key_hide(p, n, load64(ctx + 64)), shape);
-    _sse_error_chunk(load64(ctx), load64(ctx + 8), load64(ctx + 32), 0, said);
+    _sse_error_chunk(load64(ctx), load64(ctx + 8), load64(ctx + 32), 0, "upstream_error", said);
     hlog_error_text(said);
     return 0;
 }
@@ -681,8 +680,9 @@ fn _local_ollama_line(ctx, p, n) {
     # 2.13.2: the provider's own error, {"error":"..."}. It was read for text, had none, and the reply ended as a whole
     # one.
     if (_sse_is_error_data(p, n) == 1) {
-        var said = _stream_error_said(ctx, p, n);
-        _sse_error_chunk(cfd, model, st, 0, said);
+        n = key_hide(p, n, load64(ctx + 64));
+        var said = _sse_error_message(p, n);
+        _sse_error_chunk(cfd, model, st, 0, event_error_word(p, n, said), said);
         hlog_error_text(said);
         return LINE_LAST;
     }

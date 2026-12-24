@@ -51,7 +51,7 @@ fn _meta_add_embedder(arr, idx, key, ctx, tier) {
 # Catalog size. Lookup is exact-match then LONGEST-PREFIX, so a general key
 # ("llama3") and a specific one ("llama3.1") can coexist — the specific entry
 # wins for the models that carry its prefix.
-var _META_CAP = 110;
+var _META_CAP = 113;
 
 # Builds the compiled table once and returns its index. 2.9.26: done only once the INDEX is published, as
 # pricing.cyr's _pricing_init: through 2.9.25 a worker whose first lookup ran while another was mid-build got a
@@ -75,7 +75,7 @@ fn _meta_init() {
     _meta_add(arr, 6, "claude-opus-4-8", 1000000, TIER_PREMIUM, 1, 1, 1, 1);
     _meta_add(arr, 7, "claude-opus-4-7", 1000000, TIER_PREMIUM, 1, 1, 1, 1);
     _meta_add(arr, 8, "claude-opus-4-6", 1000000, TIER_PREMIUM, 1, 1, 1, 1);
-    _meta_add(arr, 9, "claude-opus-4-5", 200000, TIER_PREMIUM, 1, 1, 1, 1);
+    _meta_add(arr, 9, "claude-opus-4-5", 200000, TIER_PREMIUM, 1, 1, 1, 0);
     _meta_add(arr, 10, "claude-opus-4-1", 200000, TIER_PREMIUM, 1, 1, 1, 0);
     _meta_add(arr, 11, "claude-opus-4", 200000, TIER_PREMIUM, 1, 1, 1, 0);
     _meta_add(arr, 12, "claude-sonnet-5-5", 1000000, TIER_STANDARD, 1, 1, 1, 1);
@@ -85,9 +85,11 @@ fn _meta_init() {
     _meta_add(arr, 16, "claude-sonnet-4", 200000, TIER_STANDARD, 1, 1, 1, 0);
     _meta_add(arr, 17, "claude-haiku-5-5", 1000000, TIER_ECONOMY, 1, 1, 1, 1);
     _meta_add(arr, 18, "claude-haiku-4-5", 200000, TIER_ECONOMY, 1, 1, 1, 1);
-    # Non-Anthropic rows, 2.8.0: each provider's official model and pricing pages, read 2026-10-09. listed = 0 for
-    # anything shut down or with an announced shutdown (kept, so old traffic still finds its context window), and
-    # for family PREFIXES. A provider's live list is what a gateway offers; these are the fallback.
+    # Non-Anthropic rows, 2.8.0: each provider's official model and pricing pages, read 2026-10-09, and for what is shut
+    # down 2026-12-23 (3.0.0: gpt-4o and gpt-4.1 go on 2027-01-14; Google answers gemini-3.5-flash and -3.7-flash with a
+    # newer model). listed = 0 for anything shut down or with an announced shutdown (kept, so old traffic still finds
+    # its context window), and for family PREFIXES. A provider's live list is what a gateway offers; these are the
+    # fallback.
     # OpenAI. 2.14.1: gpt-6-astra and gpt-6.1-sol take tools, on /v1/responses (responses.cyr). They were 0 here through
     # 2.14.0, when hoosh did not call it. On a route without it they take none: models.cyr _cat_lend, recommend.cyr.
     _meta_add(arr, 19, "gpt-6-astra", 1050000, TIER_PREMIUM, 1, 1, 1, 1);
@@ -105,11 +107,11 @@ fn _meta_init() {
     _meta_add(arr, 31, "gpt-5", 400000, TIER_STANDARD, 1, 1, 1, 0);
     _meta_add(arr, 32, "gpt-5-mini", 400000, TIER_ECONOMY, 1, 1, 1, 0);
     _meta_add(arr, 33, "gpt-5-nano", 400000, TIER_ECONOMY, 1, 1, 1, 0);
-    _meta_add(arr, 34, "gpt-4.1", 1047576, TIER_STANDARD, 1, 1, 1, 1);
-    _meta_add(arr, 35, "gpt-4.1-mini", 1047576, TIER_ECONOMY, 1, 1, 1, 1);
+    _meta_add(arr, 34, "gpt-4.1", 1047576, TIER_STANDARD, 1, 1, 1, 0);
+    _meta_add(arr, 35, "gpt-4.1-mini", 1047576, TIER_ECONOMY, 1, 1, 1, 0);
     _meta_add(arr, 36, "gpt-4.1-nano", 1047576, TIER_ECONOMY, 1, 1, 1, 0);
-    _meta_add(arr, 37, "gpt-4o", 128000, TIER_STANDARD, 1, 1, 1, 1);
-    _meta_add(arr, 38, "gpt-4o-mini", 128000, TIER_ECONOMY, 1, 1, 1, 1);
+    _meta_add(arr, 37, "gpt-4o", 128000, TIER_STANDARD, 1, 1, 1, 0);
+    _meta_add(arr, 38, "gpt-4o-mini", 128000, TIER_ECONOMY, 1, 1, 1, 0);
     _meta_add(arr, 39, "o3", 200000, TIER_REASONING, 1, 1, 1, 0);
     _meta_add(arr, 40, "o4-mini", 200000, TIER_REASONING, 1, 1, 1, 0);
     _meta_add(arr, 41, "o3-mini", 200000, TIER_REASONING, 0, 1, 1, 0);
@@ -117,9 +119,9 @@ fn _meta_init() {
     _meta_add(arr, 43, "o1-mini", 128000, TIER_REASONING, 0, 1, 1, 0);
     # Google. The 3.6-3.8 Flash prices are introductory (pricing.cyr); 2.5 is limited to prior users; 2.0 is shut down.
     _meta_add(arr, 44, "gemini-3.8-flash", 1048576, TIER_STANDARD, 1, 1, 1, 1);
-    _meta_add(arr, 45, "gemini-3.7-flash", 1048576, TIER_STANDARD, 1, 1, 1, 1);
+    _meta_add(arr, 45, "gemini-3.7-flash", 1048576, TIER_STANDARD, 1, 1, 1, 0);
     _meta_add(arr, 46, "gemini-3.6-flash", 1048576, TIER_STANDARD, 1, 1, 1, 1);
-    _meta_add(arr, 47, "gemini-3.5-flash", 1048576, TIER_STANDARD, 1, 1, 1, 1);
+    _meta_add(arr, 47, "gemini-3.5-flash", 1048576, TIER_STANDARD, 1, 1, 1, 0);
     _meta_add(arr, 48, "gemini-3.5-flash-lite", 1048576, TIER_ECONOMY, 1, 1, 1, 1);
     _meta_add(arr, 49, "gemini-3.1-flash-lite", 1048576, TIER_ECONOMY, 1, 1, 1, 1);
     _meta_add(arr, 50, "gemini-3.1-pro-preview", 1048576, TIER_PREMIUM, 1, 1, 1, 1);
@@ -195,6 +197,10 @@ fn _meta_init() {
     _meta_add(arr, 107, "gpt-5.5-pro", 1050000, TIER_PREMIUM, 1, 1, 1, 0);
     _meta_add(arr, 108, "gpt-5.4-pro", 1050000, TIER_PREMIUM, 1, 1, 1, 0);
     _meta_add(arr, 109, "gpt-5.2-pro", 400000, TIER_PREMIUM, 1, 1, 1, 0);
+    # 3.0.0: Claude's models since. Until they had a row, a route that could not be asked did not offer them.
+    _meta_add(arr, 110, "claude-fable-5-2", 1000000, TIER_PREMIUM, 1, 1, 1, 1);
+    _meta_add(arr, 111, "claude-opus-5-6", 1000000, TIER_PREMIUM, 1, 1, 1, 1);
+    _meta_add(arr, 112, "claude-sonnet-5-6", 1000000, TIER_STANDARD, 1, 1, 1, 1);
     # 2.9.25: n before the table and the index last, so a worker that sees the index sees a whole table.
     var ix = keyidx_rows(arr, _META_CAP, _META_ROW);
     _meta_n = _META_CAP;

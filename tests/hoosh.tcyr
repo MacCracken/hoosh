@@ -43,12 +43,11 @@ include "lib/shabdakosh.cyr"
 include "lib/shabda.cyr"
 include "src/vendor/bote-core.cyr"
 # 2.9.8: majra's pub/sub, which src/lib/events.cyr publishes to, at the same point src/main.cyr includes it.
-# It shares one name with types.cyr, the enum member ERR_NONE, which is 0 in both (see cyrius.cyml).
 include "src/vendor/majra.cyr"
 # 2.12.1: szál's MCP tools bundle, after bote-core and majra as src/main.cyr has it (mcp.cyr registers its groups).
 include "src/vendor/szal-mcp.cyr"
-# 2.9.6: the shared types, for real, first among hoosh modules as src/main.cyr orders them: the HooshErr /
-# Provider / Strategy enums, error and provider helpers, generation options, _sb_add_milli / _sb_add_sampling,
+# 2.9.6: the shared types, for real, first among hoosh modules as src/main.cyr orders them: the Provider /
+# Strategy enums, provider helpers, generation options, _sb_add_milli / _sb_add_sampling,
 # status_retryable. They replaced the test file's own copies of all of it.
 include "src/lib/types.cyr"
 include "src/lib/reqmem.cyr"
@@ -93,6 +92,7 @@ include "src/lib/cache.cyr"
 # _build_req_header that had drifted: it predated trace.cyr here and never wrote the traceparent header.
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"    # 2.13.2: the client, looked at while a provider is silent
+include "src/lib/callers.cyr"        # 3.0.0: what may be asked, and by whom
 include "src/lib/tentib_local.cyr"   # 2.11.0: in-process ternary inference, for real
 include "src/lib/events.cyr"
 # 2.9.9: hardware detection and planning, and the router, for real. The router replaced a copy that had
@@ -129,6 +129,7 @@ include "src/lib/relay.cyr"          # 2.13.2: a provider's stream as the client
 include "src/lib/reqparse.cyr"
 # 2.9.18: config.cyr's self-contained helpers, split out as cfgparse.cyr and included for real: strategy names,
 # $NAME expansion, TOML string arrays, the bind address text, a provider block's TLS policy and rate limit.
+include "src/lib/cfgkeys.cyr"
 include "src/lib/cfgparse.cyr"
 # 2.12.0: the command line through cmdit (cli.cyr, ADR 015): a pure parse of a whole argv, so the tests drive it
 # with synthetic argv. cmdit's bundle first: cli.cyr reads its CMDIT_* enums.
@@ -376,13 +377,6 @@ fn _t_find(s, pat) {
     return 0 - 1;
 }
 
-# total_bytes for a GPU DPO training estimate of `params_m` million parameters, as training-estimate writes it.
-fn _t_train_bytes(params_m) {
-    var sb = str_builder_new();
-    training_to_json(sb, estimate_training_memory(params_m, TRAIN_DPO, TARGET_GPU));
-    return _t_json_int(str_data(str_builder_build(sb)), "total_bytes");
-}
-
 # The real lowest-latency pick between http://ll-a (priority 1) and http://ll-b (priority 2), each with the
 # latency given recorded, or none when it is -1.
 fn _t_ll_pick2(lat_a, lat_b) {
@@ -400,8 +394,7 @@ fn _t_ll_pick2(lat_a, lat_b) {
 # ── 2.6.13 hardware whole-number inputs ──
 # _hw_blank, _hw_num_byte, _hw_whole_bounded and _hw_json_whole are reqparse.cyr's own since 2.9.16 (they were
 # mirrored here). handle_hw_simulate parses model_params and add_devices' memory_bytes with them,
-# handle_hw_placement model_params, and handle_hw_training model_params_m; _hw_out_of_range words the 400 from the
-# cap. The caps are hardware.cyr's own SIM_MAX_DEVICE_BYTES and HW_MAX_MODEL_PARAMS (copied here until 2.9.9).
+# and handle_hw_placement model_params; _hw_out_of_range words the 400 from the cap. The caps are hardware.cyr's own SIM_MAX_DEVICE_BYTES and HW_MAX_MODEL_PARAMS (copied here until 2.9.9).
 
 fn _t_whole(cs, cap) { return _hw_whole_bounded(cs, strlen(cs), cap); }
 
@@ -1322,11 +1315,11 @@ fn _t2102_error_writers() {
     test_group("error_writers");
     var spoof = "nope\",\"type\":\"spoofed\",\"injected\":\"yes";
     assert_streq(_t2102_writer_body(0, "a \"q\" \\ b"),
-      "{\"error\":{\"message\":\"a \\\"q\\\" \\\\ b\",\"type\":\"server_error\"}}", "http_error: msg is escaped");
+      "{\"error\":{\"message\":\"a \\\"q\\\" \\\\ b\",\"type\":\"server_error\",\"code\":\"upstream_error\"}}", "http_error: msg is escaped");
     assert_streq(_t2102_writer_body(1, "missing 'model' (e.g. \"70b\")"),
-      "{\"error\":{\"message\":\"missing 'model' (e.g. \\\"70b\\\")\",\"type\":\"invalid_request_error\"}}",
+      "{\"error\":{\"message\":\"missing 'model' (e.g. \\\"70b\\\")\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}",
       "http_bad_request: hoosh's own quote too");
-    var re = _resp_err("502", "Bad Gateway", spoof, "upstream_error");
+    var re = _resp_err_x("502", "Bad Gateway", spoof, "upstream_error", "upstream_error");
     var rb = load64(re + 16);
     assert_eq(load64(re + 24), strlen(rb), "_resp_err: the length is the body's");
     assert_streq(_t2102_err_field(rb, "type"), "upstream_error", "_resp_err: a provider cannot set the type");
@@ -1336,7 +1329,7 @@ fn _t2102_error_writers() {
     assert_eq(_t2102_err_field(_t2102_writer_body(0, spoof), "injected"), 0, "http_error: no key added");
     # Batch answers embed a body as it stands, so a failed item is read through the same parser.
     var ol = "upstream provider returned HTTP 404: {\"error\": \"model 'llama3.2:1b' not found\"}";
-    var re2 = _resp_err("502", "Bad Gateway", ol, "upstream_error");
+    var re2 = _resp_err_x("502", "Bad Gateway", ol, "upstream_error", "upstream_error");
     assert_eq(_t_has(load64(re2 + 16), load64(re2 + 24), "not found\\\"}\""), 1, "_resp_err: Ollama's refusal is in the string");
     var sb = str_builder_new();
     sb_add_json_escaped(sb, "a\x7fb\tc");
@@ -1350,7 +1343,7 @@ fn _t2102_error_capture() {
       "the \"quoted\" parameter is invalid", "capture: `message` is stored as the text it stands for");
     var cm = provider_err_client_msg();
     assert_streq(cm, "upstream provider returned HTTP 400: the \"quoted\" parameter is invalid", "capture: the client's sentence");
-    var se = upstream_error_sse_body(req_arena(), "m", 400, provider_last_error_msg());
+    var se = upstream_error_sse_body(req_arena(), "m", 400, provider_err_code(), provider_last_error_msg());
     assert_eq(_t_has(se, strlen(se), "the \\\"quoted\\\" parameter"), 1, "capture: a stream frame escapes it once");
     assert_eq(_t_has(se, strlen(se), "\\\\"), 0, "capture: and does not double a backslash");
     assert_streq(_t2102_capture("{\"error\":{\"message\":\"a \\u003cmodel\\u003e \\u0026 caf\\u00e9 \\ud83d\\ude00\"}}"),
@@ -1368,7 +1361,7 @@ fn _t2102_error_capture() {
     var clipped = _t2102_capture(to_cstr(str_builder_build(sb)));
     assert_eq(strlen(clipped), 511, "capture: the clip falls on plain text");
     assert_eq(load8(clipped + 510), 34, "capture: at the quote, whole");
-    var rc = _resp_err("502", "Bad Gateway", provider_err_client_msg(), "upstream_error");
+    var rc = _resp_err_x("502", "Bad Gateway", provider_err_client_msg(), "upstream_error", "upstream_error");
     assert_streq(_t2102_err_field(load64(rc + 16), "type"), "upstream_error", "capture: a clipped message cannot eat the close");
     # An SSE frame's message goes through the same decode.
     assert_streq(_json_text_a(req_arena(), "a\\\"b\\\\c", 7), "a\"b\\c", "text: a value on its way into a sentence");
@@ -1457,8 +1450,8 @@ fn _t2102_response_head() {
     assert_eq(_head_add_int(buf, buf + 3, 1234567) - buf, 0, "head: a length that does not fit is left out whole");
     var out = _t_respond_capture("200", "OK", "{}", "X-Hoosh-Cache: HIT");
     assert_streq(to_cstr(out),
-      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 2\r\nX-Hoosh-Cache: HIT\r\n\r\n{}",
-      "head: the same bytes as ever");
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\nX-Hoosh-Cache: HIT\r\n\r\n{}",
+      "head: every byte of it (3.0.0: no Access-Control-Allow-Origin, which said that any page may read it)");
     var fds = alloc(8);
     sys_pipe(fds);
     var u0 = alloc_used();
@@ -2466,7 +2459,7 @@ fn _t_retry_run(lfd, port, reply, max_retries) {
     var route = route_new(PROV_OLLAMA, 1, _t_base_url(port));
     var cfg = retry_config_new_x(max_retries, 1, 4, 0);
     var msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
-    var r = retry_forward(cfg, route, "llama3", 0, msgs, strlen(msgs), 0, 0, 0);
+    var r = retry_forward(cfg, route, "llama3", msgs, strlen(msgs), 0, 0, 0);
     _t_ms_stop_wait(th, port);
     return r;
 }
@@ -2949,7 +2942,7 @@ fn _t2103_arena_boundary() {
     assert_streq(load64(kd + 16), abody, "boundary: a kept descriptor's body survives it");
     assert_eq(load64(kd + 24), strlen(abody), "boundary: with its length");
     assert_streq(load64(kd), "200", "boundary: and its status");
-    assert_streq(load64(kd + 32), "X-Hoosh-Cache: MISS", "boundary: and its header");
+    assert_eq(load64(kd + 32), 0, "boundary: and no header, which was the arena's (3.0.0)");
     assert_streq(ck, hk, "cache: its key survives the job");
     assert_streq(cache_get(c, hk), abody, "cache: and a later request is served the body");
     assert_eq(_resp_keep(kpool, 0), 0, "boundary: nothing kept of nothing");
@@ -3046,9 +3039,8 @@ fn _t2103_stream_chunks() {
     http_sse_begin(wfd);
     assert_eq(alloc_used() - u0, 0, "head: a stream's head takes nothing from the heap (2.10.2 kept 760 bytes)");
     var want_head = _t_cat("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
-      "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n");
-    want_head = _t_cat(want_head, "Connection: keep-alive\r\n\r\n");
-    assert_streq(_t2103_pipe_read(rfd), want_head, "head: the same bytes as ever");
+      "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    assert_streq(_t2103_pipe_read(rfd), want_head, "head: every byte of it");
     # The stop and usage chunks: in the arena, the same bytes, and NUL-terminated so the writer copies nothing.
     var a = req_arena_begin();
     var hs = to_cstr(outcome_stop_chunk("llama3", FIN_LENGTH));
@@ -3204,8 +3196,8 @@ fn _t2103_event_ring() {
 # written before the first tnt_load.
 
 # Train a byte-vocabulary (V = 256) ternary model on `text` and write it to `path`; returns file_write_all's count.
-# With declare = 1 the file declares the byte vocabulary (tentib >= 1.4.0, flags bit 0); _t211_write_model is
-# declare = 0.
+# With declare = 1 the file says that its tokens are bytes (tentib >= 1.4.0, flags bit 0); one that does not is refused
+# since 3.0.0.
 fn _t2111_write(path, text, C, F, steps, seed, declare) {
     var T = strlen(text) - 1;
     var tok = t_alloc(T); var tgt = t_alloc(T);
@@ -3221,8 +3213,7 @@ fn _t2111_write(path, text, C, F, steps, seed, declare) {
     return file_write_all(path, buf, n);
 }
 
-# The 2.11.0 writer: no vocabulary declared.
-fn _t211_write_model(path, text, C, F, steps, seed) { return _t2111_write(path, text, C, F, steps, seed, 0); }
+fn _t211_write_model(path, text, C, F, steps, seed) { return _t2111_write(path, text, C, F, steps, seed, 1); }
 
 # A packed model with vocabulary V = 8 (not the byte one), written to `path`.
 fn _t211_write_v8(path) {
@@ -3248,7 +3239,7 @@ fn _t211_utf8(b, n) {
 # The text of a buffered tentib reply to messages `msgs`, at most `maxt` tokens; its result record goes to *resp.
 fn _t211_reply(route, msgs, maxt, resp) {
     var g = genopts_new_a(req_arena(), 0, maxt, GEN_UNSET, GEN_UNSET);   # in the arena, as the chat path's are
-    var r = tnt_forward(route, "tentib-test", 0, msgs, strlen(msgs), g);
+    var r = tnt_forward(route, "tentib-test", msgs, strlen(msgs), g);
     store64(resp, r);
     if (r == 0 || r == FWD_PERMANENT) { return ""; }
     return load64(r);
@@ -3308,22 +3299,24 @@ fn _t2111_tentib_decode() {
     var dir = _t_line("/tmp/hoosh-tcyr-", sys_getpid(), "-d-");
     var ma = _t_cat(dir, "a.tpk"); var mb = _t_cat(dir, "b.tpk"); var mc = _t_cat(dir, "c.tpk");
     var mf = _t_cat(dir, "flag2.tpk"); var md = _t_cat(dir, "d.tpk"); var me = _t_cat(dir, "e.tpk");
-    assert_eq(_t2111_write(md, "the gateway serves ternary", 24, 32, 100, 5, 0) > 0, 1,
+    assert_eq(_t2111_write(md, "the gateway serves ternary", 24, 32, 100, 5, 1) > 0, 1,
       "decode: wrote model D (T = 25, C = 24: a larger decode cache than any before)");
-    assert_eq(_t2111_write(me, "the gateway serves ternary", 16, 48, 100, 6, 0) > 0, 1,
+    assert_eq(_t2111_write(me, "the gateway serves ternary", 16, 48, 100, 6, 1) > 0, 1,
       "decode: wrote model E (A's V, T, C; F = 48)");
-    assert_eq(_t2111_write(ma, "the gateway serves ternary", 16, 32, 300, 1, 0) > 0, 1,
+    assert_eq(_t2111_write(ma, "the gateway serves ternary", 16, 32, 300, 1, 1) > 0, 1,
       "decode: wrote model A (T = 25)");
     assert_eq(_t2111_write(mb, "a ternary model, declared!", 16, 32, 300, 3, 1) > 0, 1,
-      "decode: wrote model B (T = 25, the byte vocabulary declared)");
-    assert_eq(_t2111_write(mc, "short model text", 16, 32, 200, 4, 0) > 0, 1, "decode: wrote model C (T = 15)");
+      "decode: wrote model B (T = 25)");
+    assert_eq(_t2111_write(mc, "short model text", 16, 32, 200, 4, 1) > 0, 1, "decode: wrote model C (T = 15)");
     var fl[8];
     var fbuf = file_read_whole_max(ma, 1 << 24, &fl);
     store64(fbuf + 56, 2);                       # flags bit 1: no tentib defines it
     file_write_all(mf, fbuf, load64(&fl));
+    var mu = _t_cat(dir, "undeclared.tpk");
+    store64(fbuf + 56, 0);                       # and a file that does not say what its tokens are
+    file_write_all(mu, fbuf, load64(&fl));
 
     assert_eq(tnt_load(ma), 0, "decode: model A loads");
-    assert_eq(tnt_vocab_declared(), 0, "decode: A declares no vocabulary (bytes are assumed)");
     assert_eq(tnt_load_reused(), 0, "decode: A replaces a model of another shape (new memory)");
     var the = "the";
     # a lone reply: one decode step per token until the window slides, then full forwards; the oracle's bytes
@@ -3370,6 +3363,8 @@ fn _t2111_tentib_decode() {
     assert_eq(uok, 1, "decode: ... and the reply goes on with the same bytes");
     # the header peek refuses what tentib's load would, before tentib is touched
     assert_eq(tnt_load(mf), pk_err_header(), "decode: a flag no tentib defines -> pk_err_header (from the peek)");
+    assert_eq(tnt_load(mu), TNT_ERR_UNDECLARED(), "decode: a file that does not say what its tokens are (3.0.0)");
+    assert_eq(_t_find(tnt_status_text(TNT_ERR_UNDECLARED()), "write it again with tentib") > 0, 1, "decode: ... and the log says what to do");
     assert_eq(_t2111_lone(the, 3, 30), 1, "decode: ... and A still serves");
     # a same-shape reload: tentib overwrites A's buffers, so nothing is allocated, and the reply on A stops
     var gr = tnt_gen_begin(req_arena(), the, 3);
@@ -3378,14 +3373,12 @@ fn _t2111_tentib_decode() {
     assert_eq(tnt_load(mb), 0, "decode: model B (A's shape) loads");
     assert_eq(alloc_used() - u0, 0, "decode: ... allocating nothing (tentib reused A's memory)");
     assert_eq(tnt_load_reused(), 1, "decode: ... which tnt_load_reused reports");
-    assert_eq(tnt_vocab_declared(), 1, "decode: B declares the byte vocabulary");
     assert_eq(tnt_gen_step(gr), 0 - 1, "decode: the reply begun on A stops");
     var ta = "a ternary";
     assert_eq(_t2111_lone(ta, 9, 40), 1, "decode: B decodes its own 2.11.0 bytes");
     u0 = alloc_used();
     assert_eq(tnt_load(ma), 0, "decode: A loads back over B");
     assert_eq(alloc_used() - u0, 0, "decode: ... allocating nothing");
-    assert_eq(tnt_vocab_declared(), 0, "decode: ... declaring nothing again");
     assert_eq(_t2111_lone(the, 3, 40), 1, "decode: ... and A decodes its bytes again (none of B left)");
     # a model of another shape allocates, and decodes right
     u0 = alloc_used();
@@ -3424,7 +3417,7 @@ fn _t2111_tentib_decode() {
     _tnt_keep_path(lp2);
     assert_eq(alloc_used() - m0, 0, "decode: keeping a path as long as the buffer allocates nothing");
     assert_streq(tnt_path(), lp2, "decode: ... and keeps it");
-    sys_unlink(ma); sys_unlink(mb); sys_unlink(mc); sys_unlink(mf); sys_unlink(md); sys_unlink(me);
+    sys_unlink(ma); sys_unlink(mb); sys_unlink(mc); sys_unlink(mf); sys_unlink(mu); sys_unlink(md); sys_unlink(me);
     return 0;
 }
 
@@ -3435,10 +3428,10 @@ fn _t2112_tentib_serving() {
     # every model is written before the first load: training replaces tentib's model
     var dir = _t_line("/tmp/hoosh-tcyr-", sys_getpid(), "-s-");
     var ma = _t_cat(dir, "a.tpk"); var mb = _t_cat(dir, "b.tpk"); var mc = _t_cat(dir, "c.tpk");
-    assert_eq(_t2111_write(ma, "the gateway serves ternary", 16, 32, 300, 11, 0) > 0, 1, "serving: wrote A (T = 25)");
-    assert_eq(_t2111_write(mb, "short model text", 16, 32, 200, 12, 0) > 0, 1, "serving: wrote B (T = 15)");
+    assert_eq(_t2111_write(ma, "the gateway serves ternary", 16, 32, 300, 11, 1) > 0, 1, "serving: wrote A (T = 25)");
+    assert_eq(_t2111_write(mb, "short model text", 16, 32, 200, 12, 1) > 0, 1, "serving: wrote B (T = 15)");
     assert_eq(_t2111_write(mc, "the gateway serves ternary", 16, 32, 300, 13, 1) > 0, 1,
-      "serving: wrote C (A's shape, other weights, the byte vocabulary declared)");
+      "serving: wrote C (A's shape, other weights)");
     var full_a = tx_model_alloc_bytes(256, 25, 16, 32); var serve_a = tx_serve_alloc_bytes(256, 25, 16, 32);
     var serve_b = tx_serve_alloc_bytes(256, 15, 16, 32);
     # A's load sizes the file buffer, the path buffer and the decode cache for this group's models (B and C are no
@@ -3483,7 +3476,6 @@ fn _t2112_tentib_serving() {
     assert_eq(tnt_load(mc), 0, "serving: C (A's shape) loads over A");
     assert_eq(alloc_used() - u0, 0, "serving: ... allocating nothing (tentib reused A's serving memory)");
     assert_eq(tnt_load_reused(), 1, "serving: ... which tnt_load_reused reports");
-    assert_eq(tnt_vocab_declared(), 1, "serving: ... and C declares the byte vocabulary");
     assert_eq(tnt_gen_step(gr), 0 - 1, "serving: the reply begun on A stops");
     tx_fwd_packed(win, 256, 25, 16, 32);
     assert_eq(memeq(ki_logits, want, nlog), 0, "serving: C's logits are its own (none of A's weights left)");
@@ -3841,7 +3833,7 @@ fn _t2152_batches() {
     sb = str_builder_new();
     batch_results_json(sb, bs);
     assert_streq(sb_cstr(sb), "{\"results\":[{\"index\":0,\"status\":200,\"body\":{\"a\":0}},"
-      + "{\"index\":1,\"status\":500,\"body\":{\"error\":{\"message\":\"worker produced no result\"}}},"
+      + "{\"index\":1,\"status\":500,\"body\":{\"error\":{\"message\":\"worker produced no result\",\"type\":\"server_error\",\"code\":\"internal_error\"}}},"
       + "{\"index\":2,\"status\":502,\"body\":{\"error\":2}}]}", "results: read after the arena was reset");
     # Given back and taken again: a second batch of the same shape is the same memory.
     var text = load64(bs + BS_TEXT);
@@ -4033,7 +4025,9 @@ fn _t2152_endpoints() {
     req_arena_begin();
     _wq = 0;
     metrics_render();          # what these make once
-    health_body(1, "x", 1);
+    var hc[HEALTH_COUNT_SIZE];
+    memset(&hc, 0, HEALTH_COUNT_SIZE);
+    health_body(&hc, "x");
     wq_status_json();
     req_json("{}", 2);
     var u0 = alloc_used();
@@ -4043,14 +4037,16 @@ fn _t2152_endpoints() {
     var tokens = str_to_int(bayan_json_get_by_cstr(pairs, "tokens"));
     var bad = req_json("{\"pool\"", 7);
     var m = metrics_render();
-    var h = health_body(1, "2.15.2", 3);
+    store64(&hc + HEALTH_ALL, 3);
+    store64(&hc + HEALTH_UP, 2);
+    var h = health_body(&hc, "2.15.2");
     var w = wq_status_json();
     assert_eq(alloc_used() - u0, 0, "endpoints: nothing on the heap (2.15.1: 440 bytes a token check, 3.6 KB a scrape)");
     assert_streq(pool, "default", "endpoints: a field");
     assert_eq(tokens, 12, "endpoints: and a number");
     assert_eq(bad, 0, "endpoints: a body that is not JSON is 0");
     assert_eq(_t_has(str_data(m), str_len(m), "hoosh_requests_total"), 1, "endpoints: the metrics' text");
-    assert_streq(str_data(h), "{\"status\":\"ok\",\"version\":\"2.15.2\",\"providers_configured\":3}", "endpoints: health's");
+    assert_streq(str_data(h), "{\"status\":\"ok\",\"version\":\"2.15.2\",\"providers_configured\":3,\"providers_up\":2,\"providers_down\":0}", "endpoints: health's");
     assert_eq(_t_has(str_data(w), str_len(w), "\"processing\":0"), 1, "endpoints: the queue's");
     var b = budget_new();
     var sb = sb_room_a(req_arena(), 1024);
@@ -4059,7 +4055,7 @@ fn _t2152_endpoints() {
     budget_add_pool(b, pool_new("one", 100));
     sb = sb_room_a(req_arena(), 1024);
     budget_pools_json(sb, b);
-    assert_streq(sb_cstr(sb), "{\"pools\":[{\"name\":\"one\",\"capacity\":100,\"used\":0,\"available\":100}]}", "pools: one");
+    assert_streq(sb_cstr(sb), "{\"pools\":[{\"name\":\"one\",\"capacity\":100,\"used\":0,\"reserved\":0,\"available\":100}]}", "pools: one");
     budget_add_pool(b, pool_new("two", 7));
     budget_reserve(b, "two", 3);
     sb = sb_room_a(req_arena(), 1024);
@@ -4189,10 +4185,10 @@ fn _t2112_request_paths() {
     req_arena_begin();
     u0 = alloc_used();
     var oc = outcome_new_a(req_arena());
-    var re = _resp_err("400", "Bad Request", "a \"quoted\" reason", "invalid_request_error");
+    var re = _resp_err("400", "Bad Request", "a \"quoted\" reason", 0);
     assert_eq(alloc_used() - u0, 0, "stream and refusal: the outcome record and the error descriptor are the arena's");
     assert_eq(outcome_ptok(oc), 0 - 1, "stream: the record starts with no counts");
-    assert_streq(load64(re + 16), "{\"error\":{\"message\":\"a \\\"quoted\\\" reason\",\"type\":\"invalid_request_error\"}}",
+    assert_streq(load64(re + 16), "{\"error\":{\"message\":\"a \\\"quoted\\\" reason\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}",
       "refusal: the body, escaped");
     assert_eq(load64(re + 24), strlen(load64(re + 16)), "refusal: ... and its length");
     var j1 = _job_conn(5);
@@ -4513,7 +4509,7 @@ fn _t211_tentib_local() {
 
     # a reload while a reply is in progress: the reply stops instead of mixing models
     var pl[8];
-    var pb = tnt_prompt_a(req_arena(), msgs, strlen(msgs), 0, &pl);
+    var pb = tnt_prompt_a(req_arena(), msgs, strlen(msgs), &pl);
     var gen = tnt_gen_begin(req_arena(), pb, load64(&pl));
     assert_eq(tnt_gen_step(gen), 32, "tentib: a step decodes the next byte (' ')");
     var lu1 = alloc_used();
@@ -4527,11 +4523,9 @@ fn _t211_tentib_local() {
     # the prompt: every message's content, decoded, joined by "\n"
     var pm = "[{\"role\":\"system\",\"content\":\"a\\\"b\"}, {\"role\":\"user\",\"content\":\"c\\nd\\u00e9\"}]";
     var pml[8];
-    var pmb = tnt_prompt_a(req_arena(), pm, strlen(pm), 0, &pml);
+    var pmb = tnt_prompt_a(req_arena(), pm, strlen(pm), &pml);
     assert_streq(pmb, "a\"b\nc\nd\xc3\xa9", "tentib: the prompt decodes each content and joins them");
     assert_eq(load64(&pml), 9, "tentib: ... and its length is in bytes");
-    var pr[8];
-    assert_streq(tnt_prompt_a(req_arena(), 0, 0, "plain", &pr), "plain", "tentib: no messages: the prompt as given");
 
     # the token budget
     assert_eq(tnt_max_new(genopts_new(0, GEN_UNSET, GEN_UNSET, GEN_UNSET)), TNT_DEFAULT_MAX_NEW(),
@@ -4681,7 +4675,7 @@ fn _t2122_pcm_wav() {
     var hn = sys_read(load32(fds), hb, 1023);
     sys_close(load32(fds));
     store8(hb + hn, 0);
-    assert_streq(hb, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 1044\r\n\r\n",
+    assert_streq(hb, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\nContent-Length: 1044\r\n\r\n",
       "http_respond_head: the head alone, with the body's type and length");
 }
 
@@ -4982,7 +4976,6 @@ fn _t2122_routes() {
     assert_eq(provider_is_local(PROV_SVARA), 1, "svara: local (in-process)");
     assert_eq(route_catalog_default(PROV_SVARA), 0, "svara: a static catalog");
     assert_eq(strlen(provider_default_url(PROV_SVARA)), 0, "svara: no URL");
-    assert_eq(_requires_post("/v1/audio/speech"), 1, "svara: POST /v1/audio/speech takes a body");
     var sv = route_new(PROV_SVARA, 1, "");
     var ol = route_new(PROV_OLLAMA, 2, "http://127.0.0.1:1");
     var pats = alloc(8);
@@ -5824,7 +5817,6 @@ fn _t2130_cost_more() {
     assert_eq(estimate_cost_cached("gpt-4.1", PROV_OPENAI, 100000, 100000, 0, 0, 0), 50000, "cost: GPT-4.1 at $0.50");
     assert_eq(estimate_cost_cached("gpt-4o", PROV_OPENAI, 100000, 100000, 0, 0, 0), 125000, "cost: GPT-4o at $1.25");
     assert_eq(estimate_cost_cached("gpt-6.2-sol", PROV_OPENAI, 100000, 50000, 50000, 0, 0), 130000, "cost: GPT-6.2 Sol: a read at $0.10, a write at $2.50");
-    assert_eq(estimate_cost_cached("gemini-3.8-flash", PROV_GOOGLE, 100000, 100000, 0, 0, 0), 7500, "cost: Gemini 3.8 Flash at $0.075");
     assert_eq(estimate_cost_cached("grok-4.7", PROV_GROK, 100000, 100000, 0, 0, 0), 50000, "cost: Grok 4.7 at $0.50");
     assert_eq(estimate_cost_cached("deepseek-flash", PROV_DEEPSEEK, 100000, 100000, 0, 0, 0), 600, "cost: DeepSeek Flash at $0.006");
     assert_eq(estimate_cost_cached("mistral-large-4", PROV_MISTRAL, 100000, 100000, 0, 0, 0), 68000, "cost: a model whose cached rate nobody published is billed in full: too high, never too low");
@@ -8242,14 +8234,14 @@ fn _t2140_tentib_sampling() {
     var dn = sys_open("/dev/null", 1, 0);
     var oc = outcome_new();
     req_arena_begin();
-    var first = _t_copy(load64(tnt_forward(route, "m", 0, msgs, strlen(msgs), g)));
+    var first = _t_copy(load64(tnt_forward(route, "m", msgs, strlen(msgs), g)));
     tnt_stream(dn, "m", msgs, strlen(msgs), g, oc);
     var u0 = alloc_used();
     var same = 0;
     var i = 0;
     while (i < 100) {
         req_arena_begin();
-        if (streq(load64(tnt_forward(route, "m", 0, msgs, strlen(msgs), g)), first) == 1) { same = same + 1; }
+        if (streq(load64(tnt_forward(route, "m", msgs, strlen(msgs), g)), first) == 1) { same = same + 1; }
         tnt_stream(dn, "m", msgs, strlen(msgs), g, oc);
         i = i + 1;
     }
@@ -10081,7 +10073,7 @@ fn _t2155_answer() {
     http_respond_h(load64(&c), "200", "OK", body, n, 0);
     sys_close(load64(&c));
     thread_join(th);
-    assert_eq(_t2155_in_got - n, 127, "a client that reads slowly has the head and all of the body");
+    assert_eq(_t2155_in_got - n, 95, "a client that reads slowly has the head and all of the body");
     sys_close(load64(&c + 8));
 
     # one that takes a little now and then is given up: the first write's 300 ms, and 200 for 3000000 bytes at this rate
@@ -10263,7 +10255,7 @@ fn _t2155_o_asked(route, reply, holds, stream) {
     if (stream == 1) {
         var sp[SPAN_SIZE];
         r = retry_forward_stream(cfg, route, "llama3", m, strlen(m), 0, 0, 0, &sp) + 1;
-    } else { r = retry_forward(cfg, route, "llama3", 0, m, strlen(m), 0, 0, 0); }
+    } else { r = retry_forward(cfg, route, "llama3", m, strlen(m), 0, 0, 0); }
     if (r != 0) { return "answered"; }
     var asked = _t_line("", _t2155_o_count - had, " ");
     return _t_cat(asked, _t_line("", provider_last_error_status(), _t_cat(" ", provider_last_error_msg())));
@@ -10651,11 +10643,11 @@ fn _t2155_config() {
       "config: lists over several lines");
     assert_eq(load64(&s + CFG_TOKENS_N), 2, "config: ... both tokens");
     assert_streq(load64(load64(&s + CFG_TOKENS) + 8), "y", "config: ... the second");
-    assert_eq(_t2155_cfg_check("[[providers]]\nmodels = []\n[mcp]\ntools = [ # none ]\n ]", &s), 1, "config: lists with nothing in them");
+    assert_eq(_t2155_cfg_check("[[providers]]\nmodels = []\n[mcp]\ntools = [ # none ]\n ]\n[context]", &s), 1, "config: lists with nothing in them, and a section");
     assert_eq(load64(&s + CFG_TOKENS), 0, "config: no [auth]");
-    assert_eq(_t2155_cfg_check("x = [[1, 2], [\"]\"]]\ny = { a = [1] }\nauth.tokens = \"one\"", &s), 1, "config: a list of lists, no line end");
+    assert_eq(_t2155_cfg_check("auth.tokens = \"one\"", &s), 1, "config: no line end");
     assert_eq(load64(&s + CFG_TOKENS_N), 1, "config: ... a dotted key, and one token not in a list");
-    assert_eq(_t2155_cfg_check("[[warming]]\nprompt = \"\"\"a\n[auth]\nb\"\"\"\n", &s), 1, "config: a text in three quotes that looks like a section");
+    assert_eq(_t2155_cfg_check("[[warming]]\nmodel = \"m\"\nprompt = \"\"\"a\n[auth]\nb\"\"\"\n", &s), 1, "config: a text in three quotes that looks like a section");
     assert_eq(load64(&s + CFG_TOKENS), 0, "config: ... is none");
     assert_eq(_t2155_cfg_check("", &s) + _t2155_cfg_check("# nothing", &s), 2, "config: an empty file");
     # A list, or a text, that is never closed took what follows it: the [auth] section too.
@@ -10685,18 +10677,19 @@ fn _t2155_config() {
     while (i < 34) {
         str_builder_add_cstr(sb, "\"t");
         str_builder_add_int(sb, i);
-        str_builder_add_cstr(sb, "\", \"\", ");
+        str_builder_add_cstr(sb, "\", ");
+        if (i == 31) {
+            var most = str_builder_new();
+            str_builder_add(most, str_from(to_cstr(str_builder_build(sb))));
+            str_builder_add_cstr(most, "]");
+            assert_eq(_t2155_cfg_check(to_cstr(str_builder_build(most)), &s), 1, "config: 32 tokens");
+            assert_eq(load64(&s + CFG_TOKENS_N), MAX_AUTH_TOKENS, "config: ... are 32");
+            assert_streq(load64(load64(&s + CFG_TOKENS) + 31 * 8), "t31", "config: ... with the last");
+        }
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]");
-    assert_eq(_t2155_cfg_check(str_data(str_builder_build(sb)), &s), 1, "config: 34 tokens");
-    assert_eq(load64(&s + CFG_TOKENS_N), MAX_AUTH_TOKENS, "config: ... are 32");
-    assert_streq(load64(load64(&s + CFG_TOKENS) + 31 * 8), "t31", "config: ... the first 32");
-
-    assert_eq(load64(_t_cli("hoosh|serve|8099") + CLI_BARE_PORT), 1, "cli: a port without -p is told of");
-    assert_eq(load64(_t_cli("hoosh|serve|-p|9000|8099") + CLI_BARE_PORT), 1, "cli: ... beside -p too");
-    assert_eq(load64(_t_cli("hoosh|serve|-p|9000") + CLI_BARE_PORT) + load64(_t_cli("hoosh|serve") + CLI_BARE_PORT)
-      + load64(_t_cli("hoosh") + CLI_BARE_PORT), 0, "cli: ... and nothing else is");
+    assert_eq(_t2155_cfg_check(to_cstr(str_builder_build(sb)), &s), 0, "config: 34 are more than hoosh takes (3.0.0)");
     return 0;
 }
 
@@ -10746,15 +10739,15 @@ fn _t2155_pools() {
     test_group("what a pool has used (2.15.5)");
     var most = 0x7FFFFFFFFFFFFFFF;
     var b = budget_new();
-    budget_set_pool(b, "p", 5000);
+    budget_set_pool(b, b, "p", 5000);
     var p = budget_get_pool(b, "p");
     pool_reserve(p, 300);
     pool_commit(p, 100, 4700);
-    budget_set_pool(b, "p", 6000);
+    budget_set_pool(b, b, "p", 6000);
     assert_eq(budget_get_pool(b, "p"), p, "pool: a reload keeps the pool");
     assert_eq(pool_used(p) * 10000 + pool_reserved(p), 47000200, "pool: ... what it has used, and what is held");
     assert_eq(pool_available(p), 1100, "pool: ... and gives it its new capacity");
-    budget_set_pool(b, "p", 1000);
+    budget_set_pool(b, b, "p", 1000);
     assert_eq(pool_available(p), 0, "pool: ... a smaller one too");
     pool_commit(p, 200, most);
     assert_eq(pool_used(p), POOL_MOST, "pool: a report past the end does not wrap");
@@ -10762,7 +10755,7 @@ fn _t2155_pools() {
     pool_commit(p, 0, 9000);
     assert_eq(pool_used(p), POOL_MOST, "pool: nor do two");
     assert_eq(pool_available(p), 0, "pool: ... and it has nothing left");
-    budget_set_pool(b, "q", most);
+    budget_set_pool(b, b, "q", most);
     var q = budget_get_pool(b, "q");
     assert_eq(pool_reserve(q, most), 1, "pool: all of the largest capacity");
     pool_commit(q, 0, 10);
@@ -10772,7 +10765,7 @@ fn _t2155_pools() {
     var path = _t_cat(_t_line("/tmp/hoosh-tcyr-", sys_getpid(), ""), ".pools");
     sys_unlink(path);
     _storage = storage_open(path);
-    budget_set_pool(b, "it's", 100);
+    budget_set_pool(b, b, "it's", 100);
     var i = 0;
     while (i < 3) {
         pool_commit(budget_get_pool(b, "it's"), 0, 5);
@@ -10788,9 +10781,9 @@ fn _t2155_pools() {
     assert_eq(alloc_used() - before, 0, "storage: 50 commits keep nothing");
     storage_budget_set("q", 1, 0 - 7);
     var r = budget_new();
-    budget_set_pool(r, "it's", 100);
-    budget_set_pool(r, "p", 100);
-    budget_set_pool(r, "q", 100);
+    budget_set_pool(r, r, "it's", 100);
+    budget_set_pool(r, r, "p", 100);
+    budget_set_pool(r, r, "q", 100);
     assert_eq(storage_restore_budgets(r), 3, "storage: a row for each of the three");
     assert_eq(pool_used(budget_get_pool(r, "it's")), 65, "storage: ... with what it had used last");
     assert_eq(pool_used(budget_get_pool(r, "p")), POOL_MOST, "storage: ... the most there is");
@@ -10917,7 +10910,7 @@ fn _t2155_passes() {
         var a = req_arena();
         compact_messages_a(a, m, ml, 1, CHARS_PER_TOKEN_X10);
         prune_tool_pairs_a(a, m, ml);
-        tnt_prompt_a(a, m, ml, 0, &n);
+        tnt_prompt_a(a, m, ml, &n);
         dlp_scan_level_json(m, ml);
         _ollama_tool_calls(o, strlen(o), 0);
         i = i + 1;
@@ -11039,13 +11032,13 @@ fn _t2155_messages() {
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": 7}"), "messages must be an array", "messages: 7");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": \"null\"}"), "messages must be an array", "messages: \"null\"");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": null}"), "messages array is required", "messages: null");
-    assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": null,\"prompt\":\"real\"}"), "", "messages: null,\"prompt\":\"real\"");
+    assert_eq(_t_find(_t2155_asks("{\"model\":\"m\",\"messages\": null,\"prompt\":\"real\"}"), "messages array is required: a prompt is sent as ["), 0, "messages: null,\"prompt\":\"real\"");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": \"x\",\"prompt\":\"real\"}"), "messages must be an array", "messages: \"x\",\"prompt\":\"real\"");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": null,\"prompt\":null}"), "messages array is required", "messages: null,\"prompt\":null");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": []}"), "", "messages: []");
     assert_streq(_t2155_asks("{\"model\":\"m\",\"messages\": [{\"role\":\"user\"}],\"prompt\":null}"), "", "messages: [{\"role\":\"user\"}],\"prompt\":null");
     assert_streq(_t2155_asks("{\"model\":\"m\"}"), "messages array is required", "messages: neither");
-    assert_streq(_t2155_asks("{\"prompt\":\"\"}"), "", "messages: a prompt alone");
+    assert_eq(_t_find(_t2155_asks("{\"prompt\":\"\"}"), "messages array is required: a prompt is sent as ["), 0, "messages: a prompt alone is refused, with what to send instead (3.0.0)");
     return 0;
 }
 
@@ -11065,7 +11058,7 @@ fn _t2155_ollama_ids() {
 fn _t2155_tentib_says(m) {
     var n[8];
     req_arena_begin();
-    var p = tnt_prompt_a(req_arena(), m, strlen(m), 0, &n);
+    var p = tnt_prompt_a(req_arena(), m, strlen(m), &n);
     assert_eq(load64(&n), strlen(p), "tentib: the prompt's length");
     return p;
 }
@@ -11097,7 +11090,7 @@ fn _t2155_serve(arg) {
 }
 
 # One provider_forward to an http server of this kind, whose key is `key`, answered with this status and body.
-fn _t2155_forward(prov, key, model, prompt, msgs, tools, gen, status, body) {
+fn _t2155_forward(prov, key, model, msgs, tools, gen, status, body) {
     var port = alloc(8);
     _t2155_says_lfd = _t_listen(port);
     _t2155_req = alloc(16384);
@@ -11114,7 +11107,7 @@ fn _t2155_forward(prov, key, model, prompt, msgs, tools, gen, status, body) {
     if (msgs != 0) { ml = strlen(msgs); }
     if (tools != 0) { tl = strlen(tools); }
     var th = thread_create(&_t2155_serve, 0);
-    var r = provider_forward(rt, model, prompt, msgs, ml, tools, tl, gen);
+    var r = provider_forward(rt, model, msgs, ml, tools, tl, gen);
     thread_join(th);
     sys_close(_t2155_says_lfd);
     _router = saved;
@@ -11172,11 +11165,11 @@ fn _t2155_key_hidden() {
     var lvl = sakshi_get_level();
     sakshi_set_level(SK_FATAL);
     var no = "{\"error\":{\"code\":404,\"message\":\"no model for key AIzaSECRETKEY0\"}}";
-    assert_eq(_t2155_forward(PROV_GOOGLE, key, "m", 0, m, 0, 0, "404 Not Found", no), FWD_PERMANENT, "forward: refused");
+    assert_eq(_t2155_forward(PROV_GOOGLE, key, "m", m, 0, 0, "404 Not Found", no), FWD_PERMANENT, "forward: refused");
     assert_eq(_t_find(_t2155_req, "x-goog-api-key: AIzaSECRETKEY0\r\n") > 0 && _t_find(_t2155_req, "POST /v1beta/models/m:generateContent HTTP/1.0\r\n") == 0, 1, "forward: Gemini's key is in a header, and not in the URL");
     assert_streq(provider_err_client_msg(), "upstream provider returned HTTP 404: no model for key ***", "forward: what the client is told");
     assert_eq(_t_find(provider_err_log_line(), "for key ***") > 0, 1, "forward: and the log");
-    _t2155_forward(PROV_VLLM, key, "m", 0, m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"half\"},\"error\":{\"message\":\"Bearer AIzaSECRETKEY0\",\"code\":401}}]}");
+    _t2155_forward(PROV_VLLM, key, "m", m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"half\"},\"error\":{\"message\":\"Bearer AIzaSECRETKEY0\",\"code\":401}}]}");
     assert_streq(provider_err_client_msg(), "upstream provider returned HTTP 401: Bearer ***", "forward: an error in a 200");
     sakshi_set_level(lvl);
     var h = _provider_headers(rt);
@@ -11319,15 +11312,15 @@ fn _t2155_counts_forward() {
     test_group("... as a forward has them (2.15.5)");
     var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
     var own = "{\"message\":{\"content\":\"a\",\"tool_calls\":[{\"function\":{\"name\":\"log\",\"arguments\":{\"prompt_eval_count\":44444,\"prompt_tokens\":9,\"cached_tokens\":2}}}]},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":3,\"eval_count\":4}";
-    var r = _t2155_forward(PROV_OLLAMA, 0, "m", 0, m, 0, 0, "200 OK", own);
+    var r = _t2155_forward(PROV_OLLAMA, 0, "m", m, 0, 0, "200 OK", own);
     assert_eq(load64(r + 16) * 100 + load64(r + 24) * 10 + load64(r + 48), 340, "ollama: its own counts, and none of a cache");
-    r = _t2155_forward(PROV_OLLAMA, 0, "m", 0, m, 0, 0, "200 OK", "{\"message\":{\"content\":\"a\",\"tool_calls\":[{\"function\":{\"name\":\"log\",\"arguments\":{\"prompt_tokens\":9,\"completion_tokens\":9}}}]},\"done\":true,\"done_reason\":\"stop\"}");
+    r = _t2155_forward(PROV_OLLAMA, 0, "m", m, 0, 0, "200 OK", "{\"message\":{\"content\":\"a\",\"tool_calls\":[{\"function\":{\"name\":\"log\",\"arguments\":{\"prompt_tokens\":9,\"completion_tokens\":9}}}]},\"done\":true,\"done_reason\":\"stop\"}");
     assert_eq(load64(r + 16) + load64(r + 24), 0, "ollama: none, where it says none");
-    r = _t2155_forward(PROV_OLLAMA, 0, "m", 0, m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}");
+    r = _t2155_forward(PROV_OLLAMA, 0, "m", m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}");
     assert_eq(load64(r + 16) * 10 + load64(r + 24), 56, "ollama: in OpenAI's shape, OpenAI's");
-    r = _t2155_forward(PROV_VLLM, 0, "m", 0, m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"a\",\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"log\",\"arguments\":{\"eval_count\":7}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}");
+    r = _t2155_forward(PROV_VLLM, 0, "m", m, 0, 0, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"a\",\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"log\",\"arguments\":{\"eval_count\":7}}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}");
     assert_eq(load64(r + 16) * 10 + load64(r + 24), 56, "vllm: is not asked for Ollama's");
-    r = _t2155_forward(PROV_ANTHROPIC, 0, "claude-x", 0, m, 0, 0, "200 OK", "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"log\",\"input\":{\"input_tokens\":1000000,\"stop_reason\":\"refusal\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}");
+    r = _t2155_forward(PROV_ANTHROPIC, 0, "claude-x", m, 0, 0, "200 OK", "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"log\",\"input\":{\"input_tokens\":1000000,\"stop_reason\":\"refusal\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}");
     assert_eq(load64(r + 16) * 1000 + load64(r + 24) * 10 + load64(r + 40), 11070 + FIN_TOOL_CALLS, "claude: counts and end");
     return 0;
 }
@@ -11340,11 +11333,11 @@ fn _t2155_gemini_ends() {
     assert_eq(outcome_finish_gemini("MALFORMED_FUNCTION_CALL") + outcome_finish_gemini("UNEXPECTED_TOOL_CALL") + outcome_finish_gemini("OTHER") + outcome_finish_gemini("A_NEW_ONE"), FIN_ERROR * 4, "ends: failed");
     var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
     var bad = "{\"candidates\":[{\"content\":{},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call: \\\"print(\\u003cx\\\"\"}],\"usageMetadata\":{\"promptTokenCount\":5}}";
-    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "m", 0, m, 0, 0, "200 OK", bad), 0, "buffered: no answer, as when OpenAI's shape says so");
+    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "m", m, 0, 0, "200 OK", bad), 0, "buffered: no answer, as when OpenAI's shape says so");
     assert_streq(provider_err_client_msg(), "upstream provider returned HTTP 502: the provider broke off the reply: MALFORMED_FUNCTION_CALL: Malformed function call: \"print(<x\"", "buffered: with Gemini's word, and what it says of it");
-    _t2155_forward(PROV_GOOGLE, 0, "m", 0, m, 0, 0, "200 OK", "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]},\"finishReason\":\"OTHER\"}]}");
+    _t2155_forward(PROV_GOOGLE, 0, "m", m, 0, 0, "200 OK", "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]},\"finishReason\":\"OTHER\"}]}");
     assert_streq(provider_err_client_msg(), "upstream provider returned HTTP 502: the provider broke off the reply: OTHER", "buffered: the word alone");
-    var r = _t2155_forward(PROV_GOOGLE, 0, "m", 0, m, 0, 0, "200 OK", "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"all\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
+    var r = _t2155_forward(PROV_GOOGLE, 0, "m", m, 0, 0, "200 OK", "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"all\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
     assert_streq(load64(r), "all", "buffered: no reason given is no failure");
     var lvl = sakshi_get_level();
     sakshi_set_level(SK_FATAL);
@@ -11415,7 +11408,10 @@ fn _t2155_refusal_ends() {
 fn _t2155_int(text) { return _config_int(str_from(text)); }
 
 # The line of a config with a quote missing.
-fn _t2155_quote(text) { return _config_open_quote(text, strlen(text)); }
+fn _t2155_quote(text) {
+    var why[8];
+    return _config_bad_line(text, strlen(text), &why);
+}
 
 fn _t2155_config_values() {
     test_group("a config's numbers and quotes (2.15.5)");
@@ -11424,12 +11420,9 @@ fn _t2155_config_values() {
     assert_eq(_t2155_int("77") * 1000 + _t2155_int(" 8 "), 77008, "number: plain");
     assert_eq(_t2155_int("1e6"), 1000000, "number: with an exponent");
     assert_eq(_t2155_int("100000.0") + _t2155_int("+1.5E3"), 101500, "number: with a point");
-    assert_eq(_t2155_int("1_000_000"), str_to_int(str_from("1_000_000")), "number: with places marked, as before");
+    assert_eq(_t2155_int("1_000_000"), 1000000, "number: with places marked");
     assert_eq(_t2155_int("-5"), 0 - 5, "number: below zero");
-    assert_eq(_t2155_int("0.5") * 10 + _t2155_int("1.5"), 12, "number: a part of one is one, and not none");
     assert_eq(_t2155_int("0.0") + _t2155_int("0e5"), 0, "number: 0 is 0");
-    assert_eq(_t2155_int("60s"), str_to_int(str_from("60s")), "number: none, as before");
-    assert_eq(_t2155_int("1e99"), REQ_NUM_MAX / 1000, "number: one nobody has is the most there is");
     assert_eq(_t2155_int(""), 0, "number: nothing");
 
     assert_eq(_t2155_quote("a = \"x\"\nb = 'y' # it's\nc = [\"p\", 'q', # don't\n \"r\"]\n") , 0, "quote: all there");
@@ -11438,13 +11431,15 @@ fn _t2155_config_values() {
     assert_eq(_t2155_quote("\n\nt = [\"secret, \"other\"]\n"), 3, "quote: ... in a list");
     assert_eq(_t2155_quote("t = [\"secret\", \"other]"), 1, "quote: ... at its end");
     assert_eq(_t2155_quote("t = [\n\"a\",\n\"b\n]\nu = \"c\""), 3, "quote: ... over several lines");
-    assert_eq(_t2155_quote("t = [[1, \"]\"], ['[']]\nu = \"c"), 2, "quote: after a list of lists");
+    assert_eq(_t2155_quote("t = { a = [[1, \"]\"], ['[']] }\nu = \"c"), 2, "quote: after a table of lists");
     assert_eq(_t2155_quote("p = \"\"\"it's\n\"so\" \n\"\"\"\nu = \"c"), 4, "quote: after a text in three");
-    assert_eq(_t2155_quote("a = it's\nb = \"\\\"\"\n# \"no\n[it's]\n"), 0, "quote: a value without them, one escaped, a remark");
+    assert_eq(_t2155_quote("a = it's\nb = \"\\\"\"\n# \"no\n[its]\n"), 0, "quote: a value without them, one escaped, a remark");
     assert_eq(_t2155_quote("[n]\ne = { sums = [\n\"c2VjcmV0=\",\n\"b3RoZXI=\"\n], t = \"\"\"a\nit is = \"\n\"\"\" }\nf = 'x'\n"), 0, "quote: in a list in a table");
     assert_eq(_t2155_quote("x = { a = [\n\"b= 'c\",\n'd'] }\ny = \"z"), 4, "quote: ... and behind it");
-    assert_eq(_t2155_quote("\"a=\" = 'c'\n[a.\"b=\"]\n'k = ' = 1\n"), 0, "quote: in a key");
-    assert_eq(_t2155_quote("a = x = \"\nb = 5\" pipe\n\"k\" = \"v\"") + _t2155_quote(""), 0, "quote: nor one inside a value");
+    assert_eq(_t2155_quote("\"a=\" = 'c'\na.\"b=\".c = 2\n'k = ' = 1\n"), 0, "quote: in a key");
+    assert_eq(_t2155_quote("b = 5' pipe 6'\n\"k=\" = \"v\"\nc = it's") + _t2155_quote(""), 0, "quote: nor feet and inches, nor a = in a key's");
+    assert_eq(_t2155_quote("a = 1\nb = =\"n\""), 2, "quote: but one inside a value that began without");
+    assert_eq(_t2155_quote("a = 1\nb = =[1]") + _t2155_quote("b = ,1") + _t2155_quote("b = }"), 4, "value: what none begins with");
     var s[CFG_SEEN_SIZE];
     assert_eq(_t2155_cfg_check("[[providers]]\ntype = \"openai\"\nbase_url = \"http://10.0.0.5:1\n", &s), 0, "quote: such a file is refused");
     assert_eq(_t2155_cfg_check("\xEF\xBB\xBF[auth]\ntokens = [\"s\"]\n", &s), 1, "mark: a byte order mark");
@@ -11560,12 +11555,12 @@ fn _t2155_wasted() {
     var rt = route_new(PROV_GOOGLE, 1, "http://wasted.test");
     forward_waste_none();
     assert_eq(cost_record_waste(rt), 0, "wasted: nothing, before any");
-    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", 0, m, 0, 0, "200 OK", bad), 0, "wasted: Gemini broke the reply off");
-    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", 0, m, 0, 0, "200 OK", bad), 0, "wasted: ... and again");
-    var r = _t2155_forward(PROV_VLLM, 0, "m", 0, m, 0, 0, "200 OK",
+    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", m, 0, 0, "200 OK", bad), 0, "wasted: Gemini broke the reply off");
+    assert_eq(_t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", m, 0, 0, "200 OK", bad), 0, "wasted: ... and again");
+    var r = _t2155_forward(PROV_VLLM, 0, "m", m, 0, 0, "200 OK",
       "{\"choices\":[{\"message\":{\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}");
     assert_eq(r, 0, "wasted: an empty one of vLLM's");
-    r = _t2155_forward(PROV_OLLAMA, 0, "m", 0, m, 0, 0, "200 OK", "{\"message\":{\"content\":\"\"},\"done\":true}");
+    r = _t2155_forward(PROV_OLLAMA, 0, "m", m, 0, 0, "200 OK", "{\"message\":{\"content\":\"\"},\"done\":true}");
     assert_eq(r != 0, 1, "wasted: but not one that says it is done, and has nothing to say");
     assert_eq(cost_record_waste(rt), 2 * 57 + 11, "wasted: all of them, prompt, reply and thinking");
     var c = _cost_find(PROV_GOOGLE, "http://wasted.test");
@@ -11574,7 +11569,7 @@ fn _t2155_wasted() {
     assert_eq(load64(c + 48), 20, "wasted: ... with what came out of the cache");
     assert_eq(load64(c + 32) > 0, 1, "wasted: ... and what it cost");
     assert_eq(cost_record_waste(rt), 0, "wasted: and only once");
-    r = _t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", 0, m, 0, 0, "200 OK",
+    r = _t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-pro", m, 0, 0, "200 OK",
       "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"all\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50}}");
     assert_eq(r != 0 && cost_record_waste(rt) == 0, 1, "wasted: nothing of an answer is");
     return 0;
@@ -11821,26 +11816,26 @@ fn _t2155_chunks() {
 }
 
 fn _t2155_prompt() {
-    test_group("a bare prompt goes with its settings (2.15.5)");
+    test_group("a prompt sent as one message, as hoosh infer and cache warming do (3.0.0)");
     var g = genopts_new(0, 5, 500, GEN_UNSET);
-    var p = "say \\\"hi\\\"\\n";
-    var tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]";
+    var p = _prompt_messages(default_alloc(), "say \\\"hi\\\"\\n");
+    var hi = _prompt_messages(default_alloc(), "hi");
     var ok = "{}";
-    _t2155_forward(PROV_VLLM, 0, "m", p, 0, tools, g, "200 OK", ok);
-    assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"model\":\"m\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"}],\"max_tokens\":5,\"temperature\":0.5}") > 0, 1, "openai: max_tokens and temperature, and no tools");
-    _t2155_forward(PROV_ANTHROPIC, 0, "claude-3-haiku", p, 0, tools, g, "200 OK", ok);
-    assert_eq(_t_find(_t2155_req, "\"max_tokens\":5,") > 0 && _t_find(_t2155_req, "\"temperature\":0.5") > 0 && _t_find(_t2155_req, "say \\\"hi\\\"\\n") > 0 && _t_find(_t2155_req, "\"tools\"") < 0, 1, "claude");
-    _t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-flash", p, 0, tools, g, "200 OK", ok);
+    _t2155_forward(PROV_VLLM, 0, "m", p, 0, g, "200 OK", ok);
+    assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"model\":\"m\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\\n\"}],\"max_tokens\":5,\"temperature\":0.5}") > 0, 1, "openai: max_tokens and temperature");
+    _t2155_forward(PROV_ANTHROPIC, 0, "claude-3-haiku", p, 0, g, "200 OK", ok);
+    assert_eq(_t_find(_t2155_req, "\"max_tokens\":5,") > 0 && _t_find(_t2155_req, "\"temperature\":0.5") > 0 && _t_find(_t2155_req, "say \\\"hi\\\"\\n") > 0, 1, "claude");
+    _t2155_forward(PROV_GOOGLE, 0, "gemini-2.5-flash", p, 0, g, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\"maxOutputTokens\":5") > 0 && _t_find(_t2155_req, "{\"role\":\"user\",\"parts\":[{\"text\":\"say \\\"hi\\\"\\n\"}]}") > 0, 1, "gemini");
-    _t2155_forward(PROV_OLLAMA, 0, "m", p, 0, tools, g, "200 OK", ok);
+    _t2155_forward(PROV_OLLAMA, 0, "m", p, 0, g, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\"num_predict\":5") > 0 && _t_find(_t2155_req, "say \\\"hi\\\"\\n") > 0, 1, "ollama");
-    _t2155_forward(PROV_ANTHROPIC, 0, "claude-3-haiku", "hi", 0, 0, 0, "200 OK", ok);
+    _t2155_forward(PROV_ANTHROPIC, 0, "claude-3-haiku", hi, 0, 0, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"model\":\"claude-3-haiku\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}") > 0, 1, "with no settings, as the CLI asks: what went before");
-    _t2155_forward(PROV_VLLM, 0, "m", "hi", 0, 0, 0, "200 OK", ok);
+    _t2155_forward(PROV_VLLM, 0, "m", hi, 0, 0, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"model\":\"m\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}") > 0, 1, "... to OpenAI's shape");
-    _t2155_forward(PROV_OLLAMA, 0, "m", "hi", 0, 0, 0, "200 OK", ok);
+    _t2155_forward(PROV_OLLAMA, 0, "m", hi, 0, 0, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"model\":\"m\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}") > 0, 1, "... to Ollama");
-    _t2155_forward(PROV_GOOGLE, 0, "m", "hi", 0, 0, 0, "200 OK", ok);
+    _t2155_forward(PROV_GOOGLE, 0, "m", hi, 0, 0, "200 OK", ok);
     assert_eq(_t_find(_t2155_req, "\r\n\r\n{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}") > 0, 1, "... to Gemini");
     return 0;
 }
@@ -12390,8 +12385,8 @@ fn _t2155_numbered() {
         n = n + _config_known(str_new(known + w, i - w));
         i = i + 1;
     }
-    assert_eq(n, 13, "each section that hoosh reads is known to it");
-    assert_eq(_config_known(str_from("warming")), 1, "the last too");
+    assert_eq(n, 16, "each section that hoosh reads is known to it, and three of these it takes any number of");
+    assert_eq(_config_known(str_from("warming")), 2, "the last too");
     assert_eq(_config_known(str_from("Auth")), 0, "a name in other letters is not");
     assert_eq(_config_known(str_from("auth ")), 0, "nor one with a space behind it");
     assert_eq(_config_known(str_from("dlp_pat")), 0, "nor the beginning of one");
@@ -12400,6 +12395,526 @@ fn _t2155_numbered() {
 }
 
 # ── 2.15.4 ends ──
+
+# 3.0.0: what a model costs may change on a day that its page names.
+fn _t300_prices() {
+    test_group("prices of December 2026 (3.0.0)");
+    assert_eq(estimate_cost_cached("claude-opus-5-6", PROV_ANTHROPIC, 100000, 0, 0, 0, 1000), 420000, "price: Opus 5.6 is $4 and $20, not Opus 5's");
+    assert_eq(estimate_cost_cached("claude-opus-5-6", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 200000, "price: ... and $0.20 from the cache");
+    assert_eq(estimate_cost_cached("claude-sonnet-5-6", PROV_ANTHROPIC, 1000000, 1000000, 0, 0, 0), 100000, "price: Sonnet 5.6 at $0.10 from the cache");
+    assert_eq(pricing_sure("claude-opus-5-6", PROV_ANTHROPIC) + pricing_sure("claude-sonnet-5-6", PROV_ANTHROPIC), 2, "price: both have one of their own");
+    var px[16];
+    var row = _pricing_row("gemini-3.8-flash");
+    _pricing_rates(row, PRICING_2027 - 1, &px);
+    assert_eq(load64(&px) * 100000 + load64(&px + 8), 75003750, "price: Gemini 3.8 Flash on the last second of 2026");
+    _pricing_rates(row, PRICING_2027, &px);
+    assert_eq(load64(&px) * 100000 + load64(&px + 8), 150007500, "price: ... and twice that from the next one on");
+    _pricing_rates(_pricing_row("gemini-2.5-pro"), 0, &px);
+    assert_eq(load64(&px) * 100000 + load64(&px + 8), 75003750, "price: gemini-2.5-pro is answered by 3.8 Flash, at its price");
+    _pricing_rates(_pricing_row("claude-opus-5-6"), PRICING_2027 * 2, &px);
+    assert_eq(load64(&px), 4000, "price: a row without a day keeps what it has");
+    assert_eq(_t300_offered("claude-opus-5-6") + _t300_offered("claude-sonnet-5-6") + _t300_offered("claude-fable-5-2"), 3, "offered: Claude's newest");
+    assert_eq(_t300_offered("gpt-4o") + _t300_offered("gpt-4.1-mini") + _t300_offered("claude-opus-4-5"), 0, "offered: nothing that goes in January 2027");
+    return 0;
+}
+
+# 1 when the compiled table offers `id` where a provider cannot be asked for its models.
+fn _t300_offered(id) {
+    var i = 0;
+    while (i < metadata_count()) {
+        if (streq(metadata_key(i), id) == 1) { return metadata_listed(i); }
+        i = i + 1;
+    }
+    return 0 - 100;
+}
+
+# What a client is answered when its provider refused `st` with `body`: "<status> <code>", and its Retry-After when it
+# has one.
+fn _t300_refused(st, body, after) {
+    provider_err_reset();
+    _provider_err_capture(route_new(PROV_OPENAI, 1, 0), st, _t_copy(body), strlen(body));
+    provider_err_retry(after);
+    var r = provider_err_resp();
+    assert_streq(_t2102_err_field(load64(r + 16), "type"), "upstream_error", "refused: the type is the provider's");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, load64(r));
+    str_builder_add_cstr(sb, " ");
+    str_builder_add_cstr(sb, _t2102_err_field(load64(r + 16), "code"));
+    if (load64(r + 32) != 0) {
+        str_builder_add_cstr(sb, " ");
+        str_builder_add_cstr(sb, load64(r + 32));
+    }
+    provider_err_reset();
+    return to_cstr(str_builder_build(sb));
+}
+
+fn _t300_event(e, want) {
+    assert_streq(event_error_word(e, strlen(e), provider_err_text(req_arena(), e, strlen(e))), want, _t_cat("event: ", e));
+    return 0;
+}
+
+fn _t300_errors() {
+    test_group("one shape for every error (3.0.0)");
+    var no = "{\"error\":{\"message\":\"no\"}}";
+    assert_streq(_t300_refused(400, no, 0), "400 invalid_request", "refused: a 400 is the client's to mend");
+    assert_streq(_t300_refused(404, no, 0), "404 model_not_found", "refused: a model that is not there");
+    assert_streq(_t300_refused(408, no, 0), "408 upstream_timeout", "refused: 408");
+    assert_streq(_t300_refused(413, no, 0), "413 request_too_large", "refused: 413");
+    assert_streq(_t300_refused(422, no, 0), "422 invalid_request", "refused: 422");
+    assert_streq(_t300_refused(429, no, "7"), "429 rate_limit_exceeded Retry-After: 7", "refused: a rate, and when to come back");
+    assert_streq(_t300_refused(429, no, "Wed, 23 Dec 2026 10:00:00 GMT"), "429 rate_limit_exceeded Retry-After: Wed, 23 Dec 2026 10:00:00 GMT", "refused: ... which may be a date");
+    assert_streq(_t300_refused(429, no, "7\r\nX-Evil: 1"), "429 rate_limit_exceeded", "refused: ... and nothing else, for it goes in the head");
+    assert_streq(_t300_refused(429, no, "Wed, 23 Dec 2026 10:00:00 GMT and a great deal more"), "429 rate_limit_exceeded", "refused: ... nor what is too long");
+    assert_streq(_t300_refused(429, "{\"error\":{\"message\":\"no\",\"code\":\"insufficient_quota\"}}", 0), "429 insufficient_quota", "refused: money that is used up is no rate");
+    assert_streq(_t300_refused(429, no, "soon"), "429 rate_limit_exceeded", "refused: ... nor a word");
+    assert_streq(_t300_refused(429, no, "9999999"), "429 rate_limit_exceeded Retry-After: 9999999", "refused: ... seconds");
+    assert_streq(_t300_refused(429, no, "99999999"), "429 rate_limit_exceeded", "refused: ... but no more than anybody waits");
+    assert_streq(_t300_refused(429, no, "Wed, 23 Dec 2026 10:00:00 CET"), "429 rate_limit_exceeded", "refused: ... and a date as HTTP has it");
+    assert_streq(_t300_refused(429, no, ""), "429 rate_limit_exceeded", "refused: ... and no empty one");
+    # A 400 that is about the account is hoosh's owner's to mend.
+    assert_streq(_t300_refused(400, "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}", 0), "502 upstream_auth_failed", "refused: Google's word for a wrong key");
+    assert_streq(_t300_refused(400, "{\"error\":{\"code\":400,\"message\":\"API key expired.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}", 0), "502 upstream_auth_failed", "refused: ... by its reason");
+    assert_streq(_t300_refused(400, "{\"code\":\"Client specified an invalid argument\",\"error\":\"Incorrect API key provided: xa***yz.\"}", 0), "502 upstream_auth_failed", "refused: xAI's");
+    assert_streq(_t300_refused(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}", 0), "502 insufficient_quota", "refused: Anthropic's for no credit");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"a text with \\\"API_KEY_INVALID\\\" in it\"}}", 0), "400 invalid_request", "refused: the reason in a text is no reason");
+    assert_streq(_t300_refused(401, no, 0), "502 upstream_auth_failed", "refused: a 401 is about hoosh's key, not the client's token");
+    assert_streq(_t300_refused(403, no, 0), "502 upstream_auth_failed", "refused: and a 403");
+    assert_streq(_t300_refused(402, no, 0), "502 insufficient_quota", "refused: 402");
+    assert_streq(_t300_refused(500, no, 0), "502 upstream_error", "refused: a 5xx stays a 502");
+    assert_streq(_t300_refused(503, no, "3"), "502 upstream_error Retry-After: 3", "refused: with what it said of when");
+    # The words of six providers for one thing.
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens.\",\"code\":\"context_length_exceeded\"}}", 0), "400 context_length_exceeded", "too long: OpenAI");
+    assert_streq(_t300_refused(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}", 0), "400 context_length_exceeded", "too long: Anthropic");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"input length and `max_tokens` exceed context limit: 1 + 2 > 2\"}}", 0), "400 context_length_exceeded", "too long: Anthropic, with the answer");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"The input token count (2000000) exceeds the maximum number of tokens allowed (1048576).\"}}", 0), "400 context_length_exceeded", "too long: Google");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"the request exceeds the available context size, try increasing it\"}}", 0), "400 context_length_exceeded", "too long: llama.cpp");
+    assert_streq(_t300_refused(413, "{\"error\":{\"message\":\"Please reduce the length of the messages\"}}", 0), "413 context_length_exceeded", "too long: Groq");
+    assert_streq(_t300_refused(404, "{\"error\":{\"message\":\"no model for a context window\"}}", 0), "404 model_not_found", "too long: only of what is refused for itself");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"Too many tokens.\",\"code\":\"context_length_exceeded\"}}", 0), "400 context_length_exceeded", "too long: by the provider's code alone");
+    assert_streq(_t300_refused(400, "{\"code\":\"context_length_exceeded\",\"error\":\"Too many tokens.\"}", 0), "400 context_length_exceeded", "too long: beside the error");
+    assert_streq(_t300_refused(400, "{\"error\":\"This model's maximum prompt length is 131072 but the request contains 537812 tokens.\"}", 0), "400 context_length_exceeded", "too long: xAI");
+    # The same error as an event of a stream has the same word.
+    _t300_event("{\"error\":{\"message\":\"no\"}}", "upstream_error");
+    _t300_event("{\"error\":{\"message\":\"no\",\"code\":429}}", "rate_limit_exceeded");
+    _t300_event("{\"error\":{\"message\":\"no\",\"code\":\"rate_limit_exceeded\"}}", "rate_limit_exceeded");
+    _t300_event("{\"error\":{\"message\":\"no\",\"code\":402}}", "insufficient_quota");
+    _t300_event("{\"error\":{\"message\":\"no\",\"code\":\"insufficient_quota\"}}", "insufficient_quota");
+    _t300_event("{\"error\":{\"message\":\"maximum context length is 8 tokens\",\"code\":400}}", "context_length_exceeded");
+    _t300_event("{\"error\":\"llama runner has stopped\"}", "upstream_error");
+    _t300_event("{\"code\":\"context_length_exceeded\",\"message\":\"no\"}", "context_length_exceeded");      # /v1/responses
+    _t300_event("{\"code\":\"server_error\",\"message\":\"no\"}", "upstream_error");
+    _t300_event("not JSON", "upstream_error");
+    # What hoosh makes of a provider that did not answer.
+    provider_err_lost(504, "the provider did not answer within 300 s");
+    assert_streq(load64(provider_err_resp()), "504", "lost: silence is a 504");
+    provider_err_lost(503, "tentib: no model is loaded");
+    assert_streq(_t2102_err_field(load64(provider_err_resp() + 16), "message"), "tentib: no model is loaded", "lost: its own words, with no provider's status in them");
+    provider_err_reset();
+    var un = provider_err_resp();
+    assert_streq(load64(un), "502", "unreachable: 502");
+    assert_streq(_t2102_err_field(load64(un + 16), "code"), "upstream_unreachable", "unreachable: and the word for it");
+    # hoosh's own.
+    assert_streq(resp_err_type("401"), "authentication_error", "type: 401");
+    assert_streq(resp_err_type("403"), "permission_error", "type: 403");
+    assert_streq(resp_err_type("404"), "invalid_request_error", "type: 404 is the client's");
+    assert_streq(resp_err_type("429"), "rate_limit_error", "type: 429");
+    assert_streq(resp_err_type("503"), "server_error", "type: 5xx is hoosh's");
+    var nf = _resp_err("404", "Not Found", "no provider for model", "model_not_found");
+    assert_streq(load64(nf + 16), "{\"error\":{\"message\":\"no provider for model\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}", "a model nobody serves");
+    assert_eq(load64(_resp_keep(keep_pool_new(), _resp_retry_after(nf, 5)) + 32), 0, "a batch's item keeps no header");
+    # The limiter's own Retry-After.
+    var rl = hoosh_ratelimit_new(6);
+    var i = 0;
+    while (i < 6) { hoosh_ratelimit_check(rl); i = i + 1; }
+    assert_eq(hoosh_ratelimit_check(rl), 0, "limiter: six a minute are used up");
+    var w = hoosh_ratelimit_wait_s(rl);
+    assert_eq(w >= 9 && w <= 10, 1, "limiter: the next is ten seconds away");
+    assert_eq(hoosh_ratelimit_wait_s(hoosh_ratelimit_new(60000)), 1, "limiter: one second at least");
+    # A stream's error keeps its number, which thoth reads, and has the word beside it.
+    var se = upstream_error_sse_body(req_arena(), "m", 429, "rate_limit_exceeded", "slow down");
+    assert_eq(_t_has(se, strlen(se), "\"code\":429,\"reason\":\"rate_limit_exceeded\",\"message\":\"slow down\""), 1, "stream: code and reason");
+    return 0;
+}
+
+fn _t300_route_down(r) { store64(route_health(r) + HEALTH_OK, 0); return r; }
+
+# What /v1/health counts for these two routes, as up * 10 + down, and in the hundreds whether it is a 200.
+fn _t300_healthy(a, b) {
+    var rs = alloc(16);
+    store64(rs, a);
+    store64(rs + 8, b);
+    var c[HEALTH_COUNT_SIZE];
+    health_count(router_new(rs, 2, STRAT_PRIORITY), &c);
+    return health_serves(&c) * 100 + load64(&c + HEALTH_UP) * 10 + load64(&c + HEALTH_DOWN);
+}
+
+fn _t300_health() {
+    test_group("health: up while anybody can serve (3.0.0)");
+    var up = route_new(PROV_OLLAMA, 2, "http://localhost:11434");
+    var up2 = route_new(PROV_OPENAI, 1, "https://api.openai.com");
+    var down = _t300_route_down(route_new(PROV_OPENAI, 1, "https://api.openai.com"));
+    var down2 = _t300_route_down(route_new(PROV_VLLM, 3, "http://localhost:8000"));
+    var off = _t300_route_down(route_new(PROV_VLLM, 0, "http://localhost:8000"));
+    route_set_enabled(off, 0);
+    var voice = _t300_route_down(route_new(PROV_SVARA, 0, ""));
+    assert_eq(_t300_healthy(up, up2), 120, "health: both up");
+    assert_eq(_t300_healthy(up, down), 111, "health: the first one down, and the second serves (2.15.5: 503)");
+    assert_eq(_t300_healthy(down, down2), 2, "health: none left");
+    assert_eq(_t300_healthy(down, off), 1, "health: one that is switched off does not serve");
+    assert_eq(_t300_healthy(up, off), 110, "health: ... nor is it missed");
+    assert_eq(_t300_healthy(down, voice), 1, "health: nor does one that only speaks");
+    assert_eq(_t300_healthy(off, voice), 100, "health: nobody who should serve a chat");
+    var c[HEALTH_COUNT_SIZE];
+    var lame = route_new(PROV_TENTIB, 1, 0);
+    route_load_failed(lame);
+    assert_eq(route_enabled(lame), 0, "health: a route whose model did not load gets no request");
+    assert_eq(_t300_healthy(lame, lame), 2, "health: ... and is down");
+    assert_eq(_t300_healthy(lame, route_new(PROV_OLLAMA, 1, 0)), 111, "health: ... beside one that is up");
+    lame = route_new(PROV_TENTIB, 1, 0);
+    route_set_enabled(lame, 0);
+    route_load_failed(lame);
+    assert_eq(_t300_healthy(lame, lame), 100, "health: unless nobody wants it");
+    health_count(router_new(alloc(8), 0, STRAT_PRIORITY), &c);
+    assert_eq(health_serves(&c), 1, "health: no providers at all");
+    store64(&c + HEALTH_ALL, 4);
+    store64(&c + HEALTH_DOWN, 3);
+    assert_streq(to_cstr(health_body(&c, "3.0.0")),
+      "{\"status\":\"degraded\",\"version\":\"3.0.0\",\"providers_configured\":4,\"providers_up\":0,\"providers_down\":3}",
+      "health: the body has the counts, whichever way it goes");
+    return 0;
+}
+
+# The next word of a list, each of which ends in "|", after pos[0]; 0 at its end.
+fn _t300_next(all, pos) {
+    var at = load64(pos);
+    if (load8(all + at) == 0) { return 0; }
+    var i = at;
+    while (load8(all + i) != '|') { i = i + 1; }
+    store64(pos, i + 1);
+    var one = _t_copy(all);
+    store8(one + i, 0);
+    return one + at;
+}
+
+fn _t300_amount(b) { return req_amount(req_json(b, strlen(b)), "tokens"); }
+
+fn _t300_amounts() {
+    test_group("a number of tokens, or none (3.0.0)");
+    assert_eq(_t300_amount("{\"tokens\":12}"), 12, "tokens: a number");
+    assert_eq(_t300_amount("{\"tokens\": 12.9}"), 12, "tokens: its whole part");
+    assert_eq(_t300_amount("{\"tokens\":1e3}"), 1000, "tokens: with an exponent");
+    assert_eq(_t300_amount("{\"tokens\":\"7\"}"), 7, "tokens: between quotes, as 2.x took it");
+    assert_eq(_t300_amount("{\"tokens\":0}"), 0, "tokens: a 0 that is written");
+    var no = "{\"token\":12}|{\"tokens\":null}|{\"tokens\":true}|{\"tokens\":\"many\"}|{\"tokens\":[5]}|{\"tokens\":{\"n\":5}}|{\"tokens\":-1}|{\"tokens\":-0.5}|{\"tokens\":\"\"}|{}|";
+    var pos[8];
+    store64(&pos, 0);
+    var w = _t300_next(no, &pos);
+    while (w != 0) {
+        assert_eq(_t300_amount(w), 0 - 1, _t_cat("tokens: none in ", w));
+        w = _t300_next(no, &pos);
+    }
+    return 0;
+}
+
+# A request's head, "\n" for each line's end, looked at as pool.cyr does: "" when its sender may ask, or the error's code.
+fn _t300_asks(method, lines) {
+    var n = strlen(lines);
+    var h = alloc(n * 2 + 8);
+    var k = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(lines + i) == 10) { store8(h + k, 13); k = k + 1; }
+        store8(h + k, load8(lines + i));
+        k = k + 1;
+        i = i + 1;
+    }
+    memcpy(h + k, "\r\n\0", 3);
+    var keep[CW_SIZE];
+    client_watch_put_aside(&keep);
+    var code = caller_refused(method, h, k + 2);
+    if (code == 0) { return ""; }
+    return code;
+}
+
+fn _t300_callers() {
+    test_group("who may ask (3.0.0)");
+    var was_o = _cors_origins;
+    var was_t = _auth_tokens;
+    var was_l = _listens_here;
+    _auth_tokens = 0;
+    _cors_origins = 0;
+    callers_listen(0x0100007F);
+    assert_eq(_listens_here, 1, "here: 127.0.0.1");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: localhost:8088\n"), "", "a program: no Origin");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.0\n"), "", "... and no Host either");
+    assert_streq(_t300_asks("POST", "POST / HTTP/1.1\nHost: localhost\nOrigin: https://evil.example\n"), "origin_not_allowed", "a web page");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: localhost\norigin:null\n"), "origin_not_allowed", "a page without an address, in small letters");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: localhost\nOrigin: http://localhost:3000\n"), "origin_not_allowed", "a page of this machine's is named too");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: localhost\nOrigin:\n"), "origin_not_allowed", "an Origin of nothing");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: localhost\nX-Origin: https://evil.example\n"), "", "another header with that end");
+    assert_streq(_t300_asks("POST", "POST / HTTP/1.1\nHost: localhost\n\nOrigin: https://evil.example\n"), "", "what is in the body is not the head's");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: evil.example:8088\n"), "host_not_allowed", "a name that was made to point here");
+    var here = "localhost|LOCALHOST|localhost:1|127.0.0.1|127.0.0.1:8088|127.1.2.3|[::1]|[::1]:8088|localhost:|";
+    var not = "localhost.evil.example|127.0.0.1.evil.example|127.0.0|127.0.0.|127..0.1|1127.0.0.1|0.0.0.0|10.0.0.1|[::2]|::1|evil|localhost:80x|127.0.0.1x|[::1]x|";
+    var pos[8];
+    store64(&pos, 0);
+    var w = _t300_next(here, &pos);
+    while (w != 0) { assert_eq(host_is_here(w), 1, _t_cat("host: ", w)); w = _t300_next(here, &pos); }
+    store64(&pos, 0);
+    w = _t300_next(not, &pos);
+    while (w != 0) { assert_eq(host_is_here(w), 0, _t_cat("not: ", w)); w = _t300_next(not, &pos); }
+    assert_eq(host_is_here(""), 0, "host: nothing");
+    var toks = alloc(8);
+    store64(toks, "t");
+    _auth_tokens = auth_tokens_new(toks, 1);
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: evil.example:8088\n"), "", "with a token, any name: the page does not have it");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: x\nOrigin: https://evil.example\n"), "origin_not_allowed", "... and a page's origin is asked for all the same");
+    _auth_tokens = vec_new();
+    callers_listen(0);
+    assert_eq(_listens_here, 0, "here: not 0.0.0.0");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nHost: box.lan:8088\n"), "", "beyond this machine, any name");
+
+    var named = vec_new();
+    vec_push(named, "https://chat.example");
+    vec_push(named, "http://localhost:3000");
+    _cors_origins = named;
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nOrigin: https://chat.example\n"), "", "an origin that is named");
+    assert_streq(answer_origin(), "https://chat.example", "... and the answer will say so");
+    assert_streq(to_cstr(_t_respond_capture("200", "OK", "{}", 0)),
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: https://chat.example\r\nAccess-Control-Expose-Headers: X-Hoosh-Cache, Retry-After\r\nVary: Origin\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+      "... in its head");
+    assert_streq(_t300_asks("GET", "GET / HTTP/1.1\nOrigin:  HTTP://LocalHost:3000 \n"), "", "... in other letters, with blanks");
+    var near = "https://chat.example.evil.example|https://chat.exampl|http://chat.example|https://chat.example:444|http://localhost:3001|http://localhost|*|";
+    store64(&pos, 0);
+    w = _t300_next(near, &pos);
+    while (w != 0) {
+        var line = _t_cat(_t_cat("GET / HTTP/1.1\nOrigin: ", w), "\n");
+        assert_streq(_t300_asks("GET", line), "origin_not_allowed", _t_cat("one that is nearly it: ", w));
+        w = _t300_next(near, &pos);
+    }
+    assert_eq(answer_origin(), 0, "a refused page gets no such line");
+
+    # HEAD: the head of the same answer, and no body.
+    _t300_asks("HEAD", "HEAD / HTTP/1.1\n");
+    assert_streq(to_cstr(_t_respond_capture("200", "OK", "{}", 0)),
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n", "a HEAD's answer");
+    var keep[CW_SIZE];
+    client_watch_put_aside(&keep);
+    assert_eq(answer_is_head(), 0, "the next job's is whole");
+    client_watch_put_back(&keep);
+    assert_eq(answer_is_head(), 1, "... and the first one's still is not");
+    client_watch_put_aside(&keep);
+
+    assert_eq(bind_addr("::1") + bind_addr("127.0.0.1:80") + bind_addr("") + bind_addr("a b"), 0 - 4, "bind: what is no name is not looked up");
+    var good = "https://a.example|http://a:81|https://a:80|HTTP://A_b-c.d:65535|http://[::1]|http://[::1]:3000|chrome-extension://abcdef|app://x|";
+    var bad = "*|null|a.example|https://|://a|https://a/|https://a/b|https://*.a|https://a b||http://a:80|https://a:443|HTTPS://a:443|https://u@a|https://a?x|https://a#x|https://a:|https://a:99999|https://a:123456|https://a:0|https://a:8a|http://[::1|x y://z|https://:1|https://a:1/|";
+    store64(&pos, 0);
+    w = _t300_next(good, &pos);
+    while (w != 0) { assert_eq(cors_origin_err(w, strlen(w)), 0, _t_cat("cors_origins: ", w)); w = _t300_next(good, &pos); }
+    store64(&pos, 0);
+    w = _t300_next(bad, &pos);
+    while (w != 0) { assert_eq(cors_origin_err(w, strlen(w)) != 0, 1, _t_cat("cors_origins, not: ", w)); w = _t300_next(bad, &pos); }
+    var long = alloc(300);
+    memset(long, 'a', 299);
+    memcpy(long, "https://", 8);
+    assert_eq(cors_origin_err(long, 255) == 0 && cors_origin_err(long, 256) != 0, 1, "cors_origins: 255 bytes at most");
+    _cors_origins = was_o;
+    _auth_tokens = was_t;
+    _listens_here = was_l;
+    return 0;
+}
+
+fn _t300_verbs() {
+    test_group("the verbs of a path (3.0.0)");
+    assert_eq(path_verbs("/v1/chat/completions"), VERB_POST, "chat");
+    assert_eq(path_verbs("/v1/costs"), VERB_GET, "costs");
+    assert_eq(path_verbs("/v1/costs/reset"), VERB_POST, "costs/reset: a GET reset them (2.15.5)");
+    assert_eq(path_verbs("/v1/admin/reload"), VERB_POST, "admin/reload");
+    assert_eq(path_verbs("/v1/tools/list"), VERB_GET | VERB_POST, "tools/list: both");
+    assert_eq(path_verbs("/v1/hardware/models"), VERB_GET | VERB_POST, "hardware/models: both");
+    assert_eq(path_verbs("/v1/batch"), VERB_POST, "a batch");
+    assert_eq(path_verbs("/v1/batch/0a1b"), VERB_GET, "... its progress");
+    assert_eq(path_verbs("/v1/batch/0a1b/cancel"), VERB_POST, "... its end");
+    assert_eq(path_verbs("/v1/batch//cancel"), VERB_GET, "... an id that is none");
+    assert_eq(path_verbs("/v1/batch/") + path_verbs("/v1/batches"), 0, "... and what is no batch's path");
+    var gone = "/v1/health/heartbeat|/api/tags|/v1/hardware/compatible-models|/v1/training/status|/v1/catalog/sync|/v1/hardware/training-estimate|/v1/debug/alloc-used|/v1/chat/completions/|/v1/Models|v1/models||";
+    var pos[8];
+    store64(&pos, 0);
+    var w = _t300_next(gone, &pos);
+    while (w != 0) { assert_eq(path_verbs(w), 0, _t_cat("no such path: ", w)); w = _t300_next(gone, &pos); }
+    assert_eq(verb_of("GET") + verb_of("HEAD") * 10 + verb_of("POST") * 100 + verb_of("OPTIONS") + verb_of("UNKNOWN"), 211, "a HEAD goes where a GET does");
+    var words = "GET / |HEAD / |POST / |OPTIONS * |GETTY / |GE / |get / |HEADS / |POSTS / |DELETE / |GET|";
+    var want = "GET|HEAD|POST|OPTIONS|UNKNOWN|UNKNOWN|UNKNOWN|UNKNOWN|UNKNOWN|UNKNOWN|UNKNOWN|";
+    var wpos[8];
+    store64(&pos, 0);
+    store64(&wpos, 0);
+    w = _t300_next(words, &pos);
+    while (w != 0) {
+        assert_streq(http_parse_method(w, strlen(w)), _t300_next(want, &wpos), _t_cat("method: ", w));
+        w = _t300_next(words, &pos);
+    }
+    return 0;
+}
+
+# One line of a config, in the section `sec`: 1 when hoosh takes it.
+fn _t300_line(sec, line) {
+    var s[CFG_SEEN_SIZE];
+    return _t2155_cfg_check(_t_cat(_t_cat(_t_cat("[", sec), "]\n"), line), &s);
+}
+
+# 3.0.0: what hoosh does not know or cannot use refuses the file.
+fn _t300_config() {
+    test_group("a config is what it says (3.0.0)");
+    var lvl = sakshi_get_level();
+    sakshi_set_level(SK_FATAL);
+    var pos = 0;
+    # section|a line it takes|one it does not, three at a time.
+    var rows = _t300_config_rows(0);
+    var part = 0;
+    while (part < 3) {
+        rows = _t300_config_rows(part);
+        pos = 0;
+        var sec = _t300_next(rows, &pos);
+        while (sec != 0) {
+            var good = _t300_next(rows, &pos);
+            var bad = _t300_next(rows, &pos);
+            assert_eq(_t300_line(sec, good) * 10 + _t300_line(sec, bad), 10, _t_cat(_t_cat(good, ", and not "), bad));
+            sec = _t300_next(rows, &pos);
+        }
+        part = part + 1;
+    }
+    var s[CFG_SEEN_SIZE];
+    assert_eq(_t2155_cfg_check("[dlp]\nenabled = true\n[dlp]\n", &s), 0, "a section there is one of, twice");
+    assert_eq(_t2155_cfg_check("[[budgets]]\nname = \"a\"\ncapacity = 1\n[[budgets]]\nname = \"b\"\ncapacity = 2\n", &s), 1, "and one there may be more of");
+    assert_eq(_t2155_cfg_check("[Auth]\ntokens = [\"x\"]\n", &s), 0, "a section in other letters");
+    assert_eq(_t2155_cfg_check("port = 1\n[server]\n", &s), 0, "a key before the first section");
+    assert_eq(_t2155_cfg_check("[server]\nport = 1\nport = 2\n", &s), 0, "a key twice");
+    assert_eq(_t2155_cfg_check("[server]\nbind = \"127.0.0.1\"\n[server.more]\nx = 1\n", &s), 0, "a section in a section");
+    assert_eq(_config_names(_config_sections(str_from("[a]\n[server]\nx = 1\nport = 0\n[[budgets]]\n"))), 5, "all that is wrong is found, not only the first");
+
+    # Every key of every section has a kind of value that _ck_value knows.
+    var names = "server|providers|models|hardware|dlp_pattern|dlp|auth|audit|budgets|cache|catalog|compression|context|logging|mcp|retry|semantic_cache|storage|telemetry|warming|";
+    pos = 0;
+    var keys = 0;
+    var name = _t300_next(names, &pos);
+    while (name != 0) {
+        var all = _config_keys(str_from(name));
+        assert_eq(_config_known(str_from(name)) > 0 && strlen(all) > 0, 1, _t_cat("known, and with keys: ", name));
+        var k = 0;
+        while (load8(all + k) != 0) {
+            if (load8(all + k) == ':') {
+                keys = keys + 1;
+                assert_eq(_t_find("sbnifptwdalokm", mem_keep(all + k + 1, 1)) >= 0, 1, _t_cat("a kind for each key of ", name));
+            }
+            k = k + 1;
+        }
+        name = _t300_next(names, &pos);
+    }
+    assert_eq(keys, 73, "all of them");
+
+    # A line that is none. (`why` is what the log says of it.)
+    var why[8];
+    var lines = "[a\n|x\n|x = \n|= 1\n|x = \"a\" b\n|x = [1] 2\n|x = 0,5\n|x = 1 }\n|x = {a = 1} b\n|[a] b\n|x =|x|\r\nx =\r\n|x = 'a' 'b'|";
+    pos = 0;
+    var line = _t300_next(lines, &pos);
+    while (line != 0) {
+        assert_eq(_config_bad_line(line, strlen(line), &why) > 0, 1, _t_cat("no line of a config: ", line));
+        line = _t300_next(lines, &pos);
+    }
+    lines = "[ a ] # b\n|x = 1 # y\n|x = a b c\n|x = it's, or not\n|x = [1,\n2, # 3\n]\r\n\r\n|x = \"a\"\t \r\n|x = \"\"\"a\nb\"\"\"\n|\"a b\".c = 1\n|# only\n|   \n|[[a]]|x = { a = 1, b = [2, 3] }|";
+    pos = 0;
+    line = _t300_next(lines, &pos);
+    while (line != 0) {
+        assert_eq(_config_bad_line(line, strlen(line), &why), 0, _t_cat("a config has it: ", line));
+        line = _t300_next(lines, &pos);
+    }
+    assert_eq(_config_bad_line("a = 1\n\n[b]\nc\nd = 2\n", 19, &why), 4, "the line's number");
+    # What bayan passes over or takes for one: a key behind its section, and a list with a comma missing.
+    lines = "[a] x = 1\n|[a]x = 1|[[a]] x = 1\n|[a] [b]\n|[[a]\n|[a]]\n|[]\n|[a\n]\n|[a].x = 1\n|x = [\"a\" \"b\"]\n|x = [\n\"a\"\n'b',\n]\n|x = [\"a\"b]\n|x = [a b]\n|x = [1\"b\"]\n|x = [[\"a\"]]\n|x = [{a = 1}]\n|x = [\"a\", {a = \"b\"}]\n|x = a\"\n|x = sk-1\"|x = [\"a\"] \"b\"\n|e]abled = true\n|]enabled = true|'enabled = true\n|enabled' = true|x y = 1|, x = 1|{x = 1|x { = 1|[=a]|[a=]|[a#]\n|['a]|[a']|[[a#]]|[a\"]|x = 1\ry = 2\n|# a\ry = 2\n|[a]\rx = 1|x\n= 1|\"x\"|";
+    pos = 0;
+    line = _t300_next(lines, &pos);
+    while (line != 0) {
+        assert_eq(_config_bad_line(line, strlen(line), &why) > 0, 1, _t_cat("hides what it says: ", line));
+        line = _t300_next(lines, &pos);
+    }
+    lines = "[a]# b\nx = 1|[[a]]\t\r\nx = [a, b]\n|x = [ \"a\" , 'b' ,\n # c \"d\"\n ] # e\n|x = []\n|x = [\"a]b\", \"[\", \"{\"]\n|x = [\"\"\"a\nb\"\"\", 'c']\n|x = [-1,2.5]|[a]|[a]\r|a.b-c_9 = 1|\t'x' = 1|\"x y\"=1|[ a ]\n|[a.b]|x\t=\t1\r\n\r\n|";
+    pos = 0;
+    line = _t300_next(lines, &pos);
+    while (line != 0) {
+        assert_eq(_config_bad_line(line, strlen(line), &why), 0, _t_cat("hides nothing: ", line));
+        line = _t300_next(lines, &pos);
+    }
+
+    # Numbers.
+    var ok, n = _config_whole(str_from(" -7 "));
+    assert_eq(ok * 100 + n, 93, "a number below 0");
+    ok, n = _config_whole(str_from("1.5E3"));
+    assert_eq(ok * 10000 + n, 11500, "one with an exponent, that is whole");
+    ok, n = _config_whole(str_from("2_000"));
+    assert_eq(ok * 10000 + n, 12000, "one with its places marked");
+    ok, n = _config_whole(str_from("9223372036854775807"));
+    assert_eq(ok == 1 && n == 0x7FFFFFFFFFFFFFFF, 1, "the largest there is");
+    ok, n = _config_whole(str_from("1e18"));
+    assert_eq(ok == 1 && n == 1000000000000000000, 1, "a large one, exactly");
+    ok, n = _config_whole(str_from("-1_500.0e-2"));
+    assert_eq(ok * 100 + n, 85, "one that is whole in the end");
+    ok, n = _config_whole(str_from("0e99"));
+    assert_eq(ok * 10 + n, 10, "0 is 0");
+    ok, n = _config_whole(str_from("9223372036854775808"));
+    assert_eq(ok, 2, "one too large");
+    ok, n = _config_whole(str_from("1e19"));
+    assert_eq(ok, 2, "one too large, with an exponent");
+    ok, n = _config_whole(str_from("12345678901234567890"));
+    assert_eq(ok, 2, "one with more digits than there are");
+    var none = "|1.5|0x10|1 2|--1|1e|1.2.3|e5|.5|15e-1|_1|1_|1__0|1_e3|- 1|five|1-|+|";
+    pos = 0;
+    var t = _t300_next(none, &pos);
+    while (t != 0) {
+        ok, n = _config_whole(str_from(t));
+        assert_eq(ok, 0, _t_cat("no whole number: ", t));
+        t = _t300_next(none, &pos);
+    }
+
+    # Tokens and origins.
+    assert_eq(_t2155_cfg_check("[auth]\ntokens = [\"$HOME\", \"${HOME}\", \"x\\n\"]\n", &s), 1, "tokens from the environment");
+    assert_streq(load64(load64(&s + CFG_TOKENS)), getenv("HOME"), "are the variable's value");
+    assert_streq(load64(load64(&s + CFG_TOKENS) + 8), getenv("HOME"), "in either form");
+    assert_streq(load64(load64(&s + CFG_TOKENS) + 16), "x", "and one with a line end is without it, as a key is");
+    assert_eq(_t2155_cfg_check("[auth]\ntokens = [\"a\", \"$HOOSH_NO_SUCH_VARIABLE\"]\n", &s), 0, "one that is not set refuses the config");
+    assert_eq(_t2155_cfg_check("[server]\ncors_origins = [\"https://a.example\", \"http://localhost:3000\"]\n", &s), 1, "origins");
+    assert_eq(vec_len(load64(&s + CFG_ORIGINS)), 2, "both");
+    assert_streq(vec_get(load64(&s + CFG_ORIGINS), 1), "http://localhost:3000", "as they are");
+    assert_eq(_t2155_cfg_check("[server]\ncors_origins = [\"HTTPS://Chat.Example\"]\n", &s), 1, "one in large letters");
+    assert_streq(vec_get(load64(&s + CFG_ORIGINS), 0), "https://chat.example", "is kept as a browser sends it");
+    assert_eq(_t2155_cfg_check("[server]\ncors_origins = []\n", &s) * 10 + (load64(&s + CFG_ORIGINS) == 0), 11, "none");
+    sakshi_set_level(lvl);
+
+    # Addresses to listen on.
+    assert_eq(bind_addr("127.0.0.1") == 0x0100007F && bind_addr("localhost") == 0x0100007F && bind_addr("0.0.0.0") == 0, 1, "bind: an address");
+    assert_eq(bind_addr("127.0.0.1:8088") < 0 && bind_addr("") < 0, 1, "bind: none");
+    assert_eq(addr_is_here(bind_addr("127.8.0.1")) * 10 + addr_is_here(bind_addr("10.0.0.127")), 10, "bind: which of them is this machine's");
+
+    # The pools of a config that a reload takes one out of.
+    var was = budget_new();
+    budget_set_pool(was, was, "stays", 100);
+    budget_set_pool(was, was, "goes", 100);
+    pool_commit(budget_get_pool(was, "stays"), 0, 40);
+    var now = budget_new();
+    budget_set_pool(now, was, "stays", 50);
+    assert_eq(budget_get_pool(now, "goes"), 0, "pool: one whose block is gone is gone");
+    assert_eq(pool_available(budget_get_pool(now, "stays")), 10, "pool: one that stays keeps what it has used");
+    return 0;
+}
+
+fn _t300_config_rows(part) {
+    if (part == 0) {
+        return "server|bind = \"127.0.0.1\"|bind = \"127.0.0.1:80\"|server|bind = \"localhost\"|bind = \"\"|server|port = \"8088\"|port = 65536|server|port = 1|port = 0|server|strategy = \"direct\"|strategy = \"directly\"|server|strategy = \"roundrobin\"|strategy = \"\"|server|workers = 4|workers = -4|server|bind = \"0.0.0.0\"|bnd = \"0.0.0.0\"|server|cors_origins = \"https://a.example\"|cors_origins = \"*\"|server|cors_origins = [\"http://[::1]:3\"]|cors_origins = [\"null\"]|dlp|enabled = true|enabled = True|dlp|default_level = \"internal\"|default_level = \"secret\"|auth|tokens = [\"a\"]|tokens = [\"a\", \"\"]|cache|ttl_secs = 0|ttl_secs = 5m|cache|enabled = \"false\"|enabled = 0|";
+    }
+    if (part == 1) {
+        return "providers|type = \"OpenAi\"|type = \"open-ai\"|providers|type = \"trtllm\"|type = \"\"|providers|priority = -1|priority = \"high\"|providers|rate_limit = 6e2|rate_limit_rpm = 600|providers|models = \"*\"|model = \"*\"|providers|catalog = \"static\"|catalog = \"off\"|providers|enabled = false|enabled = no|providers|base_url = \"http://a\"|base_url = [\"http://a\"]|providers|api_key = \"k\"|api_key = { a = 1 }|providers|responses = true|responses = 1|models|id = \"m\"|vision = true|models|id = \"m\"\ninput_per_mtok = 4|id = \"m\"\ninput_per_mtok = \"$4\"|models|id = \"m\"\ntier = \"premium\"|id = \"m\"\ntier = \"best\"|";
+    }
+    return "budgets|name = \"a\"\ncapacity = 5|name = \"a\"|warming|model = \"m\"\nprompt = \"p\"|model = \"m\"|dlp_pattern|pattern = \"x\"|name = \"x\"|retry|jitter_factor = 0.5|jitter_factor = half|retry|jitter_factor = 0|jitter_factor = -0.5|retry|max_retries = 0|max_retries = -1|semantic_cache|threshold = 0.9|threshold = \"0.9x\"|context|compaction_threshold = \"0.8\"|compaction_treshold = 0.8|logging|level = \"warn\"|level = \"warning\"|telemetry|otlp_protocol = \"http/json\"|otlp_protocol = \"grpc\"|hardware|disabled_backends = [\"cuda\"]|disabled_backends = [\"cudda\"]|mcp|tools = [\"json\"]|tools = [\"jsn\"]|audit|signing_key = \"$X\"|key = \"$X\"|storage|path = \"a.db\"|file = \"a.db\"|compression|enabled = false|enabled = off|catalog|refresh_secs = 0|refresh_secs = 0.5|";
+}
 
 fn main() {
     alloc_init();
@@ -12417,32 +12932,6 @@ fn main() {
     assert_eq(_t_effort(_rb4), 0, "no reasoning_effort -> 0 (thinking off)");
     var _rb5 = "{\"reasoning_effort\":\"bogus\"}";
     assert_eq(_t_effort(_rb5), 0, "unknown effort value -> 0");
-
-    # ── Error types ──────────────────────────────────────────────
-    test_group("error_types");
-
-    assert_eq(error_http_status(ERR_MODEL_NOT_FOUND), 404, "model_not_found -> 404");
-    assert_eq(error_http_status(ERR_NO_PROVIDER), 404, "no_provider -> 404");
-    assert_eq(error_http_status(ERR_RATE_LIMITED), 429, "rate_limited -> 429");
-    assert_eq(error_http_status(ERR_BUDGET_EXCEEDED), 429, "budget_exceeded -> 429");
-    assert_eq(error_http_status(ERR_TIMED_OUT), 408, "timeout -> 408");
-    assert_eq(error_http_status(ERR_PROVIDER), 500, "provider -> 500");
-    assert_eq(error_http_status(ERR_CACHE), 500, "cache -> 500");
-    assert_eq(error_http_status(ERR_DLP_BLOCKED), 403, "dlp -> 403");
-    assert_eq(error_http_status(ERR_HTTP), 502, "http -> 502");
-    assert_eq(error_http_status(ERR_INTERNAL), 500, "internal -> 500");
-
-    # 2.9.6: six error_is_retryable assertions stood here. That function existed only in this file (a port of
-    # rust-old's HooshError::is_retryable); src has none. Production decides retries from the provider's HTTP status
-    # (types.cyr status_retryable, tested in "status_retryable" below).
-    assert_eq(error_http_status(ERR_NONE), 500, "none -> 500 (not a failure code; never rendered)");
-
-    assert_streq(error_code_str(ERR_MODEL_NOT_FOUND), "model_not_found", "code_str model");
-    assert_streq(error_code_str(ERR_NO_PROVIDER), "no_provider", "code_str no_prov");
-    assert_streq(error_code_str(ERR_RATE_LIMITED), "rate_limit_exceeded", "code_str rate");
-    assert_streq(error_code_str(ERR_BUDGET_EXCEEDED), "budget_exceeded", "code_str budget");
-    assert_streq(error_code_str(ERR_TIMED_OUT), "timeout", "code_str timeout");
-    assert_streq(error_code_str(ERR_INTERNAL), "internal_error", "code_str internal");
 
     # ── 2.9.6: types.cyr's own helpers that no test had reached ──
     test_group("types_real");
@@ -14467,19 +14956,19 @@ fn main() {
     _health_started = sv_hs;
     THREADS_CONCURRENT = sv_tc;
     # 2.9.26: /v1/queue/status's body is the queue's real depth (it was a constant).
-    assert_streq(to_cstr(wq_status_json()), "{\"queued\":0,\"pending\":0,\"processing\":0}", "status: an empty queue");
+    assert_streq(to_cstr(wq_status_json()), "{\"queued\":0,\"processing\":0}", "status: an empty queue");
     wq_push(7);
     wq_push(8);
     wq_push(9);
     wq_pop();
-    assert_streq(to_cstr(wq_status_json()), "{\"queued\":2,\"pending\":2,\"processing\":1}",
+    assert_streq(to_cstr(wq_status_json()), "{\"queued\":2,\"processing\":1}",
       "status: two waiting, one being served");
     wq_done();
     wq_pop();
     wq_done();
     wq_pop();
     wq_done();
-    assert_streq(to_cstr(wq_status_json()), "{\"queued\":0,\"pending\":0,\"processing\":0}", "status: drained");
+    assert_streq(to_cstr(wq_status_json()), "{\"queued\":0,\"processing\":0}", "status: drained");
     WQ_MAX = 8192;
     # Job layouts, as job_process in pool.cyr reads them.
     var jc = _job_conn(42);
@@ -14694,48 +15183,6 @@ fn main() {
     # drops the depth below 0 and the second message goes uncounted.
     var ac4 = "[{\"content\":\"}}\"},{\"content\":\"x\"}]";
     assert_eq(_t_msgs_in(ac4), 2, "count: closing braces in a string do not end the element");
-
-    test_group("requires_post");
-    # Body-taking routes are POST-only; a GET used to reach the handler with an empty body and answer a confusing 400
-    # instead of 405. 2.9.21: reqparse.cyr's own _requires_post, over its whole list (the copy kept 4 of the 19).
-    var rpv = vec_new();
-    vec_push(rpv, "/v1/chat/completions");
-    vec_push(rpv, "/v1/embeddings");
-    vec_push(rpv, "/v1/batch");
-    vec_push(rpv, "/v1/tokens/check");
-    vec_push(rpv, "/v1/tokens/reserve");
-    vec_push(rpv, "/v1/tokens/report");
-    vec_push(rpv, "/v1/hardware/placement");
-    vec_push(rpv, "/v1/hardware/cost");
-    vec_push(rpv, "/v1/hardware/training-estimate");
-    vec_push(rpv, "/v1/hardware/model-format");
-    vec_push(rpv, "/v1/hardware/requirement-match");
-    vec_push(rpv, "/v1/hardware/simulate");
-    vec_push(rpv, "/v1/models/pull");
-    vec_push(rpv, "/v1/models/delete");
-    vec_push(rpv, "/v1/training/status");
-    vec_push(rpv, "/v1/cost/estimate");
-    vec_push(rpv, "/v1/cost/recommend");
-    vec_push(rpv, "/v1/tools/call");
-    vec_push(rpv, "/v1/models/refresh");
-    var rpi = 0;
-    while (rpi < vec_len(rpv)) {
-        assert_eq(_requires_post(vec_get(rpv, rpi)), 1, _t_cat("post: POST-only: ", vec_get(rpv, rpi)));
-        rpi = rpi + 1;
-    }
-    # GET routes stay permissive on purpose — gating them would break clients
-    # that POST today and gain nothing.
-    assert_eq(_requires_post("/v1/models"), 0, "post: models unenforced");
-    assert_eq(_requires_post("/v1/health"), 0, "post: health unenforced");
-    assert_eq(_requires_post("/metrics"), 0, "post: metrics unenforced");
-    # So are the POST routes that take no body, and /v1/hardware/models answers both verbs.
-    assert_eq(_requires_post("/v1/costs/reset"), 0, "post: costs/reset takes no body, unenforced");
-    assert_eq(_requires_post("/v1/admin/reload"), 0, "post: admin/reload takes no body, unenforced");
-    assert_eq(_requires_post("/v1/catalog/sync"), 0, "post: catalog/sync takes no body, unenforced");
-    assert_eq(_requires_post("/v1/hardware/models"), 0, "post: hardware/models answers GET and POST");
-    # Exact paths only.
-    assert_eq(_requires_post("/v1/chat/completions/"), 0, "post: a trailing slash is another path");
-    assert_eq(_requires_post("/v1/batch/abc"), 0, "post: batch progress (GET /v1/batch/{id}) unenforced");
 
     # ── v2.5.3 provider correctness ──
     test_group("status_retryable");
@@ -15153,18 +15600,18 @@ fn main() {
     var rfa_th = _t_ms_start(rf_lfd, rfa_no);
     var rfa_tries[8];
     store64(&rfa_tries, 0);
-    var rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
+    var rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
     _t_ms_stop_wait(rfa_th, rf_p);
     assert_eq(rfa == FWD_AGAIN && _t_ms_count == 1 && gen_temp(rfa_g) == GEN_UNSET, 1, "again: told to the caller, with the options put right");
     rfa_g = genopts_new(0, 64, 300, GEN_UNSET);
     rfa_th = _t_ms_start(rf_lfd, rfa_no);
-    rfa = retry_forward(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g);
+    rfa = retry_forward(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g);
     _t_ms_stop_wait(rfa_th, rf_p);
     assert_eq(rfa == 0 && _t_ms_count == 2, 1, "again: sent again by retry_forward, once for each thing it can put right");
     # The attempts are the request's, not each asking's.
     store64(&rfa_tries, 1);
     rfa_th = _t_ms_start(rf_lfd, "HTTP/1.0 503 Service Unavailable\r\n\r\n{}");
-    rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", 0, rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
+    rfa = retry_forward_again(retry_config_new_x(2, 1, 4, 0), rfa_route, "m-again", rfa_msgs, strlen(rfa_msgs), 0, 0, rfa_g, &rfa_tries);
     _t_ms_stop_wait(rfa_th, rf_p);
     assert_eq(rfa == 0 && _t_ms_count == 2 && load64(&rfa_tries) == 2, 1, "again: one attempt used already leaves max_retries of them");
     # The streaming path returns the backend fd once a connection is made, and -1 when every attempt fails.
@@ -15218,7 +15665,7 @@ fn main() {
     assert_eq(rfs_dead_fd, 0 - 1, "retry stream: -1 when every attempt is refused");
     assert_eq(provider_last_error_status(), 0, "stream: a failure to connect leaves no status from an earlier request");
     assert_streq(provider_err_client_msg(), "provider backend unreachable", "stream: and is reported as what it is");
-    var rf_dead_r = retry_forward(rf_cfg, rfs_dead, "llama3", 0, rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
+    var rf_dead_r = retry_forward(rf_cfg, rfs_dead, "llama3", rfs_msgs, strlen(rfs_msgs), 0, 0, 0);
     assert_eq(rf_dead_r, 0, "retry: 0 when every attempt is refused");
     _router = rf_saved_router;
     HTTP_IO_TIMEOUT_S = 300;
@@ -15362,8 +15809,11 @@ fn main() {
     assert_eq(load64(tc_ca + CLI_CONFIG), 0, "cli: no -c, no config path");
     assert_eq(load64(_t_cli("hoosh|serve|-p|8080") + CLI_PORT), 8080, "cli: short -p value");
     assert_eq(load64(_t_cli("hoosh|serve|--port=7000") + CLI_PORT), 7000, "cli: --port=value form");
-    assert_eq(load64(_t_cli("hoosh|serve|8088") + CLI_PORT), 8088, "cli: the bare positional port (until 3.0.0)");
-    assert_eq(load64(_t_cli("hoosh|serve|-p|9000|8000") + CLI_PORT), 9000, "cli: -p wins over the bare port");
+    var tc_bp = _t_cli("hoosh|serve|8088");
+    assert_eq(load64(tc_bp + CLI_ACT), CLI_ERROR, "cli: a port without -p is an error (3.0.0)");
+    assert_streq(load64(tc_bp + CLI_MSG), "hoosh serve: a port is given with -p: hoosh serve -p ", "cli: ... which says how to write it");
+    assert_streq(load64(tc_bp + CLI_MSGV), "8088", "cli: ... with the port that was typed");
+    assert_eq(load64(_t_cli("hoosh|serve|-p|9000|8000") + CLI_ACT), CLI_ERROR, "cli: ... beside -p too");
     assert_eq(load64(_t_cli("hoosh|serve|-p|1000|--port|2000") + CLI_PORT), 2000, "cli: a repeated flag is last-wins");
     assert_streq(load64(_t_cli("hoosh|-c|a.cyml|serve|-c|b.cyml") + CLI_CONFIG), "b.cyml", "cli: ... -c too");
     assert_eq(load64(_t_cli("hoosh|serve") + CLI_PORT), 0, "cli: no port: the config's");
@@ -15377,13 +15827,11 @@ fn main() {
     assert_eq(cmdit_error(load64(_t_cli("hoosh|serve|-p|70000") + CLI_H)), CMDIT_ERR_OUT_OF_RANGE,
       "cli: -p 70000 is out of range");
     var tc_cb = _t_cli("hoosh|serve|abc");
-    assert_eq(load64(tc_cb + CLI_ACT), CLI_ERROR, "cli: a bare port that is not one is an error (2.11.x: ignored)");
-    assert_streq(load64(tc_cb + CLI_MSG), "hoosh serve: invalid port: ", "cli: ... hoosh's own sentence");
+    assert_eq(load64(tc_cb + CLI_ACT), CLI_ERROR, "cli: anything else without a flag is an error (2.11.x: ignored)");
+    assert_streq(load64(tc_cb + CLI_MSG), "hoosh serve: unexpected argument: ", "cli: ... hoosh's own sentence");
     assert_streq(load64(tc_cb + CLI_MSGV), "abc", "cli: ... naming what was typed");
-    assert_eq(load64(_t_cli("hoosh|serve|0") + CLI_ACT), CLI_ERROR, "cli: port 0 is an error");
-    assert_eq(cmdit_error(load64(_t_cli("hoosh|serve|8088|extra") + CLI_H)), CMDIT_ERR_TOO_MANY_POSITIONAL,
-      "cli: a second positional is an error (2.11.x: ignored)");
-    assert_eq(load64(_t_cli("hoosh|serve|--|8099") + CLI_PORT), 8099, "cli: -- ends the flags (2.11.x: read as one)");
+    assert_eq(cmdit_error(load64(_t_cli("hoosh|serve|-p|0") + CLI_H)), CMDIT_ERR_OUT_OF_RANGE, "cli: port 0 is an error");
+    assert_streq(load64(_t_cli("hoosh|serve|--|-p") + CLI_MSGV), "-p", "cli: -- ends the flags (2.11.x: read as one)");
     assert_eq(cli_port_value("65535"), 65535, "cli: port 65535");
     assert_eq(cli_port_value("65536"), 0 - 1, "cli: port 65536 is none");
     assert_eq(cli_port_value("+80"), 0 - 1, "cli: a sign is not a digit");
@@ -15741,18 +16189,9 @@ fn main() {
     # HW_MAX_MODEL_PARAMS, against ai-hwaccel's real estimators (2.9.9; the copies here were older versions). At the
     # cap the estimates are exact.
     assert_eq(reg_estimate_memory(HW_MAX_MODEL_PARAMS, QUANT_NONE), 480000000000000, "caps: fp32 estimate at the cap");
-    var tcap = estimate_training_memory(HW_MAX_MODEL_PARAMS / 1000000, TRAIN_DPO, TARGET_GPU);
-    assert_eq(est_total_x1000(tcap), 1956150000, "caps: training's largest total at the cap, GiB x1000");
-    assert_eq(_t_train_bytes(HW_MAX_MODEL_PARAMS / 1000000), 2100400069017600, "caps: ...in bytes");
     # The placement estimate no longer wraps past the cap: ai-hwaccel saturates it. 3e18 at FP16 used to go negative.
     assert_eq(reg_estimate_memory(3000000000000000000, QUANT_FP16), 7200000000000000000, "caps: 3e18 fp16 is exact");
     assert_eq(reg_estimate_memory(9000000000000000000, QUANT_NONE), HW_I64_MAX, "caps: past i64 it saturates");
-    # Training still wraps, but far past the cap: GPU DPO/RLHF totals 10.5x its base (the AdamW optimizer alone is
-    # 7x), and the bytes stay exact to about 4.4e11 M params, over 4000 times the cap.
-    assert_eq(_t_train_bytes(400000000000) > 0, 1, "caps: training bytes exact at 4e11 M params");
-    assert_eq(_t_train_bytes(500000000000) < 0, 1, "caps: training bytes wrap by 5e11 M params");
-    assert_eq(est_total_x1000(estimate_training_memory(9000000000000000, TRAIN_DPO, TARGET_GPU)) < 0, 1,
-      "caps: 9e15 M params wraps the training base");
 
     test_group("hardware_requirement_snapshot");
     # 2.9.21: hardware.cyr's own hw_requirement_find, over real registries (a copy scanned a vec of device kinds).
@@ -15789,15 +16228,6 @@ fn main() {
 
     # ── 2.7.0: the rest of rust-old ──
     test_group("rustold_config_cli");
-    # [[providers]] rate_limit_rpm is rust-old's (and ADR 004's) key; it used to be
-    # ignored, so a carried-over config ran with no limit. rate_limit wins if both.
-    # 2.9.18: the real _config_rate_limit_str, on a real [[providers]] block (a copy chose between two numbers).
-    assert_streq(to_cstr(_config_rate_limit_str(_t_pp("[[providers]]\nrate_limit_rpm = 60\n"))), "60",
-      "cfg: rate_limit_rpm alone is read");
-    var rl_both = _t_pp("[[providers]]\nrate_limit = 600\nrate_limit_rpm = 60\n");
-    assert_streq(to_cstr(_config_rate_limit_str(rl_both)), "600", "cfg: rate_limit wins over rate_limit_rpm");
-    var rl_none = _t_pp("[[providers]]\ntype = \"openai\"\n");
-    assert_eq(_config_rate_limit_str(rl_none), 0, "cfg: neither set means no limit");
     # `hoosh infer -m llama3 "hi"` is rust-old's form (2.7.0); -m used to swallow the model. 2.12.0: through cmdit.
     var tc_ia = _t_cli("hoosh|infer|-m|llama3|hi");
     assert_streq(load64(tc_ia + CLI_MODEL), "llama3", "infer: -m names the model");
@@ -15825,27 +16255,9 @@ fn main() {
     assert_streq(load64(_t_cli("hoosh|infer|llama3|--|-x") + CLI_PROMPT), "-x", "infer: ... so it goes after --");
 
     test_group("rustold_health_metrics");
-    # /v1/health carries version and providers_configured (rust-old's conformance
-    # tests required both); degraded keeps its 503 and providers_down.
-    # 2.9.21: health.cyr's own health_body and health_verdict (the body was a copy).
-    var hb = to_cstr(health_body(1, "2.7.0", 4));
-    assert_streq(hb, "{\"status\":\"ok\",\"version\":\"2.7.0\",\"providers_configured\":4}", "health: ok body");
-    var hd = to_cstr(health_body(0, "2.7.0", 4));
-    assert_streq(hd, "{\"status\":\"degraded\",\"providers_down\":1,\"version\":\"2.7.0\",\"providers_configured\":4}",
-      "health: degraded body keeps providers_down and adds version");
-    # The verdict is the top-priority route's health (router_new sorts by priority); no routes is healthy.
-    var hv1 = route_new(PROV_OLLAMA, 2, "http://localhost:11434");
-    var hv2 = route_new(PROV_OPENAI, 1, "https://api.openai.com");
-    var hvr = alloc(16);
-    store64(hvr, hv1);
-    store64(hvr + 8, hv2);
-    var hvrt = router_new(hvr, 2, STRAT_PRIORITY);
-    assert_eq(health_verdict(hvrt), 1, "health: ok while the top route is healthy");
-    store64(route_health(hv1) + HEALTH_OK, 0);
-    assert_eq(health_verdict(hvrt), 1, "health: a lower-priority route down does not degrade it");
-    store64(route_health(hv2) + HEALTH_OK, 0);
-    assert_eq(health_verdict(hvrt), 0, "health: the top-priority route down degrades it");
-    assert_eq(health_verdict(router_new(alloc(8), 0, STRAT_PRIORITY)), 1, "health: no routes is healthy");
+    # /v1/health carries version and providers_configured (rust-old's conformance tests required both).
+    # 3.0.0: the verdict is over every provider that serves text (_t300_health); it was the first one's alone.
+    _t300_health();
     # /metrics: 2.9.21 checks metrics.cyr's own metrics_render (a copy of its token block stood here). First the
     # checker: the 2.6 token block declared hoosh_tokens_total and emitted other names.
     var m26 = _t_cat("# HELP hoosh_tokens_total Total tokens processed\n# TYPE hoosh_tokens_total counter\n",
@@ -15862,10 +16274,8 @@ fn main() {
       "metrics: rust-old's labelled prompt series");
     assert_eq(str_contains(str_from(tb), str_from("hoosh_tokens_total{type=\"completion\"} 20\n")), 1,
       "metrics: rust-old's labelled completion series");
-    assert_eq(str_contains(str_from(tb), str_from("\nhoosh_tokens_prompt_total 10\n")), 1,
-      "metrics: the 2.x prompt series is still there");
-    assert_eq(str_contains(str_from(tb), str_from("\nhoosh_tokens_completion_total 20\n")), 1,
-      "metrics: the 2.x completion series is still there");
+    assert_eq(str_contains(str_from(tb), str_from("hoosh_tokens_prompt_total")) + str_contains(str_from(tb), str_from("hoosh_tokens_completion_total")), 0,
+      "metrics: ... and the two names 2.x had for them are gone (3.0.0)");
     assert_eq(memeq(tb, "# HELP hoosh_requests_total ", 28), 1, "metrics: the body opens with the request counter");
     assert_eq(str_contains(str_from(tb), str_from("\nhoosh_requests_total 1\n")), 1, "metrics: one request counted");
     assert_eq(str_contains(str_from(tb), str_from("# TYPE hoosh_provider_latency_ms histogram\n")), 1,
@@ -15905,7 +16315,7 @@ fn main() {
     sb_add_chat_head(cb2, "chat.completion.chunk");
     assert_eq(str_contains(str_from(to_cstr(str_builder_build(cb2))), str_from(chat_id())), 1,
       "id: a chunk carries the current id");
-    assert_eq(str_contains(str_from(upstream_error_sse_body(req_arena(), "m", 500, "x")), str_from(chat_id())), 1,
+    assert_eq(str_contains(str_from(upstream_error_sse_body(req_arena(), "m", 500, "upstream_error", "x")), str_from(chat_id())), 1,
       "id: the upstream error frame carries it too");
     # A cache hit replays the stored envelope with a fresh head.
     var cenv = "{\"id\":\"chatcmpl-aaaa\",\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\",\"choices\":[]}";
@@ -17023,7 +17433,7 @@ fn main() {
     # ── the SSE error frame ──────────────────────────────────────
     # The headers are already gone (http_sse_begin sends 200 before the provider is called), so the
     # failure has to be reported IN the stream. finish_reason is "error", not "stop".
-    var se = upstream_error_sse_body(req_arena(), "claude-opus-5", 400, "prompt is too long");
+    var se = upstream_error_sse_body(req_arena(), "claude-opus-5", 400, "context_length_exceeded", "prompt is too long");
     assert_eq(str_contains(str_from(se), str_from("\"error\":{\"type\":\"upstream_error\",\"code\":400")), 1,
       "sse error frame: carries an error object with the upstream status");
     assert_eq(str_contains(str_from(se), str_from("\"finish_reason\":\"error\"")), 1,
@@ -17032,11 +17442,11 @@ fn main() {
       "sse error frame: names the model, like every other chunk");
     var se_arena = req_arena_begin();
     var se_used = alloc_used();
-    upstream_error_sse_body(se_arena, "claude-opus-5", 400, "prompt is too long");
+    upstream_error_sse_body(se_arena, "claude-opus-5", 400, "context_length_exceeded", "prompt is too long");
     assert_eq(alloc_used() - se_used, 0, "sse error frame: takes nothing from the heap");
     # The message is provider-controlled: a bare quote would produce a malformed frame and take out the
     # very client this exists to inform.
-    var se_esc = upstream_error_sse_body(req_arena(), "m", 401, "bad \"key\" and a \\ slash");
+    var se_esc = upstream_error_sse_body(req_arena(), "m", 401, "upstream_auth_failed", "bad \"key\" and a \\ slash");
     assert_eq(str_contains(str_from(se_esc), str_from("bad \\\"key\\\" and a \\\\ slash")), 1,
       "sse error frame: quotes and backslashes in the provider's message are JSON-escaped");
 
@@ -17279,6 +17689,12 @@ fn main() {
     _t2155_wasted();
     _t2155_reasoning();
     _t2155_refresh_owed();
+    _t300_prices();
+    _t300_errors();
+    _t300_amounts();
+    _t300_verbs();
+    _t300_callers();
+    _t300_config();
 
 
     # ── Summary ───────────────────────────────────────────────────

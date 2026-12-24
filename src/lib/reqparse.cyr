@@ -10,8 +10,7 @@
 #   - the hardware endpoints' inputs: _hoosh_req_from_str, _hw_blank, _hw_num_byte, _hw_whole_bounded,
 #     _hw_json_whole, and add_devices' sizes, _hw_add_devices (2.9.22);
 #   - POST /v1/batch's body and status names (2.9.17, from batch.cyr): _batch_extract_requests, _batch_split,
-#     _batch_is_async, _batch_status_name and the BATCH_* status values;
-#   - which paths are POST-only (2.9.21, from main.cyr): _requires_post.
+#     _batch_is_async, _batch_status_name and the BATCH_* status values.
 # Requires: jsonlite.cyr (_top_key_value, _json_quote_at, _json_ws), auth.cyr (auth_identity),
 # http_server.cyr (to_cstr), types.cyr (GEN_UNSET), sigil (sha256_hex), ai-hwaccel (REQ_*).
 
@@ -304,6 +303,16 @@ fn req_whole(s) {
     return v / 1000;
 }
 
+# The number of tokens that a request's `key` gives, or -1 when it gives none (3.0.0): it is not there, is no number, or
+# is below 0. A 0 that is written counts as one.
+fn req_amount(pairs, key) {
+    var s = bayan_json_get_by_cstr(pairs, key);
+    if (s == 0) { return 0 - 1; }
+    var v = _req_num_milli(str_data(s), str_len(s), _json_ws(str_data(s), str_len(s), 0));
+    if (v == GEN_UNSET || v < 0) { return 0 - 1; }
+    return v / 1000;
+}
+
 # 1 when the request's top-level `key` is an array or an object. bayan's pairs hold every value as text, so a caller
 # that writes one between quotes has to ask (2.12.4).
 fn _req_is_nested(pairs, key) {
@@ -340,16 +349,18 @@ fn _req_has(pairs, key) {
     return 0;
 }
 
-# Why a chat has nothing to ask a model, or 0 when it has: `messages`, a list, or a bare `prompt` with no messages.
-# `x` is req_index's record. 2.15.5: one that is there and is no list is refused. It was taken for none and not missed,
-# and the model was asked, and paid, to answer "hello".
+# Why a chat has nothing to ask a model, or 0 when it has: `messages`, a list. `x` is req_index's record. 2.15.5: one
+# that is there and is no list is refused. It was taken for none and not missed, and the model was asked, and paid, to
+# answer "hello". 3.0.0: a bare `prompt` without them, which hoosh took and no other server does, is refused too.
 fn _req_messages_err(pairs, x) {
     if (_req_has(pairs, "messages") == 1) {
         if (load64(x + RX_MSGS) == 0) { return "messages must be an array"; }
         return 0;
     }
-    if (_req_has(pairs, "prompt") == 0) { return "messages array is required"; }
-    return 0;
+    if (_req_has(pairs, "prompt") == 1) {
+        return "messages array is required: a prompt is sent as [{\"role\":\"user\",\"content\":\"...\"}]";
+    }
+    return "messages array is required";
 }
 
 # The exact-key response cache's key. Identical requests (same caller, same model, byte-identical body) collide
@@ -654,33 +665,5 @@ fn _batch_is_async(body, len) {
     var j = _top_key_value(body, len, "\"async\"", 7);
     if (j < 0) { return 0; }
     if (j + 4 <= len && memeq(body + j, "true", 4) == 1) { return 1; }
-    return 0;
-}
-
-# Paths whose handler parses a request body — these are POST-only; main.cyr's http_route answers 405 to any other
-# verb on them. Keep in sync with the POST section of http_route; a route missing here simply keeps the old
-# verb-agnostic behavior rather than breaking. /v1/models/refresh takes no body but runs a refresh, so it is here
-# too. Moved from main.cyr in 2.9.21: the tests' copy had kept 4 of these 19 paths.
-fn _requires_post(path) {
-    if (streq(path, "/v1/chat/completions") == 1) { return 1; }
-    if (streq(path, "/v1/embeddings") == 1) { return 1; }
-    if (streq(path, "/v1/audio/speech") == 1) { return 1; }
-    if (streq(path, "/v1/batch") == 1) { return 1; }
-    if (streq(path, "/v1/tokens/check") == 1) { return 1; }
-    if (streq(path, "/v1/tokens/reserve") == 1) { return 1; }
-    if (streq(path, "/v1/tokens/report") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/placement") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/cost") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/training-estimate") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/model-format") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/requirement-match") == 1) { return 1; }
-    if (streq(path, "/v1/hardware/simulate") == 1) { return 1; }
-    if (streq(path, "/v1/models/pull") == 1) { return 1; }
-    if (streq(path, "/v1/models/delete") == 1) { return 1; }
-    if (streq(path, "/v1/training/status") == 1) { return 1; }
-    if (streq(path, "/v1/cost/estimate") == 1) { return 1; }
-    if (streq(path, "/v1/cost/recommend") == 1) { return 1; }
-    if (streq(path, "/v1/tools/call") == 1) { return 1; }
-    if (streq(path, "/v1/models/refresh") == 1) { return 1; }
     return 0;
 }

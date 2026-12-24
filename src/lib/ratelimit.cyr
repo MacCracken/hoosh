@@ -78,3 +78,16 @@ fn hoosh_ratelimit_check(rl) {
     mutex_unlock(m);
     return ok;
 }
+
+# Whole seconds until this limiter lets the next request by, 1 at least (3.0.0): the Retry-After of its 429.
+fn hoosh_ratelimit_wait_s(rl) {
+    if (rl == 0) { return 1; }
+    var rpm = load64(rl);
+    if (rpm <= 0) { return 1; }
+    var m = load64(rl + 24);
+    mutex_lock(m);
+    var short = 1000 - load64(rl + 8);
+    mutex_unlock(m);
+    if (short <= 0) { return 1; }
+    return (short * 60 / rpm + 999) / 1000 + (short * 60 / rpm == 0);
+}

@@ -44,6 +44,14 @@ fn auth_tokens_new(toks, n) {
     return v;
 }
 
+# The tokens of [auth], a vec, or 0 before there is a config (3.0.0: here from main.cyr). None of them: anybody may ask.
+var _auth_tokens = 0;
+
+fn auth_open() {
+    if (_auth_tokens == 0) { return 1; }
+    return vec_len(_auth_tokens) == 0;
+}
+
 fn auth_check(req_buf, req_len, tokens) {
     thread_local_set(AUTH_IDENT_SLOT, 0);
     # If no auth tokens configured, allow all

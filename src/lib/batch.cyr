@@ -84,7 +84,7 @@ fn handle_batch_get(cfd, id) {
     var bs = batch_find_own(id);
     if (bs != 0) { batch_progress_json(sb, bs); }
     mutex_unlock(_batch_reg_lock);
-    if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
+    if (bs == 0) { return http_error_as(cfd, "404", "Not Found", "no such batch", "batch_not_found"); }
     return http_json_sb(cfd, sb);
 }
 
@@ -95,7 +95,7 @@ fn handle_batch_cancel(cfd, id) {
     var bs = batch_find_own(id);
     if (bs != 0) { store64(bs + BS_CANCEL, 1); }
     mutex_unlock(_batch_reg_lock);
-    if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
+    if (bs == 0) { return http_error_as(cfd, "404", "Not Found", "no such batch", "batch_not_found"); }
     var sb = sb_room_a(req_arena(), 64 + strlen(id));
     str_builder_add_cstr(sb, "{\"id\":\"");
     str_builder_add_cstr(sb, id);

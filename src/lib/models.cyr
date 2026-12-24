@@ -1,7 +1,7 @@
 # models.cyr — the model listings (2.9.22, split from handlers.cyr).
 #
 # GET /v1/models' body (models_list_json) and GET /v1/models/catalog's (models_catalog_body), and the pieces they
-# and /api/tags share: one entry per id (_models_emit), a backend's own list (_models_scan, _models_live_local), and
+# share: one entry per id (_models_emit), a backend's own list (_models_scan, _models_live_local), and
 # the fallback when nothing asked the provider live (_models_from_catalog, _models_from_table, _cat_literal).
 # handlers.cyr reads
 # main.cyr's _router and cannot be included in the tests, so through 2.9.21 they kept copies of _models_emit,

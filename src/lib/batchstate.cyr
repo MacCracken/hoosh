@@ -315,12 +315,17 @@ fn batch_item_json(sb, bs, i, none) {
     return 0;
 }
 
+fn BATCH_NO_RESULT() {
+    return ",\"status\":500,\"body\":{\"error\":{\"message\":\"worker produced no result\","
+        + "\"type\":\"server_error\",\"code\":\"internal_error\"}}}";
+}
+
 # {"results":[...]}: a sync batch's answer.
 fn batch_results_json(sb, bs) {
     str_builder_add_cstr(sb, "{\"results\":[");
     var i = 0;
     while (i < load64(bs + BS_TOTAL)) {
-        batch_item_json(sb, bs, i, ",\"status\":500,\"body\":{\"error\":{\"message\":\"worker produced no result\"}}}");
+        batch_item_json(sb, bs, i, BATCH_NO_RESULT());
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]}");

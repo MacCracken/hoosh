@@ -2,9 +2,8 @@
 # Handles request building, response parsing, and text/token extraction.
 # Requires: types.cyr, route.cyr, http_client.cyr, metrics.cyr, jsonsplice.cyr
 
-# A bare prompt, the inside of a JSON string, as the list of one message that the body builders take, in `a`. 2.15.5:
-# each shape had a second builder for a prompt, which wrote none of the request's settings, so its max_tokens and
-# temperature never reached the provider.
+# A prompt, the inside of a JSON string, as the list of one message that the body builders take, in `a`: `hoosh infer`
+# and the cache's warming have one to send.
 fn _prompt_messages(a, prompt) {
     var sb = sb_room_a(a, 40 + strlen(prompt));
     str_builder_add_cstr(sb, "[{\"role\":\"user\",\"content\":\"");
@@ -1857,15 +1856,19 @@ fn _provider_err_capture(route, status, body, blen) {
     if (body == 0 || blen <= 0) { return provider_err_set(status, 0, 0); }
     blen = key_hide(body, blen, route_api_key(route));
     var msg = provider_err_text(req_arena(), body, blen);
-    if (strlen(msg) > 0) { return provider_err_set(status, msg, strlen(msg)); }
-    return provider_err_set(status, body, blen);
+    if (strlen(msg) > 0) { provider_err_set(status, msg, strlen(msg)); }
+    else { provider_err_set(status, body, blen); }
+    provider_err_own(body, blen);
+    return 0;
 }
 
 # A provider's refusal of status `st` (2.13.4: one function for each way it comes). Its reason is kept for the log and
 # the client (2.6.5). Returns what the forward answers: FWD_AGAIN when the options now have right what was refused
 # (2.12.5), FWD_PERMANENT for a 4xx that is not 408/429, which fails the same on every attempt (2.5.3), or 0.
-fn _forward_refused(route, model, gen, tools, st, body, len) {
+# 3.0.0: `after` is its Retry-After, a cstr, or 0.
+fn _forward_refused(route, model, gen, tools, st, body, len, after) {
     _provider_err_capture(route, st, body, len);
+    provider_err_retry(after);
     if (status_retryable(st) == 1) { return 0; }
     if (openai_refusal_fix(route, model, gen, tools) == 1) { return FWD_AGAIN; }
     hlog_warn(provider_err_log_line());
@@ -1904,10 +1907,10 @@ fn _reply_done(rb, rbl) {
     return d >= 0 && load8(rb + d) == 't';
 }
 
-fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw, tools_len, gen) {
+fn provider_forward(route, model, messages_raw, messages_len, tools_raw, tools_len, gen) {
     # 2.11.0: a tentib route is served in this process (tentib_local.cyr), with no body to build and no socket.
     if (route_provider(route) == PROV_TENTIB) {
-        return tnt_forward(route, model, prompt, messages_raw, messages_len, gen);
+        return tnt_forward(route, model, messages_raw, messages_len, gen);
     }
     var _fwd_t0 = clock_now_ns();
     # 2.10.3: the body, the remote answer's copy and the result record are in this thread's request arena
@@ -1917,12 +1920,6 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     var is_anthropic = (route_provider(route) == PROV_ANTHROPIC);
     var is_google = (route_provider(route) == PROV_GOOGLE);
     var is_responses = on_responses(route, model, gen);            # 2.14.1 (responses.cyr)
-    if (messages_raw == 0) {                 # a bare prompt, which goes with no tools
-        messages_raw = _prompt_messages(a, prompt);
-        messages_len = strlen(messages_raw);
-        tools_raw = 0;
-        tools_len = 0;
-    }
     var body = 0;
     if (is_responses == 1) {
         body = _build_responses_body_a(a, route, model, messages_raw, messages_len, tools_raw, tools_len, gen, 0);
@@ -1969,7 +1966,8 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
             # actually said — reached neither the log nor the caller. An operator watching thoth get
             # an empty completion had `provider: permanent error, not retrying` and nothing else.
             return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), sst,
-              sandhi_http_body(sresp), sandhi_http_body_len(sresp));
+              sandhi_http_body(sresp), sandhi_http_body_len(sresp),
+              sandhi_headers_get(sandhi_http_headers(sresp), "retry-after"));
         }
         # Copy into a buffer with 1 byte of slack: the extractors below
         # null-terminate in place (store8(buf+len, 0)), and sandhi's body
@@ -1987,7 +1985,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         var lst = http_status(resp);
         if (lst < 200 || lst >= 300) {
             return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), lst, http_body(resp),
-              http_body_len(resp));
+              http_body_len(resp), http_answer_header_a(a, "retry-after:"));
         }
         rb = http_body(resp);
         rbl = http_body_len(resp);
@@ -2020,7 +2018,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         var ea = _own_error(rb, rbl);
         _forward_wasted(route, model, tokens, rb, rbl, counts);
         return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), est, rb + ea,
-          _json_value_end(rb, rbl, ea) - ea);
+          _json_value_end(rb, rbl, ea) - ea, 0);
     }
     # 2.14.2: or a reply that ends with a word for one, and no more. 2.15.5: Gemini's too.
     var finish = FIN_NONE;

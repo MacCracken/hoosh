@@ -62,14 +62,20 @@ fn pool_commit(p, reserved, actual) {
 fn budget_new() { return map_new(); }
 fn budget_add_pool(bgt, p) { map_set(bgt, load64(p + POOL_NAME), p); return 0; }
 
-# A pool as the config has it: made, or, when there is one of that name, given its capacity. What it has used and what
-# requests under way hold of it stay with it. 2.15.5: through 2.15.4 each reload made every pool anew, so all it had
-# used was forgotten. On a reload under _chat_lock, as whatever else reads or changes a pool.
-fn budget_set_pool(bgt, name, capacity) {
-    var p = map_get(bgt, name);
-    if (p == 0) { return budget_add_pool(bgt, pool_new(name, capacity)); }
+# Puts a pool in `bgt` as the config has it: a new one, or, when `was` (the pools in force) has one of that name, that
+# one with its new capacity. What it has used and what requests under way hold of it stay with it. 2.15.5: through
+# 2.15.4 each reload made every pool anew, so all it had used was forgotten. On a reload under _chat_lock, as whatever
+# else reads or changes a pool.
+fn budget_set_pool(bgt, was, name, capacity) {
+    var p = map_get(was, name);
+    if (p == 0) {
+        # 3.0.0: one that a reload took out and another puts back goes on from what storage has of it, as at a start.
+        p = pool_new(name, capacity);
+        store64(p + POOL_USED, storage_budget_used(name));
+        return budget_add_pool(bgt, p);
+    }
     store64(p + POOL_CAPACITY, capacity);
-    return 0;
+    return budget_add_pool(bgt, p);
 }
 
 # One pool of GET /v1/tokens/pools, for map_iter_ctx: `sb` is the answer's builder, whose list has just been opened.
@@ -82,6 +88,8 @@ fn _budget_pool_json(sb, name, p) {
     str_builder_add_int(sb, load64(p + POOL_CAPACITY));
     str_builder_add_cstr(sb, ",\"used\":");
     str_builder_add_int(sb, load64(p + POOL_USED));
+    str_builder_add_cstr(sb, ",\"reserved\":");       # 3.0.0: what is held, without which the rest does not add up
+    str_builder_add_int(sb, load64(p + POOL_RESERVED));
     str_builder_add_cstr(sb, ",\"available\":");
     str_builder_add_int(sb, pool_available(p));
     str_builder_add_cstr(sb, "}");

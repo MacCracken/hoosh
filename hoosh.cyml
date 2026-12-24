@@ -1,9 +1,14 @@
 # hoosh configuration
 # See BENCHMARKS.md for performance data.
+#
+# What hoosh does not know or cannot use refuses the file, with the section and the key in the log (3.0.0): a misspelt
+# key, an unknown provider type, `enabled = yes`, a section twice. `hoosh info -c <file>` says so without starting it.
+# After a reload the config is this file and nothing else: what you take out is as if it had never been there. Two
+# things wait for a restart: what is marked so below, and [auth], whose tokens stay when the section goes.
 
 [server]
-# Listen address. Defaults to 127.0.0.1 (loopback only) when omitted — set
-# "0.0.0.0" to serve other hosts, and configure [[auth]] tokens if you do.
+# Listen address; read when the gateway starts, as `port` is. 127.0.0.1, this machine alone, when omitted. "0.0.0.0"
+# serves other hosts, and hoosh starts so only when [auth] says who may use it (3.0.0): tokens, or `tokens = []`.
 bind = "127.0.0.1"
 port = 8088
 strategy = "priority"   # priority | round-robin | lowest-latency | direct
@@ -17,12 +22,16 @@ health_check_interval_secs = 30
 # takes, and the next request waits for one of them to end. Each worker keeps the memory of the largest request it has
 # had. Read when the gateway starts, not on a reload.
 # workers = 16
+# The web pages that may use the gateway, by origin (3.0.0): scheme, host and port, as the browser's address bar has
+# them. Any other page is a 403, one on localhost too. A program sends no Origin, and needs none. 32 at most.
+# cors_origins = ["https://chat.example.com", "http://localhost:3000"]
 
 # Per-provider knobs live on each [[providers]] block:
 #   max_tokens_limit = 4096   # clamp any request asking for more (0/omit = no cap)
-#   rate_limit       = 600    # requests per minute (rust-old's rate_limit_rpm works too, until 3.0.0)
+#   rate_limit       = 600    # requests per minute
 #   tls_pinned_certs = "/etc/hoosh/provider-ca.pem"   # https only: trust ONLY this PEM bundle
-#   client_cert      = "/etc/hoosh/client.pem"        # https only: mTLS, with client_key
+#   client_cert      = "/etc/hoosh/client.pem"        # https only: mTLS, with client_key: an EC or Ed25519 key, no RSA;
+#                                                     # the certificate goes out alone, without the chain above it
 #   client_key       = "/etc/hoosh/client.key"
 #   models           = ["llama*", "mistral*"]
 #   enabled          = false  # keep the route configured but out of selection
@@ -71,9 +80,8 @@ health_check_interval_secs = 30
 # detect once at startup); cache_ttl_secs is how stale a snapshot may get before
 # a wake actually re-probes — detection shells out, so this bounds subprocesses.
 # data_dir (2.9.2) is the directory that CONTAINS data/cloud_pricing.json and
-# data/models.json, which POST /v1/hardware/cost, POST /v1/hardware/models and
-# /v1/hardware/compatible-models read. Unset: $AI_HWACCEL_DATA_DIR, then the
-# working directory. A release ships them as hoosh-<version>-data.tar.gz; serve
+# data/models.json, which POST /v1/hardware/cost and POST /v1/hardware/models
+# read. Unset: $AI_HWACCEL_DATA_DIR, then the working directory. A release ships them as hoosh-<version>-data.tar.gz; serve
 # warns at startup when either file is not found. They are read once: after
 # replacing or adding one, reload (POST /v1/admin/reload).
 # [hardware]
@@ -108,6 +116,7 @@ health_check_interval_secs = 30
 # signing_key is "$NAME"-expandable so the secret stays in the environment; with
 # no key hoosh generates a random per-process one and warns — fine for detecting
 # tampering within a run, but a chain persisted across restarts needs a real key.
+# Read when the gateway starts.
 # [audit]
 # enabled = true
 # signing_key = "$HOOSH_AUDIT_KEY"
@@ -124,31 +133,31 @@ health_check_interval_secs = 30
 # level = "restricted"
 
 # Bearer-token auth. A LIST — issue a token per consumer and rotate by adding
-# the new one before retiring the old. Omit this section entirely and hoosh
-# serves unauthenticated (fine on loopback; pair with `bind` above before
-# exposing the gateway off-host). A section that gives no token is refused, at
-# the start and on a reload (2.15.5); `tokens = []` lets every caller in, with a
-# warning. Up to 32 tokens; the log says when there are more.
-# [[auth]]
-# tokens = ["consumer-a-key", "consumer-b-key"]
+# the new one before retiring the old. "$NAME" is the value of that variable
+# (3.0.0; through 2.x it was itself the token), and one that is not set refuses
+# the config. Without this section hoosh serves whoever asks, on this machine
+# only. A section that gives no token is refused; `tokens = []` lets every caller
+# in, with a warning. Up to 32 tokens.
+# [auth]
+# tokens = ["$CONSUMER_A_KEY", "$CONSUMER_B_KEY"]
 
 # MCP tools (2.12.1, ADR 005): szál's tool groups /v1/tools/list and /v1/tools/call serve, beside bote_echo. None
 # by default. Pure groups: conversion, encoding, json, math, state. Groups that reach the host (file, git, net,
-# process, system, hash, template, engine, flow, step) are registered only when [[auth]] has tokens above.
+# process, system, hash, template, engine, flow, step) are registered only when [auth] has tokens above.
 # [[mcp]]
 # tools = ["json", "math"]
 
 # Operational logging (stderr). Levels: fatal, error, warn, info, debug, trace.
 # Default is info. The CLI banner / `info` / `help` output stays on stdout.
 # [logging] and [[logging]] are read alike, as every section here is; only
-# [[providers]], [[budgets]], [[models]], [[warming]] and [[dlp_pattern]] are
-# read more than once.
+# [[providers]], [[budgets]], [[models]], [[warming]] and [[dlp_pattern]] may be
+# there more than once.
 [[logging]]
 level = "info"
 
 # Durable persistence (opt-in). When `path` is set, the HMAC audit chain and
 # token-budget usage are stored in an embedded patra DB and restored on
-# startup. Omit this section to run fully in-memory (default).
+# startup, when it is read. Omit this section to run fully in-memory (default).
 # [[storage]]
 # path = "hoosh.patra"
 
@@ -180,9 +189,9 @@ enabled = true
 # are instant before traffic arrives. Each [[warming]] fires one inference at
 # startup (synchronous; opt-in). A client hits the warmed entry by POSTing the
 # canonical body: {"model":"<model>","messages":[{"role":"user","content":"<prompt>"}]}
-# Left out when there are [[auth]] tokens: each has cached answers of its own.
+# Left out when there are [auth] tokens: each has cached answers of its own.
 # [[warming]]
-# model = "gpt-4o-mini"
+# model = "gpt-6-luna"
 # prompt = "What is the capital of France?"
 
 # Semantic cache — on an exact-cache miss, compare the query's embedding to
@@ -214,18 +223,18 @@ enabled = true
 # default_level = "public"
 
 # --- Token budget pools ---
-# A reload keeps what a pool has used, and gives it the capacity written here
-# (2.15.5: until then it set the used tokens back to 0). To let a pool that is
-# used up go on, raise its capacity and reload. Without [[storage]] a restart
-# begins every pool at 0; with it the count is kept over restarts too.
+# None by default (3.0.0; there was always a `default` before). A chat takes its
+# tokens from the pool its "pool" names, or from `default` when it names none and
+# there is one here. A pool never refills: once it is used up, each such chat is
+# a 429 until its capacity is raised here and the config reloaded. A reload keeps
+# what a pool has used; without [[storage]] a restart begins each at 0.
+# [[budgets]]
+# name = "default"
+# capacity = 100000000
 
-[[budgets]]
-name = "default"
-capacity = 100000
-
-[[budgets]]
-name = "testing"
-capacity = 500
+# [[budgets]]
+# name = "testing"
+# capacity = 50000
 
 # --- Local providers ---
 

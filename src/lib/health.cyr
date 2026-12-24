@@ -26,7 +26,8 @@
 
 # Probe interval, seconds. 0 disables probing entirely (health stays optimistic
 # and router_select behaves exactly as it did pre-2.5.5).
-var _health_interval_s = 30;
+const HEALTH_INTERVAL_S = 30;
+var _health_interval_s = HEALTH_INTERVAL_S;
 var _health_started = 0;
 var _health_swept = 0;          # 1 once every route was asked for the first time
 var HEALTH_FIRST_MS = 2000;     # how long the start waits for that
@@ -191,31 +192,52 @@ fn health_status_str(route) {
     return "unhealthy";
 }
 
-# /v1/health's verdict: 1 unless the top-priority route (routes[0]; router_new sorts by priority) is marked down.
-# No routes is healthy. It reads the prober's state instead of connecting: /v1/health is exempt from the auth gate
-# and not rate limited, and its old inline probe was a bare blocking connect(2) with no deadline (and a possible
-# DNS resolve), so an unauthenticated caller could park a worker per request. 2.5.5 fixed exactly this in
-# /v1/health/providers. Through 2.9.20 this and health_body were inline in handlers.cyr's handle_health, and the
-# tests had a copy of the body.
-fn health_verdict(rt) {
-    if (load64(rt + ROUTER_COUNT) == 0) { return 1; }
-    if (route_healthy(load64(load64(rt + ROUTER_ROUTES))) == 0) { return 0; }
-    return 1;
+# What /v1/health says of the gateway, in out[0..HEALTH_COUNT_SIZE): how many providers the config has, and of the
+# enabled ones that serve text, how many the last probe found up and how many down, with those whose model could not be
+# loaded. It reads the prober's state and connects to nobody: anybody may ask it, without a token.
+#
+# 3.0.0: through 2.15.5 the verdict was about the first provider only, so a gateway whose first one was down answered
+# 503, and whoever watches it took it out of service, while every chat was served by the second.
+const HEALTH_ALL = 0;
+const HEALTH_UP = 8;
+const HEALTH_DOWN = 16;
+const HEALTH_COUNT_SIZE = 24;
+
+fn health_count(rt, out) {
+    store64(out + HEALTH_ALL, load64(rt + ROUTER_COUNT));
+    var routes = load64(rt + ROUTER_TEXT);
+    var n = load64(rt + ROUTER_TEXT_N);
+    var up = 0;
+    var down = 0;
+    var i = 0;
+    while (i < n) {
+        var r = load64(routes + i * 8);
+        i = i + 1;
+        if (route_failed(r) == 1) { down = down + 1; }
+        if (route_enabled(r) == 0) { continue; }
+        if (route_healthy(r) == 1) { up = up + 1; } else { down = down + 1; }
+    }
+    store64(out + HEALTH_UP, up);
+    store64(out + HEALTH_DOWN, down);
+    return 0;
 }
 
-# /v1/health's body. 2.7.0: `version` and `providers_configured`, as rust-old reported them (its conformance tests
-# required both); degraded keeps `providers_down`.
-fn health_body(healthy, version, count) {
-    var sb = sb_room_a(req_arena(), 128);
-    if (healthy == 1) {
-        str_builder_add_cstr(sb, "{\"status\":\"ok\"");
-    } else {
-        str_builder_add_cstr(sb, "{\"status\":\"degraded\",\"providers_down\":1");
-    }
-    str_builder_add_cstr(sb, ",\"version\":\"");
+# 1 while there is somebody to serve a chat, or nobody who should (a gateway that only speaks, or has no provider yet).
+fn health_serves(c) { return load64(c + HEALTH_UP) > 0 || load64(c + HEALTH_DOWN) == 0; }
+
+# /v1/health's body, of health_count's numbers.
+fn health_body(c, version) {
+    var sb = sb_room_a(req_arena(), 192);
+    str_builder_add_cstr(sb, "{\"status\":\"");
+    if (health_serves(c) == 1) { str_builder_add_cstr(sb, "ok"); } else { str_builder_add_cstr(sb, "degraded"); }
+    str_builder_add_cstr(sb, "\",\"version\":\"");
     str_builder_add_cstr(sb, version);
     str_builder_add_cstr(sb, "\",\"providers_configured\":");
-    str_builder_add_int(sb, count);
+    str_builder_add_int(sb, load64(c + HEALTH_ALL));
+    str_builder_add_cstr(sb, ",\"providers_up\":");
+    str_builder_add_int(sb, load64(c + HEALTH_UP));
+    str_builder_add_cstr(sb, ",\"providers_down\":");
+    str_builder_add_int(sb, load64(c + HEALTH_DOWN));
     str_builder_add_cstr(sb, "}");
     return str_builder_build_a(req_arena(), sb);
 }

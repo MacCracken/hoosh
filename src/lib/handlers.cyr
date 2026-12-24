@@ -3,15 +3,15 @@
 #           metrics.cyr, auth.cyr, http_server.cyr, http_client.cyr,
 #           provider.cyr, hardware.cyr
 
-# GET /v1/health. The verdict and the body are health.cyr's (2.9.21: health_verdict, health_body), so the tests run
-# them; this answers 200 or 503 by the verdict. One load of _router for both: a reload swaps it, and through 2.9.20
-# the routes and the count came from separate loads, so a reload between them could pair one router's count with
-# another's routes.
+# GET /v1/health. The count and the body are health.cyr's (health_count, health_body), so the tests run them; this
+# answers 200 while a provider can serve, and 503 when none can. One load of _router for all of it: a reload swaps it,
+# and the routes of one are never counted with the number of another.
 fn handle_health(cfd) {
     var rt = _router;
-    var healthy = health_verdict(rt);
-    var body = health_body(healthy, HOOSH_VERSION, load64(rt + ROUTER_COUNT));
-    if (healthy == 1) { return http_json_ok(cfd, body); }
+    var n[HEALTH_COUNT_SIZE];
+    health_count(rt, &n);
+    var body = health_body(&n, HOOSH_VERSION);
+    if (health_serves(&n) == 1) { return http_json_ok(cfd, body); }
     return http_respond(cfd, "503", "Service Unavailable", str_data(body), str_len(body));
 }
 
@@ -62,20 +62,21 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         str_builder_add_cstr(nsb, "No provider configured for model '");
         str_builder_add_cstr(nsb, _json_quoted_a(a, model));      # 2.10.2: text: http_error escapes, once
         str_builder_add_cstr(nsb, "'");
-        return http_error(cfd, "404", "Not Found", sb_cstr(nsb));
+        return http_error_as(cfd, "404", "Not Found", sb_cstr(nsb), "model_not_found");
     }
     # Same DLP policy as /v1/chat/completions: RESTRICTED is refused, and
     # CONFIDENTIAL may only go to a local provider.
     var lvl = dlp_request_level(body_ptr, body_len);
     if (lvl == CLASS_RESTRICTED) {
         hlog_warn("dlp: restricted content blocked (embeddings)");
-        return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
+        return http_error_as(cfd, "403", "Forbidden", "request blocked: restricted content detected",
+          "content_blocked");
     }
     if (lvl == CLASS_CONFIDENTIAL && route_keeps_local(route) == 0) {
         var lr = router_select_local(_router, model);
         if (lr == 0) {
-            return http_error(cfd, "403", "Forbidden",
-              "request blocked: confidential content requires a local provider");
+            return http_error_as(cfd, "403", "Forbidden",
+              "request blocked: confidential content requires a local provider", "content_blocked");
         }
         route = lr;
     }
@@ -89,12 +90,16 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     }
     var erl = route_rate_limiter(route);
     if (erl != 0 && hoosh_ratelimit_check(erl) == 0) {
-        return http_error(cfd, "429", "Too Many Requests", "rate limit exceeded");
+        return _resp_write(cfd, _resp_retry_after(_resp_err("429", "Too Many Requests", "rate limit exceeded", 0),
+            hoosh_ratelimit_wait_s(erl)));
     }
     var base = route_base_url(route);
     var st = 0;
     var rb = 0;
     var rl = 0;
+    var after = 0;                     # its Retry-After
+    var lost = HTTP_LOST_NONE;         # 3.0.0: why there is no answer, as for a chat
+    var t0 = clock_now_ms();
     provider_err_reset();
     span_child(&fsp);
     if (route_is_remote(route) == 1) {
@@ -106,6 +111,9 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
             st = sandhi_http_status(sresp);
             rb = sandhi_http_body(sresp);
             rl = sandhi_http_body_len(sresp);
+            after = sandhi_headers_get(sandhi_http_headers(sresp), "retry-after");
+        } elif (sresp != 0) {
+            lost = _remote_lost(sandhi_http_err_kind(sresp), sandhi_http_err_message(sresp), clock_now_ms() - t0);
         }
     } else {
         var resp = 0;
@@ -125,10 +133,16 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
             st = http_status(resp);
             rb = http_body(resp);
             rl = http_body_len(resp);
-        }
+            after = http_answer_header_a(a, "retry-after:");
+        } else { lost = http_lost(); }
     }
     var good = st >= 200 && st < 300 && rb != 0;
-    if (good == 0 && st != 0 && rb != 0) { _provider_err_capture(route, st, rb, rl); }
+    var told = 0;
+    if (st == 0) { told = _forward_lost(lost, clock_now_ms() - t0); }
+    elif (good == 0) {
+        _provider_err_capture(route, st, rb, rl);
+        provider_err_retry(after);
+    }
     forward_span_end(&fsp, route, model, good, 0);
     # 2.15.5: what the provider says it read, for /metrics, /v1/costs and the span; nothing when it does not say. No
     # token pool is charged for it.
@@ -154,12 +168,9 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         }
         return http_ok(cfd, rb, rl);
     }
-    if (st != 0 && rb != 0) {
-        hlog_warn(provider_err_log_line());
-        return http_error(cfd, "502", "Bad Gateway", provider_err_client_msg());
-    }
-    hlog_error("embeddings: no backend produced a usable response");
-    return http_error(cfd, "502", "Bad Gateway", "embeddings backend unavailable");
+    if (provider_last_error_status() == 0) { hlog_error("embeddings: the provider could not be reached"); }
+    elif (told == 0) { hlog_warn(provider_err_log_line()); }
+    return _resp_write(cfd, provider_err_resp());
 }
 
 # POST /v1/audio/speech (2.12.2, ADR 016): OpenAI's speech request, served in this process by a svara route
@@ -180,11 +191,12 @@ fn handle_audio_speech(cfd, body_ptr, body_len) {
         str_builder_add_cstr(nsb, "No speech provider configured for model '");
         str_builder_add_cstr(nsb, _json_quoted_a(a, model));      # text: http_error escapes, once
         str_builder_add_cstr(nsb, "'");
-        return http_error(cfd, "404", "Not Found", sb_cstr(nsb));
+        return http_error_as(cfd, "404", "Not Found", sb_cstr(nsb), "model_not_found");
     }
     if (dlp_request_level(body_ptr, body_len) == CLASS_RESTRICTED) {
         hlog_warn("dlp: restricted content blocked (speech)");
-        return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
+        return http_error_as(cfd, "403", "Forbidden", "request blocked: restricted content detected",
+          "content_blocked");
     }
     var rqs[8];
     var perr = spk_request_parse_a(a, body_ptr, body_len, &rqs);
@@ -192,7 +204,8 @@ fn handle_audio_speech(cfd, body_ptr, body_len) {
     var req = load64(&rqs);
     var srl = route_rate_limiter(route);
     if (srl != 0 && hoosh_ratelimit_check(srl) == 0) {
-        return http_error(cfd, "429", "Too Many Requests", "rate limit exceeded");
+        return _resp_write(cfd, _resp_retry_after(_resp_err("429", "Too Many Requests", "rate limit exceeded", 0),
+            hoosh_ratelimit_wait_s(srl)));
     }
     if (spk_ready() == 0) { return http_error(cfd, "503", "Service Unavailable", "svara: speech is not loaded"); }
     var t0 = clock_now_ms();
@@ -284,47 +297,6 @@ fn handle_models_refresh(cfd) {
     return http_json_sb(cfd, sb);
 }
 
-# GET /api/tags — native Ollama-compatible model listing.
-# Emits each enabled route's model patterns in Ollama's tags shape so Ollama
-# clients pointed at the gateway can enumerate available models.
-fn handle_ollama_tags(cfd) {
-    var a = _remote_arena();          # 2.10.2: nothing of this outlives the write (see models_list_json_a)
-    var sb = _models_sb(a);
-    str_builder_add_cstr(sb, "{\"models\":[");
-    var routes = load64(_router + ROUTER_ROUTES);
-    var count = load64(_router + ROUTER_COUNT);
-    var first = 1;
-    var i = 0;
-    while (i < count) {
-        var r = load64(routes + i * 8);
-        if (route_enabled(r) == 1 && route_serves_text(r) == 1) {      # 2.12.2: Ollama's tags are chat models
-            var pats = load64(r + ROUTE_PATTERNS);
-            var pn = load64(r + ROUTE_PATTERNS_N);
-            var j = 0;
-            while (j < pn) {
-                var pat = load64(pats + j * 8);
-                if (strlen(pat) > 0) {
-                    if (first == 0) { str_builder_add_cstr(sb, ","); }
-                    str_builder_add_cstr(sb, "{\"name\":\"");
-                    sb_add_json_escaped(sb, pat);
-                    str_builder_add_cstr(sb, "\",\"model\":\"");
-                    sb_add_json_escaped(sb, pat);
-                    str_builder_add_cstr(sb,
-                      "\",\"modified_at\":\"\",\"size\":0,\"digest\":\"\",");
-                    str_builder_add_cstr(sb, "\"details\":{\"family\":\"");
-                    str_builder_add_cstr(sb, provider_name(route_provider(r)));
-                    str_builder_add_cstr(sb, "\"}}");
-                    first = 0;
-                }
-                j = j + 1;
-            }
-        }
-        i = i + 1;
-    }
-    str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build_a(a, sb));
-}
-
 # Build a {"name":"<model>"} body cstr for Ollama pull/delete. Returns a
 # 16-byte (ptr,len) struct.
 fn _build_name_body(model_cstr) {
@@ -338,19 +310,19 @@ fn _build_name_body(model_cstr) {
     return r;
 }
 
-# Forward a provider lifecycle response (or a gateway error) to the client.
-fn _lifecycle_reply(cfd, resp, what) {
+# Forward the answer of a model server to a pull or a delete, or say what became of it. 3.0.0: what the server refused
+# is told as a chat's refusal is (provider_err.cyr); the client was given `what`, and never the reason.
+fn _lifecycle_reply(cfd, route, resp, what) {
     if (resp == 0) {
         hlog_error("lifecycle: backend unreachable");
-        return http_error(cfd, "502", "Bad Gateway", what);
+        return _resp_write(cfd, _resp_err_x("502", "Bad Gateway", what, "upstream_error", "upstream_unreachable"));
     }
-    if (http_status(resp) >= 200) {
-        if (http_status(resp) < 300) {
-            return http_ok(cfd, http_body(resp), http_body_len(resp));
-        }
-    }
-    hlog_warn("lifecycle: backend returned error status");
-    return http_error(cfd, "502", "Bad Gateway", what);
+    var st = http_status(resp);
+    if (st >= 200 && st < 300) { return http_ok(cfd, http_body(resp), http_body_len(resp)); }
+    _provider_err_capture(route, st, http_body(resp), http_body_len(resp));
+    provider_err_retry(http_answer_header_a(req_arena(), "retry-after:"));
+    hlog_warn(provider_err_log_line());
+    return _resp_write(cfd, provider_err_resp());
 }
 
 # POST /v1/models/pull {"model":"..."} — Ollama pull_model.
@@ -365,12 +337,12 @@ fn handle_model_pull(cfd, body_ptr, body_len) {
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
-        return http_error(cfd, "404", "Not Found", "no ollama provider configured");
+        return http_error_as(cfd, "404", "Not Found", "no ollama provider configured", "provider_not_configured");
     }
     var fb = _build_name_body(model_cstr);
     var resp = http_req_route(route, "POST", "/api/pull",
       load64(fb), load64(fb + 8));
-    return _lifecycle_reply(cfd, resp, "ollama pull failed");
+    return _lifecycle_reply(cfd, route, resp, "ollama pull failed");
 }
 
 # POST /v1/models/delete {"model":"..."} — Ollama delete_model.
@@ -385,60 +357,12 @@ fn handle_model_delete(cfd, body_ptr, body_len) {
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
-        return http_error(cfd, "404", "Not Found", "no ollama provider configured");
+        return http_error_as(cfd, "404", "Not Found", "no ollama provider configured", "provider_not_configured");
     }
     var fb = _build_name_body(model_cstr);
     var resp = http_req_route(route, "DELETE", "/api/delete",
       load64(fb), load64(fb + 8));
-    return _lifecycle_reply(cfd, resp, "ollama delete failed");
-}
-
-# POST /v1/training/status {"job_id":"..."} — Synapse training_status.
-fn handle_synapse_training(cfd, body_ptr, body_len) {
-    if (body_len == 0) { return http_bad_request(cfd, "empty request body"); }
-    var pairs = req_json(body_ptr, body_len);
-    if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
-    var job = bayan_json_get_by_cstr(pairs, "job_id");
-    if (job == 0) { return http_bad_request(cfd, "missing job_id"); }
-    var job_cstr = to_cstr_a(req_arena(), job);
-    var job_n = strlen(job_cstr);
-    if (job_n == 0) { return http_bad_request(cfd, "empty job_id"); }
-    # job_id is concatenated into an outbound request path. Bounding the length
-    # and the alphabet in one check closes the fixed-header overflow, CRLF
-    # injection into the request line, and path traversal via / ? # .. — the
-    # only prior validation was "not empty", against a 1 MiB body limit.
-    if (job_n > 128) { return http_bad_request(cfd, "job_id too long"); }
-    var jci = 0;
-    while (jci < job_n) {
-        var jc = load8(job_cstr + jci);
-        var ok_ch = 0;
-        if (jc >= 48 && jc <= 57) { ok_ch = 1; }
-        if (jc >= 65 && jc <= 90) { ok_ch = 1; }
-        if (jc >= 97 && jc <= 122) { ok_ch = 1; }
-        if (jc == 45 || jc == 46 || jc == 95) { ok_ch = 1; }
-        if (ok_ch == 0) { return http_bad_request(cfd, "invalid job_id"); }
-        jci = jci + 1;
-    }
-    var route = router_find_provider(_router, PROV_SYNAPSE);
-    if (route == 0) {
-        return http_error(cfd, "404", "Not Found", "no synapse provider configured");
-    }
-    var psb = sb_room_a(req_arena(), 256);
-    str_builder_add_cstr(psb, "/v1/training/");
-    str_builder_add_cstr(psb, job_cstr);
-    var path = sb_cstr(psb);
-    var resp = http_req_route(route, "GET", path, 0, 0);
-    return _lifecycle_reply(cfd, resp, "synapse training status failed");
-}
-
-# POST /v1/catalog/sync — Synapse sync_catalog.
-fn handle_synapse_sync(cfd) {
-    var route = router_find_provider(_router, PROV_SYNAPSE);
-    if (route == 0) {
-        return http_error(cfd, "404", "Not Found", "no synapse provider configured");
-    }
-    var resp = http_req_route(route, "POST", "/v1/catalog/sync", 0, 0);
-    return _lifecycle_reply(cfd, resp, "synapse catalog sync failed");
+    return _lifecycle_reply(cfd, route, resp, "ollama delete failed");
 }
 
 # ── Cache warming ──
@@ -488,7 +412,8 @@ fn warming_run() {
             var key = _cache_key(model, to_cstr(body), str_len(body));
             if (cache_get(_cache, key) == 0) {
                 forward_waste_none();
-                var result = retry_forward(_retry_cfg, route, model, prompt, 0, 0, 0, 0, 0);
+                var msgs = _prompt_messages(default_alloc(), prompt);
+                var result = retry_forward(_retry_cfg, route, model, msgs, strlen(msgs), 0, 0, 0);
                 cost_record_waste(route);
                 if (result != 0) {
                     # 2.5.12: price the warmed entry too, so a hit on it is
@@ -582,7 +507,8 @@ fn handle_token_pools(cfd) {
 # array, which listed the configured routes with no cost attached — the endpoint
 # could report how many tokens hoosh had processed in total, but not what any
 # one provider had cost. Records are keyed by (provider, base_url) and survive
-# an /v1/admin/reload.
+# an /v1/admin/reload. 3.0.0: a record's counts have the names of the totals above them, which are those of a chat's
+# `usage`; they were input, output and request_count here.
 fn handle_costs(cfd) {
     # _chat_lock: the record vec is appended to by _chat_assemble on the pool
     # workers, so snapshot under the lock rather than iterating a vec that can
@@ -630,15 +556,15 @@ fn handle_costs(cfd) {
         } else {
             str_builder_add_cstr(sb, "false");
         }
-        str_builder_add_cstr(sb, ",\"total_input_tokens\":");
+        str_builder_add_cstr(sb, ",\"total_prompt_tokens\":");
         str_builder_add_int(sb, load64(rec + 16));
-        str_builder_add_cstr(sb, ",\"cached_input_tokens\":");
+        str_builder_add_cstr(sb, ",\"total_cached_tokens\":");
         str_builder_add_int(sb, load64(rec + 48));
-        str_builder_add_cstr(sb, ",\"cache_write_tokens\":");
+        str_builder_add_cstr(sb, ",\"total_cache_write_tokens\":");
         str_builder_add_int(sb, load64(rec + 56));
-        str_builder_add_cstr(sb, ",\"total_output_tokens\":");
+        str_builder_add_cstr(sb, ",\"total_completion_tokens\":");
         str_builder_add_int(sb, load64(rec + 24));
-        str_builder_add_cstr(sb, ",\"request_count\":");
+        str_builder_add_cstr(sb, ",\"total_requests\":");
         str_builder_add_int(sb, load64(rec + 40));
         str_builder_add_cstr(sb, ",\"total_cost_micro_usd\":");
         str_builder_add_int(sb, load64(rec + 32));
@@ -803,11 +729,10 @@ fn handle_tokens_check(cfd, body_ptr, body_len) {
     var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
-    var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
     var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
-    var tokens = 0;
-    if (tokens_str != 0) { tokens = req_whole(tokens_str); }
+    var tokens = req_amount(pairs, "tokens");
+    if (tokens < 0) { return http_bad_request(cfd, "'tokens' must be a number of tokens, 0 or more"); }
     # _chat_lock guards the shared budget — concurrent with chat reserve/commit
     # and other token handlers on the pool workers (v2.4.0).
     mutex_lock(_chat_lock);
@@ -815,7 +740,7 @@ fn handle_tokens_check(cfd, body_ptr, body_len) {
     var avail = 0;
     if (p != 0) { avail = pool_available(p); }
     mutex_unlock(_chat_lock);
-    if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
+    if (p == 0) { return http_error_as(cfd, "404", "Not Found", "token pool not found", "pool_not_found"); }
     var allowed = 0;
     if (avail >= tokens) { allowed = 1; }
     var sb = sb_room_a(req_arena(), 256);
@@ -834,18 +759,17 @@ fn handle_tokens_reserve(cfd, body_ptr, body_len) {
     var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
-    var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
     var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
-    var tokens = 0;
-    if (tokens_str != 0) { tokens = req_whole(tokens_str); }
+    var tokens = req_amount(pairs, "tokens");
+    if (tokens < 0) { return http_bad_request(cfd, "'tokens' must be a number of tokens, 0 or more"); }
     mutex_lock(_chat_lock);
     var reserved = budget_reserve(_budget, pname, tokens);
     var p = budget_get_pool(_budget, pname);
     var avail = 0;
     if (p != 0) { avail = pool_available(p); }
     mutex_unlock(_chat_lock);
-    if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
+    if (p == 0) { return http_error_as(cfd, "404", "Not Found", "token pool not found", "pool_not_found"); }
     var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"reserved\":");
     if (reserved == 1) { str_builder_add_cstr(sb, "true"); }
@@ -862,14 +786,14 @@ fn handle_tokens_report(cfd, body_ptr, body_len) {
     var pairs = req_json(body_ptr, body_len);
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
-    var reserved_str = bayan_json_get_by_cstr(pairs, "reserved");
-    var actual_str = bayan_json_get_by_cstr(pairs, "actual");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
     var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
-    var reserved = 0;
-    var actual = 0;
-    if (reserved_str != 0) { reserved = req_whole(reserved_str); }
-    if (actual_str != 0) { actual = req_whole(actual_str); }
+    # 3.0.0: both, or nothing is done. A report of another shape was answered 200, and what it was for stayed held.
+    var reserved = req_amount(pairs, "reserved");
+    var actual = req_amount(pairs, "actual");
+    if (reserved < 0 || actual < 0) {
+        return http_bad_request(cfd, "'reserved' and 'actual' must be numbers of tokens, 0 or more");
+    }
     mutex_lock(_chat_lock);
     var p = budget_get_pool(_budget, pname);
     var used = 0;
@@ -880,7 +804,7 @@ fn handle_tokens_report(cfd, body_ptr, body_len) {
         avail = pool_available(p);
     }
     mutex_unlock(_chat_lock);
-    if (p == 0) { return http_error(cfd, "404", "Not Found", "token pool not found"); }
+    if (p == 0) { return http_error_as(cfd, "404", "Not Found", "token pool not found", "pool_not_found"); }
     var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"used\":");
     str_builder_add_int(sb, used);
@@ -903,32 +827,6 @@ fn handle_audit(cfd) {
     return http_ok(cfd, sb_cstr(sb), n);
 }
 
-# GET /v1/health/heartbeat
-fn handle_heartbeat(cfd) {
-    var sb = sb_room_a(req_arena(), 1024);
-    str_builder_add_cstr(sb, "{\"nodes\":[");
-    var routes = load64(_router + ROUTER_ROUTES);
-    var rcount = load64(_router + ROUTER_COUNT);
-    var first = 1;
-    var hi = 0;
-    while (hi < rcount) {
-        var r = load64(routes + hi * 8);
-        if (route_enabled(r) == 1) {
-            if (first == 0) { str_builder_add_cstr(sb, ","); }
-            str_builder_add_cstr(sb, "{\"id\":\"");
-            str_builder_add_cstr(sb, provider_name(route_provider(r)));
-            str_builder_add_cstr(sb, ":");
-            sb_add_json_escaped(sb, route_base_url(r));
-            str_builder_add_cstr(sb, "\",\"status\":\"online\"}");
-            first = 0;
-        }
-        hi = hi + 1;
-    }
-    str_builder_add_cstr(sb, "]}");
-    return http_json_sb(cfd, sb);
-}
-
-# GET /v1/queue/status
 # GET /v1/queue/status: the work queue's real depth (wq.cyr's wq_status_json, 2.9.26; it was a constant).
 fn handle_queue_status(cfd) {
     return http_json_ok(cfd, wq_status_json());
@@ -1109,7 +1007,7 @@ fn handle_hw_requirement_match(cfd, body_ptr, body_len) {
     return http_json_sb(cfd, sb);
 }
 
-# GET /v1/hardware/models
+# GET /v1/hardware/models: six common sizes. 3.0.0: in the words the POST uses for the catalogue's models.
 fn handle_hw_models(cfd) {
     var sb = sb_room_a(req_arena(), 1024);
     str_builder_add_cstr(sb, "{\"models\":[");
@@ -1144,11 +1042,11 @@ fn handle_hw_models(cfd) {
         if (first == 0) { str_builder_add_cstr(sb, ","); }
         str_builder_add_cstr(sb, "{\"size\":\"");
         str_builder_add_cstr(sb, load64(&names + i * 8));
-        str_builder_add_cstr(sb, "\",\"quant\":\"");
+        str_builder_add_cstr(sb, "\",\"quantization\":\"");
         str_builder_add_cstr(sb, quant_name(quant));
-        str_builder_add_cstr(sb, "\",\"memory_bytes\":");
+        str_builder_add_cstr(sb, "\",\"memory_required_bytes\":");
         str_builder_add_int(sb, needed);
-        str_builder_add_cstr(sb, ",\"fits\":");
+        str_builder_add_cstr(sb, ",\"can_run\":");
         if (fits == 1) {
             str_builder_add_cstr(sb, "true}");
         } else {
@@ -1198,7 +1096,9 @@ fn handle_hw_models_post(cfd, body_ptr, body_len) {
     var sb = sb_room_a(req_arena(), 4096);
     if (name != 0) {
         var m = hw_catalogue_find(models, name);
-        if (m == 0) { return http_error(cfd, "404", "Not Found", "model not found in catalogue"); }
+        if (m == 0) {
+            return http_error_as(cfd, "404", "Not Found", "model not found in catalogue", "model_not_found");
+        }
         str_builder_add_cstr(sb, "{\"model\":");
         _hw_model_info(sb, m, quant, total);
         str_builder_add_cstr(sb, ",\"can_run\":");
@@ -1244,107 +1144,11 @@ fn handle_hw_cost(cfd, body_ptr, body_len) {
     return http_json_ok(cfd, cost_to_json(to_cstr_a(req_arena(), mn), quant));
 }
 
-# POST /v1/hardware/training-estimate — training memory breakdown for a
-# model size + method + target (ai-hwaccel training.cyr; pure compute).
-fn handle_hw_training(cfd, body_ptr, body_len) {
-    if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
-    var pairs = req_json(body_ptr, body_len);
-    if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
-    var params_m = 0;
-    var mn = bayan_json_get_by_cstr(pairs, "model");
-    if (mn != 0) { params_m = _hoosh_parse_model_params(to_cstr_a(req_arena(), mn)) / 1000000; }
-    # 2.6.13: model_params_m is bounded like model_params, in millions. 9e15 used
-    # to wrap the estimate, and the response reported negative GiB figures.
-    var mp = bayan_json_get_by_cstr(pairs, "model_params_m");
-    if (mp != 0) {
-        var cap_m = HW_MAX_MODEL_PARAMS / 1000000;
-        params_m = _hw_json_whole(mp, cap_m);
-        if (params_m == 0 - 2) { return _hw_out_of_range(cfd, "model_params_m", cap_m); }
-        if (params_m == 0 - 1) {
-            return http_bad_request(cfd, "model_params_m must be a positive whole number");
-        }
-    }
-    if (params_m == 0) { return http_bad_request(cfd, "missing 'model' (e.g. \"7b\") or 'model_params_m'"); }
-    var method = TRAIN_LORA;
-    var meth_s = bayan_json_get_by_cstr(pairs, "method");
-    if (meth_s != 0) {
-        method = training_method_from_str(to_cstr_a(req_arena(), meth_s));
-        if (method < 0) {
-            var emsg = "invalid 'method' (full/lora/qlora-4bit/qlora-8bit/prefix/dpo/rlhf/distillation)";
-            return http_bad_request(cfd, emsg);
-        }
-    }
-    var target = TARGET_GPU;
-    var tname = "gpu";
-    var tgt_s = bayan_json_get_by_cstr(pairs, "target");
-    if (tgt_s != 0) {
-        var ts = to_cstr_a(req_arena(), tgt_s);
-        if (streq(ts, "gpu") == 1) { target = TARGET_GPU; tname = "gpu"; }
-        elif (streq(ts, "tpu") == 1) { target = TARGET_TPU; tname = "tpu"; }
-        elif (streq(ts, "gaudi") == 1) { target = TARGET_GAUDI; tname = "gaudi"; }
-        else { return http_bad_request(cfd, "invalid target (gpu/tpu/gaudi)"); }
-    }
-    var e = estimate_training_memory(params_m, method, target);
-    var sb = sb_room_a(req_arena(), 512);
-    str_builder_add_cstr(sb, "{\"model_params_millions\":");
-    str_builder_add_int(sb, params_m);
-    str_builder_add_cstr(sb, ",\"method\":\"");
-    str_builder_add_cstr(sb, training_method_name(method));
-    str_builder_add_cstr(sb, "\",\"target\":\"");
-    str_builder_add_cstr(sb, tname);
-    str_builder_add_cstr(sb, "\",\"estimate\":");
-    training_to_json(sb, e);
-    str_builder_add_cstr(sb, "}");
-    return http_json_sb(cfd, sb);
-}
-
-# GET /v1/hardware/compatible-models — catalogue models that fit the
-# detected accelerator memory at int8 (ai-hwaccel model.cyr; reads
-# data/models.json, degrades to empty list if that file is absent).
-fn handle_hw_compatible(cfd) {
-    var quant = QUANT_INT8;
-    var sb = sb_room_a(req_arena(), 4096);
-    str_builder_add_cstr(sb, "{\"quantization\":\"int8\",\"models\":[");
-    if (hw_ready() == 1) {
-        var models = hw_catalogue();
-        var avail = hw_accel_memory();
-        var first = 1;
-        var i = 0;
-        while (i < vec_len(models)) {
-            var m = vec_get(models, i);
-            i = i + 1;
-            if (model_can_run(m, quant, avail) != 1) { continue; }
-            if (first == 0) { str_builder_add_cstr(sb, ","); }
-            str_builder_add_cstr(sb, "{\"name\":\"");
-            str_builder_add_cstr(sb, model_name(m));
-            str_builder_add_cstr(sb, "\",\"family\":\"");
-            str_builder_add_cstr(sb, model_family(m));
-            str_builder_add_cstr(sb, "\",\"params_b\":");
-            str_builder_add_int(sb, model_params_b_x1000(m) / 1000);
-            str_builder_add_cstr(sb, ",\"headroom_pct\":");
-            str_builder_add_int(sb, model_headroom_x100(m, quant, avail) / 100);
-            str_builder_add_cstr(sb, "}");
-            first = 0;
-        }
-    }
-    str_builder_add_cstr(sb, "]}");
-    return http_json_sb(cfd, sb);
-}
-
 # GET /metrics
 fn handle_metrics(cfd) {
     var body = metrics_render();
-    var cr = make_crlf();
-    var hdr = sb_room_a(req_arena(), 256);
-    str_builder_add_cstr(hdr, "HTTP/1.1 200 OK");
-    str_builder_add_cstr(hdr, cr);
-    str_builder_add_cstr(hdr, "Content-Type: text/plain; charset=utf-8");
-    str_builder_add_cstr(hdr, cr);
-    str_builder_add_cstr(hdr, "Content-Length: ");
-    str_builder_add_int(hdr, str_len(body));
-    str_builder_add_cstr(hdr, cr);
-    str_builder_add_cstr(hdr, cr);
-    sys_write(cfd, sb_cstr(hdr), sb_len(hdr));
+    if (http_respond_head(cfd, "200", "OK", "text/plain; charset=utf-8", str_len(body)) < 0) { return 0; }
+    if (answer_is_head() == 1) { return 0; }
     http_write_answer(cfd, str_data(body), str_len(body));     # 2.15.5: all of it, for a client that reads slowly too
     return 0;
 }
@@ -1478,7 +1282,7 @@ fn _stream_request_end(sp, route, model, oc, served) {
 # A stream that broke off in the middle of the answer, told to the client and the log. 2.13.1 on a remote route and
 # 2.13.2 on a local one: before, it ended as a clean "stop" with nothing in the log.
 fn _stream_was_cut(cfd, model, oc) {
-    _sse_error_chunk(cfd, model, oc, 0, "the provider's stream was cut before the answer ended");
+    _sse_error_chunk(cfd, model, oc, 0, "upstream_error", "the provider's stream was cut before the answer ended");
     hlog_error("chat stream: the provider's stream was cut before the answer ended");
     return 0;
 }
@@ -1494,7 +1298,7 @@ fn _stream_unserved(cfd, route, model, oc) {
     var status = provider_last_error_status();
     var msg = provider_last_error_msg();
     if (status == 0) { msg = "the provider could not be reached"; }
-    _sse_error_chunk(cfd, model, oc, status, msg);
+    _sse_error_chunk(cfd, model, oc, status, provider_err_code(), msg);
     hlog_error("chat stream: no content produced; reporting upstream error to the client");
     var prov = provider_name(route_provider(route));
     if (_audit_chain != 0) {
@@ -1576,7 +1380,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
             outcome_reset(oc);
             if (provider_last_error_status() == 504) { break; }     # 2.15.5: it said nothing for too long (relay.cyr)
             rresult = retry_forward_again(
-              _retry_cfg, route, model, 0, msg_raw, msg_len,
+              _retry_cfg, route, model, msg_raw, msg_len,
               tools_raw, tools_len, gen, &tries);
             if (rresult != FWD_AGAIN) { break; }
             rresult = 0;
@@ -1846,13 +1650,13 @@ fn _cache_copy(a, key) {
 #              1 = ready (the request should be forwarded; fields below)
 #   +8  route / terminal-descriptor   +16 model_cstr   +24 msg_raw
 #   +32 msg_raw_len   +40 tools_raw    +48 tools_len    +56 bpool
-#   +64 est_tokens    +72 prompt_cstr  +80 ckey         +88 sem_vec  +96 sem_n
+#   +64 est_tokens    +80 ckey         +88 sem_vec  +96 sem_n
 #   +104 its options (genopts_new_a)  +112 how the cache answered (2.15.0)   +120 semantic_era (2.15.1)
 # Cache lookups are skipped when is_stream != 0 (matches the prior behavior:
 # streaming responses are never cache-served).
 #
 # 2.10.3: the record, the parsed request, the cache key and the generation options are in this thread's request
-# arena (reqmem.cyr), released when its next job starts. 2.11.2: so are the model, the pool name, the prompt and the
+# arena (reqmem.cyr), released when its next job starts. 2.11.2: so are the model, the pool name and the
 # message and tool spans, since audit_record copies the model it keeps (ADR 013's fourth item). What the record
 # hands on is there or process memory (the route, the pool); so is a terminal descriptor (2.11.2: a refusal and a
 # cache hit, whose copy is made here under _chat_lock, since the cache recycles what it evicts).
@@ -1874,18 +1678,18 @@ fn _chat_prep(req, is_stream) {
     store64(out + 112, 0);   # 2.15.0: how the cache answered, "hit" or "semantic"
     store64(out + 120, 0);   # 2.15.1: which embedding model +88 is of (semantic_era)
     if (body_len == 0) {
-        store64(out + 8, _resp_err("400", "Bad Request", "empty request body", "invalid_request_error"));
+        store64(out + 8, _resp_err("400", "Bad Request", "empty request body", 0));
         return out;
     }
     var body_str = str_new_a(a, body_ptr, body_len);
     var pairs = bayan_json_parse_a(a, body_str);
     if (pairs == 0) {
-        store64(out + 8, _resp_err("400", "Bad Request", "invalid JSON", "invalid_request_error"));
+        store64(out + 8, _resp_err("400", "Bad Request", "invalid JSON", 0));
         return out;
     }
     var verr = _validate_chat(pairs, x);
     if (verr != 0) {
-        store64(out + 8, _resp_err("400", "Bad Request", verr, "invalid_request_error"));
+        store64(out + 8, _resp_err("400", "Bad Request", verr, 0));
         return out;
     }
 
@@ -1894,8 +1698,7 @@ fn _chat_prep(req, is_stream) {
     if (g_temp != GEN_UNSET) {
         if (g_temp < 0 || g_temp > 2000) {
             store64(out + 8, _resp_err("400", "Bad Request",
-                _range_err("temperature", body_ptr, body_len, req_at(x, RK_TEMPERATURE), "0.0", "2.0"),
-                "invalid_request_error"));
+                _range_err("temperature", body_ptr, body_len, req_at(x, RK_TEMPERATURE), "0.0", "2.0"), 0));
             return out;
         }
     }
@@ -1903,8 +1706,7 @@ fn _chat_prep(req, is_stream) {
     if (g_topp != GEN_UNSET) {
         if (g_topp < 0 || g_topp > 1000) {
             store64(out + 8, _resp_err("400", "Bad Request",
-                _range_err("top_p", body_ptr, body_len, req_at(x, RK_TOP_P), "0.0", "1.0"),
-                "invalid_request_error"));
+                _range_err("top_p", body_ptr, body_len, req_at(x, RK_TOP_P), "0.0", "1.0"), 0));
             return out;
         }
     }
@@ -1919,7 +1721,7 @@ fn _chat_prep(req, is_stream) {
     if (g_maxt != GEN_UNSET) {
         g_maxt = g_maxt / 1000;
         if (g_maxt <= 0) {
-            store64(out + 8, _resp_err("400", "Bad Request", maxt_err, "invalid_request_error"));
+            store64(out + 8, _resp_err("400", "Bad Request", maxt_err, 0));
             return out;
         }
     } else {
@@ -1928,20 +1730,17 @@ fn _chat_prep(req, is_stream) {
 
     # Message-count bounds. An empty array reaches a provider as a malformed
     # request; an unbounded one is a cheap way to make hoosh do expensive work.
-    var msg_raw = load64(x + RX_MSGS);               # 0 for a bare prompt
+    var msg_raw = load64(x + RX_MSGS);
     var msg_raw_len = load64(x + RX_MSGS + 8);
-    if (msg_raw != 0) {
-        var vmc = load64(x + RX_COUNT);
-        if (vmc == 0) {
-            store64(out + 8, _resp_err("400", "Bad Request",
-                "messages array is empty", "invalid_request_error"));
-            return out;
-        }
-        if (vmc > MAX_MESSAGES) {
-            store64(out + 8, _resp_err("400", "Bad Request",
-                _count_err("Too many messages", vmc, MAX_MESSAGES), "invalid_request_error"));
-            return out;
-        }
+    var vmc = load64(x + RX_COUNT);
+    if (vmc == 0) {
+        store64(out + 8, _resp_err("400", "Bad Request", "messages array is empty", 0));
+        return out;
+    }
+    if (vmc > MAX_MESSAGES) {
+        store64(out + 8, _resp_err("400", "Bad Request",
+            _count_err("Too many messages", vmc, MAX_MESSAGES), 0));
+        return out;
     }
 
     var model = bayan_json_get_by_cstr(pairs, "model");
@@ -1954,7 +1753,7 @@ fn _chat_prep(req, is_stream) {
     var route = router_select_hw(_router, model_cstr, _hoosh_parse_model_params(model_cstr));
     if (route == 0) {
         hlog_warn("chat: no provider for requested model");
-        store64(out + 8, _resp_err("404", "Not Found", "no provider for model", "server_error"));
+        store64(out + 8, _resp_err("404", "Not Found", "no provider for model", "model_not_found"));
         return out;
     }
 
@@ -1965,7 +1764,7 @@ fn _chat_prep(req, is_stream) {
     if (dlp_level == CLASS_RESTRICTED) {
         hlog_warn("dlp: restricted content blocked");
         store64(out + 8, _resp_err("403", "Forbidden",
-            "request blocked: restricted content detected", "server_error"));
+            "request blocked: restricted content detected", "content_blocked"));
         return out;
     }
     if (dlp_level == CLASS_CONFIDENTIAL) {
@@ -1974,8 +1773,7 @@ fn _chat_prep(req, is_stream) {
             if (lroute == 0) {
                 hlog_warn("dlp: confidential content, no local provider");
                 store64(out + 8, _resp_err("403", "Forbidden",
-                    "request blocked: confidential content requires a local provider",
-                    "server_error"));
+                    "request blocked: confidential content requires a local provider", "content_blocked"));
                 return out;
             }
             hlog_info("dlp: confidential content routed to a local provider");
@@ -1999,11 +1797,13 @@ fn _chat_prep(req, is_stream) {
     var rl = route_rate_limiter(route);
     if (hoosh_ratelimit_check(rl) == 0) {
         event_rate_limited(provider_name(route_provider(route)));
-        store64(out + 8, _resp_err("429", "Too Many Requests", "provider rate limit exceeded", "server_error"));
+        store64(out + 8, _resp_retry_after(_resp_err("429", "Too Many Requests", "provider rate limit exceeded", 0),
+            hoosh_ratelimit_wait_s(rl)));
         return out;
     }
 
-    # Token budget: reserve before inference
+    # Token budget: reserve before inference. 3.0.0: from the pool that the request names, or from `default` when the
+    # config has one. Through 2.x every gateway had that one, and it never refilled.
     var pool_name = "default";
     var pool_str = bayan_json_get_by_cstr(pairs, "pool");
     if (pool_str != 0) {
@@ -2059,7 +1859,7 @@ fn _chat_prep(req, is_stream) {
     var tools_raw = load64(x + RX_TOOLS);
     var tools_len = load64(x + RX_TOOLS + 8);
     var has_tools = 0;
-    if (tools_raw != 0 && msg_raw != 0) { has_tools = 1; }         # a bare prompt forwards none
+    if (tools_raw != 0) { has_tools = 1; }
     var choice[16];
     if (has_tools == 1 && _json_span_at(body_ptr, body_len, req_at(x, RK_TOOL_CHOICE), &choice) == 1) {
         gen_set_tool_choice(gopts, load64(&choice), load64(&choice + 8));      # 2.13.2: read by nothing until then
@@ -2068,16 +1868,14 @@ fn _chat_prep(req, is_stream) {
     if (has_tools == 1) { has_tools = tools_kind(tools_raw, tools_len, gopts); }
     # 2.13.2: an image this model or its provider cannot be sent is the client's error, said before anything is
     # reserved.
-    if (msg_raw != 0) {
-        var blind = parts_refused(a, route, model_cstr, msg_raw, msg_raw_len);
-        if (blind != 0) {
-            store64(out + 8, _resp_err("400", "Bad Request", blind, "invalid_request_error"));
-            return out;
-        }
+    var blind = parts_refused(a, route, model_cstr, msg_raw, msg_raw_len);
+    if (blind != 0) {
+        store64(out + 8, _resp_err("400", "Bad Request", blind, 0));
+        return out;
     }
     var no_tools = openai_shape(route, model_cstr, gopts, has_tools);
     if (no_tools != 0) {
-        store64(out + 8, _resp_err("400", "Bad Request", no_tools, "invalid_request_error"));
+        store64(out + 8, _resp_err("400", "Bad Request", no_tools, 0));
         return out;
     }
     dropped_note(model_cstr, load64(x + RX_DROPPED));      # 2.15.5: what the client asked for and will not get
@@ -2085,67 +1883,51 @@ fn _chat_prep(req, is_stream) {
     var bpool = budget_get_pool(_budget, pool_name);
     var held = 0;
     if (bpool != 0) { held = pool_reserve(bpool, est_tokens); }
+    elif (pool_str == 0) { held = 1; }
     mutex_unlock(_chat_lock);
     # 2.5.8: an unknown pool is a 400, not a silent pass. Previously a request
     # naming a pool that does not exist got bpool == 0 and skipped budgeting
     # entirely — so `"pool": "typo"` was a way to bypass the token budget, and a
     # renamed pool silently stopped being enforced instead of failing loudly.
-    if (bpool == 0) {
+    if (bpool == 0 && pool_str != 0) {
         store64(out + 8, _resp_err("400", "Bad Request",
-            _pool_err(pool_name), "invalid_request_error"));
+            _pool_err(pool_name), "pool_not_found"));
         return out;
     }
     if (held == 0) {
-        store64(out + 8, _resp_err("429", "Too Many Requests", "token budget exceeded", "server_error"));
+        store64(out + 8, _resp_err("429", "Too Many Requests", "token budget exceeded", "budget_exceeded"));
         return out;
     }
 
     # Optional compression + compaction of the messages
-    if (msg_raw != 0) {
-        if (msg_raw_len > 0 && compression_is_enabled() == 1) {
-            var compressed = compress_ws_json_a(a, msg_raw, msg_raw_len);    # 2.11.2: in the arena
-            msg_raw = load64(compressed);
-            msg_raw_len = load64(compressed + 8);
-            var pruned = prune_tool_pairs_a(a, msg_raw, msg_raw_len);
-            msg_raw = load64(pruned);
-            msg_raw_len = load64(pruned + 8);
-        }
-        if (msg_raw_len > 0 && context_is_enabled() == 1) {
-            var cpt_x10 = chars_per_token_x10(route_provider(route));
-            # 2.5.7: the compaction budget now derives from the MODEL's context
-            # window x [context] compaction_threshold, which is what the knob is
-            # for. The old `est_tokens * 2` was a heuristic off the requested
-            # output size — unrelated to how much input the model can accept, so
-            # a large-context model was compacted as aggressively as a small one.
-            # Unknown models keep the old heuristic rather than an invented limit.
-            var mmeta = alloc_via(a, 40);
-            var token_limit = est_tokens * 2;
-            if (metadata_lookup(model_cstr, mmeta) == 1) {
-                var derived = context_token_limit(load64(mmeta));
-                if (derived > 0) { token_limit = derived; }
-            }
-            # 2.13.2: the images take their part of it, which the text cannot have; half is the text's whatever they
-            # are.
-            token_limit = token_limit - _least(pics * IMAGE_TOKENS, token_limit / 2);
-            var compacted = compact_messages_a(a, msg_raw, msg_raw_len, token_limit, cpt_x10);
-            msg_raw = load64(compacted);
-            msg_raw_len = load64(compacted + 8);
-        }
+    if (msg_raw_len > 0 && compression_is_enabled() == 1) {
+        var compressed = compress_ws_json_a(a, msg_raw, msg_raw_len);    # 2.11.2: in the arena
+        msg_raw = load64(compressed);
+        msg_raw_len = load64(compressed + 8);
+        var pruned = prune_tool_pairs_a(a, msg_raw, msg_raw_len);
+        msg_raw = load64(pruned);
+        msg_raw_len = load64(pruned + 8);
     }
-
-    var prompt_cstr = 0;              # none beside messages; without them _validate_chat has seen that there is one
-    if (msg_raw == 0) {
-        var prompt_val = bayan_json_get_by_cstr(pairs, "prompt");
-        if (prompt_val != 0) {
-            prompt_cstr = to_cstr_a(a, prompt_val);
-            # 2.12.4: an array or object goes out as its text, escaped: it is written between quotes, and its own closed
-            # them. With no quote or backslash in it (a list of numbers) the bytes are the ones 2.12.3 sent.
-            if (_req_is_nested(pairs, "prompt") == 1) {
-                var psb = sb_room_a(a, strlen(prompt_cstr) * 2 + 1);
-                _json_escape_into(psb, prompt_cstr, strlen(prompt_cstr));
-                prompt_cstr = sb_cstr(psb);
-            }
+    if (msg_raw_len > 0 && context_is_enabled() == 1) {
+        var cpt_x10 = chars_per_token_x10(route_provider(route));
+        # 2.5.7: the compaction budget now derives from the MODEL's context
+        # window x [context] compaction_threshold, which is what the knob is
+        # for. The old `est_tokens * 2` was a heuristic off the requested
+        # output size — unrelated to how much input the model can accept, so
+        # a large-context model was compacted as aggressively as a small one.
+        # Unknown models keep the old heuristic rather than an invented limit.
+        var mmeta = alloc_via(a, 40);
+        var token_limit = est_tokens * 2;
+        if (metadata_lookup(model_cstr, mmeta) == 1) {
+            var derived = context_token_limit(load64(mmeta));
+            if (derived > 0) { token_limit = derived; }
         }
+        # 2.13.2: the images take their part of it, which the text cannot have; half is the text's whatever they
+        # are.
+        token_limit = token_limit - _least(pics * IMAGE_TOKENS, token_limit / 2);
+        var compacted = compact_messages_a(a, msg_raw, msg_raw_len, token_limit, cpt_x10);
+        msg_raw = load64(compacted);
+        msg_raw_len = load64(compacted + 8);
     }
 
     store64(out, 1);
@@ -2157,7 +1939,6 @@ fn _chat_prep(req, is_stream) {
     store64(out + 48, tools_len);
     store64(out + 56, bpool);
     store64(out + 64, est_tokens);
-    store64(out + 72, prompt_cstr);
     return out;
 }
 
@@ -2204,10 +1985,9 @@ fn _chat_forward(prep) {
     var msg_raw_len = load64(prep + 32);
     var tools_raw = load64(prep + 40);
     var tools_len = load64(prep + 48);
-    var prompt_cstr = load64(prep + 72);
     forward_waste_none();
     return retry_forward(
-      _retry_cfg, route, model_cstr, prompt_cstr, msg_raw, msg_raw_len,
+      _retry_cfg, route, model_cstr, msg_raw, msg_raw_len,
       tools_raw, tools_len, load64(prep + 104));
 }
 
@@ -2246,7 +2026,7 @@ fn _chat_assemble(prep, result) {
         # 2.13.2: the provider did not fail, and nobody reads this answer.
         if (client_gone() == 1) {
             hlog_info("chat: the client left before the provider answered");
-            return _resp_err("499", "Client Closed Request", "the client left before the answer", "server_error");
+            return _resp_err("499", "Client Closed Request", "the client left before the answer", 0);
         }
         # 2.6.5: "unreachable" was wrong for the common case. A 400 or a 404 means the provider was
         # reached and REFUSED — a different problem with a different fix, and telling an operator their
@@ -2261,10 +2041,7 @@ fn _chat_assemble(prep, result) {
               provider_name(route_provider(route)), model_cstr);
         }
         event_inference_failed(provider_name(route_provider(route)), model_cstr, "backend unreachable");
-        if (provider_last_error_status() > 0) {
-            return _resp_err("502", "Bad Gateway", provider_err_client_msg(), "upstream_error");
-        }
-        return _resp_err("502", "Bad Gateway", "provider backend unreachable", "server_error");
+        return provider_err_resp();
     }
 
     var resp_text = load64(result);
@@ -2364,14 +2141,6 @@ fn handle_chat(cfd, body_ptr, body_len) {
         var tools_len = load64(prep + 48);
         var bpool = load64(prep + 56);
         var est_tokens = load64(prep + 64);
-        if (msg_raw == 0) {
-            if (bpool != 0) {
-                mutex_lock(_chat_lock);
-                pool_commit(bpool, est_tokens, 0);
-                mutex_unlock(_chat_lock);
-            }
-            return http_bad_request(cfd, "streaming requires messages array");
-        }
         # 2.8.0: the stream meters itself (_stream_meter) — from the provider's own counts when it reported them,
         # an estimate otherwise — because the usage chunk a client asked for must carry the cost before
         # [DONE] goes out.
