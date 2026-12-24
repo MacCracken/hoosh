@@ -2,8 +2,8 @@
 #
 # A screenshot is megabytes of base64 in the middle of a chat request. hoosh reads a request many times before it
 # sends it: the checks, the DLP scan, the token estimate, compaction, the cache key, and the provider's own shape. Each
-# walks the whole body, most of them under _chat_lock, and the estimate would count an image as a million tokens of
-# text and have compaction drop the conversation around it.
+# walks the whole body, and the estimate would count an image as a million tokens of text and have compaction drop the
+# conversation around it.
 #
 # So the first thing done with a body is to take each image's base64 out of it, and leave a short marker in its place:
 #
@@ -304,7 +304,7 @@ fn parts_refused(a, route, model, raw, len) {
 
 fn _parts_refusal(a, model, why) {
     var sb = sb_room_a(a, strlen(model) + strlen(why) + 8);
-    str_builder_add_cstr(sb, _json_text(model));        # decoded: the writers escape
+    str_builder_add_cstr(sb, _json_quoted_a(a, model));        # decoded: the writers escape
     str_builder_add_cstr(sb, why);
     return sb_cstr(sb);
 }

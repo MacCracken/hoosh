@@ -1,26 +1,11 @@
 # auth.cyr — bearer token authentication middleware
-# Uses constant-time comparison from the ct stdlib module (ct_eq_bytes_lens)
+# Uses constant-time comparison from the ct stdlib module (ct_eq_bytes_lens), and http_server.cyr's _hdr_ci_eq.
 
-# ASCII case-insensitive compare of n bytes. Local copy: http_server.cyr's
-# _hdr_ci_eq is identical but is included AFTER this file, and Cyrius resolves
-# forward references single-pass.
-fn _auth_ci_eq(a, b, n) {
-    var i = 0;
-    while (i < n) {
-        var ca = load8(a + i) & 0xFF;
-        var cb = load8(b + i) & 0xFF;
-        if (ca >= 65 && ca <= 90) { ca = ca + 32; }
-        if (cb >= 65 && cb <= 90) { cb = cb + 32; }
-        if (ca != cb) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-# Which configured token authenticated the current request, as a 1-based index
-# (0 = none / auth disabled). Thread-local slot 4, following trace (1), the
-# request buffer (2) and provider_err (3) — a request is handled start to
-# finish on one worker, so this is per-request state.
+# Who the thread works for: the identity of the token that authenticated the
+# request (auth_token_identity; 0 = none / auth disabled). Thread-local slot 4,
+# following trace (1), the request buffer (2) and provider_err (3). auth_check
+# sets it for a request, which is handled start to finish on one worker, and
+# job_begin (wq.cyr) for every other job, so that none has the last one's.
 #
 # 2.6.9: the response cache keyed on model + body only, with no caller
 # identity, so two consumers sharing a gateway and sending the same prompt
@@ -30,13 +15,30 @@ var AUTH_IDENT_SLOT = 4;
 
 fn auth_identity() { return thread_local_get(AUTH_IDENT_SLOT); }
 
+# The number that stands for the holder of `tok` wherever hoosh keeps callers apart (the response cache, the semantic
+# index, batches): the first 8 bytes of the token's sha256, and never 0, which is nobody. 2.15.5: it was the token's
+# place in the list, so a reload that dropped or moved a token gave its number, and the answers kept under it, to the
+# holder of another.
+fn auth_token_identity(tok) {
+    var digest[32];
+    sha256(tok, strlen(tok), &digest);
+    var id = load64(&digest);
+    if (id == 0) { return 1; }
+    return id;
+}
+
 # The list auth_check takes, of the `n` tokens at `toks`, whole when it is returned: an empty one lets every request in,
-# so requests must never see one that is still being filled (2.15.3, config.cyr).
+# so requests must never see one that is still being filled (2.15.3, config.cyr). Each entry is [token, identity]
+# (2.15.5), so that a request costs no hash. 0 when there is no memory for it.
 fn auth_tokens_new(toks, n) {
     var v = vec_new();
     var i = 0;
     while (i < n) {
-        vec_push(v, load64(toks + i * 8));
+        var e = alloc(16);
+        if (e == 0) { return 0; }
+        store64(e, load64(toks + i * 8));
+        store64(e + 8, auth_token_identity(load64(e)));
+        vec_push(v, e);
         i = i + 1;
     }
     return v;
@@ -74,12 +76,12 @@ fn auth_check(req_buf, req_len, tokens) {
         var at_line_start = 0;
         if (i == 0) { at_line_start = 1; }
         if (i > 0) { if (load8(req_buf + i - 1) == 10) { at_line_start = 1; } }
-        if (at_line_start == 1 && _auth_ci_eq(req_buf + i, "Authorization:", 14) == 1) {
+        if (at_line_start == 1 && _hdr_ci_eq(req_buf + i, "Authorization:", 14) == 1) {
             var j = i + 14;
             while (j < hdr_end && load8(req_buf + j) == 32) { j = j + 1; }
             # Scheme name is case-insensitive too (RFC 9110 §11.1).
             if (j + 7 <= hdr_end) {
-                if (_auth_ci_eq(req_buf + j, "Bearer ", 7) == 1) {
+                if (_hdr_ci_eq(req_buf + j, "Bearer ", 7) == 1) {
                     j = j + 7;
                     var tok_start = j;
                     while (j < hdr_end && load8(req_buf + j) != 13 && load8(req_buf + j) != 10) {
@@ -89,9 +91,10 @@ fn auth_check(req_buf, req_len, tokens) {
                     # Check against configured tokens (constant-time)
                     var ti = 0;
                     while (ti < vec_len(tokens)) {
-                        var expected = vec_get(tokens, ti);
+                        var entry = vec_get(tokens, ti);
+                        var expected = load64(entry);
                         if (ct_eq_bytes_lens(req_buf + tok_start, tok_len, expected, strlen(expected)) == 1) {
-                            thread_local_set(AUTH_IDENT_SLOT, ti + 1);
+                            thread_local_set(AUTH_IDENT_SLOT, load64(entry + 8));
                             return 1;
                         }
                         ti = ti + 1;

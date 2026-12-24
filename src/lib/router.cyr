@@ -32,6 +32,49 @@ const ROUTER_STACK_CANDIDATES = 64;
 # as an embedding's always was: read and then written, two requests at once were given the same turn.
 fn _router_turn(rt) { return atomic_fetch_add(rt + ROUTER_RR_IDX, 1); }
 
+# A reload makes each route anew, and its limit is not to begin anew with it: whoever may reload could go past it. A
+# route of `rt` that is the same in all that tells one from another, its limit too, hands its own on to `route`
+# (2.15.5), unless one of the routes made before, made[0..n), has it.
+fn router_limit_kept(rt, route, made, n) {
+    var own = route_rate_limiter(route);
+    if (rt == 0 || own == 0) { return 0; }
+    var routes = load64(rt + ROUTER_ROUTES);
+    var i = 0;
+    while (i < load64(rt + ROUTER_COUNT)) {
+        var was = load64(routes + i * 8);
+        i = i + 1;
+        var rl = route_rate_limiter(was);
+        if (rl == 0 || route_provider(was) != route_provider(route)) { continue; }
+        if (rl_rpm(rl) != rl_rpm(own) || streq(route_base_url(was), route_base_url(route)) == 0) { continue; }
+        if (_same_text(route_api_key(was), route_api_key(route)) == 0) { continue; }
+        if (route_priority(was) != route_priority(route) || _same_models(was, route) == 0) { continue; }
+        var j = 0;
+        while (j < n && route_rate_limiter(load64(made + j * 8)) != rl) { j = j + 1; }
+        if (j < n) { continue; }
+        store64(route + ROUTE_RATE_LIMIT, rl);
+        return 1;
+    }
+    return 0;
+}
+
+# Two blocks for one server and one key may differ in this alone, and each has a limit of its own.
+fn _same_models(x, y) {
+    var n = load64(x + ROUTE_PATTERNS_N);
+    if (n != load64(y + ROUTE_PATTERNS_N)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var p = load64(load64(x + ROUTE_PATTERNS) + i * 8);
+        if (streq(p, load64(load64(y + ROUTE_PATTERNS) + i * 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _same_text(x, y) {
+    if (x == 0 || y == 0) { return x == y; }
+    return streq(x, y);
+}
+
 fn router_new(routes, count, strategy) {
     if (_lat_lock == 0) { _lat_lock = mutex_new(); }
     var rt = alloc(ROUTER_SIZE);
@@ -150,18 +193,14 @@ fn router_select(rt, model) {
         while (k < cn) {
             var c = load64(cand + k * 8);
             var url = route_base_url(c);
-            # map_get returns 0 for an UNTRIED backend — treat that as 0 latency so
-            # it gets explored (and then records a real latency), instead of MAX
-            # which would avoid it forever. Once all are tried, the lowest real
-            # EMA wins. (A genuine sub-1ms forward reading as "untried" is benign.)
-            # map_get returns 0 for a MISSING key, which is indistinguishable
-            # from a real 0 ms measurement — and since every failure path
-            # returns before router_report_latency, a route that never succeeds
-            # stays "unmeasured" and therefore wins every selection forever
-            # (an expired API key became a permanent outage for that model
-            # while a healthy sibling idled). Treat unmeasured as "explore
-            # once" by giving it a finite optimistic value rather than 0, so a
-            # route that has actually measured fast can still beat it.
+            # map_get returns 0 for a MISSING key, an untried backend, which is
+            # indistinguishable from a real 0 ms measurement. It is taken as
+            # LAT_UNMEASURED_MS: not as the highest latency, which would avoid it
+            # forever, nor as 0 — since every failure path returns before
+            # router_report_latency, a route that never succeeds stays
+            # "unmeasured", and at 0 it won every selection forever (an expired
+            # API key became a permanent outage for that model while a healthy
+            # sibling idled). A route that has measured faster still beats it.
             var lat = map_get(lat_map, url);
             if (lat == 0) { lat = LAT_UNMEASURED_MS; }
             if (lat < best_lat) { best = c; best_lat = lat; }
@@ -245,9 +284,9 @@ fn _router_select_remote(rt, model) {
     return load64(cand);
 }
 
-# Select among local providers only — used for DLP-confidential content that
-# must not leave the machine. Same strategy/priority order as router_select,
-# but candidates are filtered to local backends. Returns 0 if none serve model.
+# Select among the routes that keep what they are sent (route_keeps_local) — used for
+# DLP-confidential content, which must not leave the machine or the operator's network.
+# Same strategy/priority order as router_select. Returns 0 if none of them serves model.
 fn router_select_local(rt, model) {
     var routes = load64(rt + ROUTER_TEXT);
     var count = load64(rt + ROUTER_TEXT_N);
@@ -259,7 +298,7 @@ fn router_select_local(rt, model) {
     var i = 0;
     while (i < count) {
         var r = load64(routes + i * 8);
-        if (route_enabled(r) == 1 && provider_is_local(route_provider(r)) == 1) {
+        if (route_enabled(r) == 1 && route_keeps_local(r) == 1) {
             if (route_matches_model(r, model) == 1) {
                 store64(cand + cn * 8, r);
                 cn = cn + 1;

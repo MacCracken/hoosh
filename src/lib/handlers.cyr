@@ -3,9 +3,6 @@
 #           metrics.cyr, auth.cyr, http_server.cyr, http_client.cyr,
 #           provider.cyr, hardware.cyr
 
-# Globals shared with main
-var _audit_entries = 1;
-
 # GET /v1/health. The verdict and the body are health.cyr's (2.9.21: health_verdict, health_body), so the tests run
 # them; this answers 200 or 503 by the verdict. One load of _router for both: a reload swaps it, and through 2.9.20
 # the routes and the count came from separate loads, so a reload between them could pair one router's count with
@@ -48,12 +45,12 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     span_begin(&sp);
     var a = req_arena();
     var mfb[16];
-    var mf = _json_obj_str_field_in(body_ptr, body_len, "model", 5, &mfb);
-    if (mf == 0 || load64(mf + 8) == 0) { return http_bad_request(cfd, "model field is required"); }
-    var model = alloc_via(a, load64(mf + 8) + 1);
-    if (model == 0) { return http_error(cfd, "503", "Service Unavailable", "request memory unavailable"); }
-    memcpy(model, load64(mf), load64(mf + 8));
-    store8(model + load64(mf + 8), 0);
+    # 2.15.5: the request's own "model". It was the first "model" anywhere, a text or another object's too: OpenAI's
+    # client writes the input first, and to ask for the word "model" was refused.
+    if (_oc_own_str(body_ptr, body_len, _json_body_at(body_ptr, body_len), "model", 5, &mfb) == 0
+      || load64(&mfb + 8) == 0) { return http_bad_request(cfd, "model field is required"); }
+    if (model_name_ok(load64(&mfb), load64(&mfb + 8)) == 0) { return http_bad_request(cfd, "invalid model name"); }
+    var model = model_name_a(a, load64(&mfb), load64(&mfb + 8));
     var inb[16];
     var input = &inb;
     if (_json_raw_value(body_ptr, body_len, "input", 5, input) == 0) {
@@ -63,7 +60,7 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     if (route == 0) {
         var nsb = sb_room_a(a, 64 + strlen(model));
         str_builder_add_cstr(nsb, "No provider configured for model '");
-        str_builder_add_cstr(nsb, _json_text(model));      # 2.10.2: text: http_error escapes, once
+        str_builder_add_cstr(nsb, _json_quoted_a(a, model));      # 2.10.2: text: http_error escapes, once
         str_builder_add_cstr(nsb, "'");
         return http_error(cfd, "404", "Not Found", sb_cstr(nsb));
     }
@@ -74,7 +71,7 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         hlog_warn("dlp: restricted content blocked (embeddings)");
         return http_error(cfd, "403", "Forbidden", "request blocked: restricted content detected");
     }
-    if (lvl == CLASS_CONFIDENTIAL && provider_is_local(route_provider(route)) == 0) {
+    if (lvl == CLASS_CONFIDENTIAL && route_keeps_local(route) == 0) {
         var lr = router_select_local(_router, model);
         if (lr == 0) {
             return http_error(cfd, "403", "Forbidden",
@@ -103,8 +100,8 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     if (route_is_remote(route) == 1) {
         # 2.9.3: in this thread's scratch arena (provider.cyr _remote_arena). rb is written to the client
         # before this handler returns, and the arena is only reset by the thread's next remote call.
-        var sresp = sandhi_http_post_opts_a(_remote_arena(), _provider_url(base, "/v1/embeddings"),
-          _provider_headers(route), body_ptr, body_len, _remote_http_opts_for(route));
+        var sresp = _remote_post(route, _provider_url(base, "/v1/embeddings"), _provider_headers(route), body_ptr,
+          body_len);
         if (sresp != 0 && sandhi_http_err_kind(sresp) == SANDHI_OK) {
             st = sandhi_http_status(sresp);
             rb = sandhi_http_body(sresp);
@@ -115,7 +112,7 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         if (prov == PROV_OLLAMA) {
             var osb = sb_room_a(a, load64(input + 8) + strlen(model) * 2 + 64);
             str_builder_add_cstr(osb, "{\"model\":\"");
-            _json_escape_into(osb, model, strlen(model));
+            str_builder_add_cstr(osb, model);      # JSON text already (model_name_a)
             str_builder_add_cstr(osb, "\",\"input\":");
             _sb_add_span(osb, load64(input), load64(input + 8));
             str_builder_add_cstr(osb, "}");
@@ -131,12 +128,24 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         }
     }
     var good = st >= 200 && st < 300 && rb != 0;
-    if (good == 0 && st != 0 && rb != 0) { _provider_err_capture(st, rb, rl); }
+    if (good == 0 && st != 0 && rb != 0) { _provider_err_capture(route, st, rb, rl); }
     forward_span_end(&fsp, route, model, good, 0);
-    request_span_end(&sp, "embeddings", route, model, 0, 0 - 1, FIN_NONE, good, _unanswered_why());
+    # 2.15.5: what the provider says it read, for /metrics, /v1/costs and the span; nothing when it does not say. No
+    # token pool is charged for it.
+    var ollama = prov == PROV_OLLAMA && route_is_remote(route) == 0;
+    var ptok = 0 - 1;
+    if (good == 1) { ptok = embed_tokens(rb, rl, ollama); }
+    request_span_end(&sp, "embeddings", route, model, 0, ptok, FIN_NONE, good, _unanswered_why());
     if (good == 1) {
-        metrics_record(0, 0);
-        if (prov == PROV_OLLAMA && route_is_remote(route) == 0) {
+        if (ptok >= 0) {
+            metrics_record(ptok, 0);
+            mutex_lock(_chat_lock);
+            cost_record_embed(prov, base, ptok, model);
+            mutex_unlock(_chat_lock);
+        } else {
+            metrics_record(0, 0);
+        }
+        if (ollama == 1) {
             var norm = _ollama_embed_to_openai(model, rb, rl);
             if (norm == 0) {
                 return http_error(cfd, "502", "Bad Gateway", "embeddings backend returned no embeddings");
@@ -161,17 +170,15 @@ fn handle_audio_speech(cfd, body_ptr, body_len) {
     if (body_len == 0) { return http_bad_request(cfd, "empty body"); }
     var a = req_arena();
     var mfb[16];
-    var mf = _json_obj_str_field_in(body_ptr, body_len, "model", 5, &mfb);
-    if (mf == 0 || load64(mf + 8) == 0) { return http_bad_request(cfd, "model field is required"); }
-    var model = alloc_via(a, load64(mf + 8) + 1);
-    if (model == 0) { return http_error(cfd, "503", "Service Unavailable", "request memory unavailable"); }
-    memcpy(model, load64(mf), load64(mf + 8));
-    store8(model + load64(mf + 8), 0);
+    if (_oc_own_str(body_ptr, body_len, _json_body_at(body_ptr, body_len), "model", 5, &mfb) == 0
+      || load64(&mfb + 8) == 0) { return http_bad_request(cfd, "model field is required"); }
+    if (model_name_ok(load64(&mfb), load64(&mfb + 8)) == 0) { return http_bad_request(cfd, "invalid model name"); }
+    var model = model_name_a(a, load64(&mfb), load64(&mfb + 8));
     var route = router_select_speech(_router, model);
     if (route == 0) {
         var nsb = sb_room_a(a, 96 + strlen(model));
         str_builder_add_cstr(nsb, "No speech provider configured for model '");
-        str_builder_add_cstr(nsb, _json_text(model));      # text: http_error escapes, once
+        str_builder_add_cstr(nsb, _json_quoted_a(a, model));      # text: http_error escapes, once
         str_builder_add_cstr(nsb, "'");
         return http_error(cfd, "404", "Not Found", sb_cstr(nsb));
     }
@@ -253,7 +260,7 @@ fn handle_models_refresh(cfd) {
         var busy = "{\"status\":\"running\",\"message\":\"a catalog refresh is already running\"}";
         return http_respond(cfd, "202", "Accepted", busy, strlen(busy));
     }
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 1024);
     str_builder_add_cstr(sb, "{\"status\":\"refreshed\",\"models\":");
     str_builder_add_int(sb, n);
     str_builder_add_cstr(sb, ",\"routes\":[");
@@ -274,7 +281,7 @@ fn handle_models_refresh(cfd) {
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]}");
-    return http_json_ok(cfd, str_builder_build(sb));
+    return http_json_sb(cfd, sb);
 }
 
 # GET /api/tags — native Ollama-compatible model listing.
@@ -299,9 +306,9 @@ fn handle_ollama_tags(cfd) {
                 if (strlen(pat) > 0) {
                     if (first == 0) { str_builder_add_cstr(sb, ","); }
                     str_builder_add_cstr(sb, "{\"name\":\"");
-                    str_builder_add_cstr(sb, pat);
+                    sb_add_json_escaped(sb, pat);
                     str_builder_add_cstr(sb, "\",\"model\":\"");
-                    str_builder_add_cstr(sb, pat);
+                    sb_add_json_escaped(sb, pat);
                     str_builder_add_cstr(sb,
                       "\",\"modified_at\":\"\",\"size\":0,\"digest\":\"\",");
                     str_builder_add_cstr(sb, "\"details\":{\"family\":\"");
@@ -353,7 +360,8 @@ fn handle_model_pull(cfd, body_ptr, body_len) {
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr_a(req_arena(), model);
+    if (_req_is_nested(pairs, "model") == 1) { return http_bad_request(cfd, "model must be a string"); }
+    var model_cstr = model_name_a(req_arena(), str_data(model), str_len(model));
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
@@ -372,7 +380,8 @@ fn handle_model_delete(cfd, body_ptr, body_len) {
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr_a(req_arena(), model);
+    if (_req_is_nested(pairs, "model") == 1) { return http_bad_request(cfd, "model must be a string"); }
+    var model_cstr = model_name_a(req_arena(), str_data(model), str_len(model));
     if (strlen(model_cstr) == 0) { return http_bad_request(cfd, "empty model"); }
     var route = router_find_provider(_router, PROV_OLLAMA);
     if (route == 0) {
@@ -434,9 +443,13 @@ fn handle_synapse_sync(cfd) {
 
 # ── Cache warming ──
 # Pre-populate the response cache at startup with operator-configured prompts so
-# common requests are instant before traffic arrives. The single-threaded
-# runtime has no background task, so this runs synchronously at startup. Each
+# common requests are instant before traffic arrives. It runs on the main thread,
+# before the listener's first accept: until it is done nobody is answered. Each
 # entry is a 16-byte (model_cstr, prompt_cstr).
+#
+# Only for a gateway without [[auth]] tokens (2.15.5). Each caller has cached
+# answers of their own (_cache_key_a), and what is warmed belongs to nobody: with
+# tokens no request ever found it, and the provider was paid at each start.
 
 fn warming_add(model, prompt) {
     if (_warming == 0) { _warming = vec_new(); }
@@ -448,25 +461,35 @@ fn warming_add(model, prompt) {
 }
 
 # Warm the cache from configured prompts. Returns the count warmed. Skips when
-# the cache is disabled, the model has no route, or the key is already cached.
+# the cache is disabled, there are tokens, the model has no route, or the key is
+# already cached.
 fn warming_run() {
     if (_warming == 0) { return 0; }
     if (_cache == 0) { return 0; }
     if (load64(_cache + CACHE_ENABLED) == 0) { return 0; }
     var n = vec_len(_warming);
     if (n == 0) { return 0; }
+    if (vec_len(_auth_tokens) > 0) {
+        hlog_warn("cache warming: skipped, since with [[auth]] tokens no caller is answered from what it would cache");
+        return 0;
+    }
     var warmed = 0;
     var i = 0;
     while (i < n) {
         var e = vec_get(_warming, i);
         var model = load64(e);
-        var prompt = load64(e + 8);
+        # 2.15.5: as JSON has it, for a quote in it ended it there, and with its line ends.
+        var esb = str_builder_new();
+        _json_escape_into(esb, load64(e + 8), strlen(load64(e + 8)));
+        var prompt = to_cstr(str_builder_build(esb));
         var route = router_select(_router, model);
         if (route != 0) {
             var body = _warming_body(model, prompt);
             var key = _cache_key(model, to_cstr(body), str_len(body));
             if (cache_get(_cache, key) == 0) {
+                forward_waste_none();
                 var result = retry_forward(_retry_cfg, route, model, prompt, 0, 0, 0, 0, 0);
+                cost_record_waste(route);
                 if (result != 0) {
                     # 2.5.12: price the warmed entry too, so a hit on it is
                     # indistinguishable from a hit on a normally-served one.
@@ -474,7 +497,8 @@ fn warming_run() {
                     var wptok = load64(result + 16);
                     var wctok = load64(result + 24);
                     var env = _chat_completion_body(model, load64(result), load64(result + 8), wptok, wctok, 0,
-                      estimate_cost_micro(model, wprov, wptok, wctok), provider_name(wprov), load64(result + 40));
+                      cost_record(wprov, route_base_url(route), wptok, wctok, model),
+                      provider_name(wprov), load64(result + 40));
                     cache_insert(_cache, key, to_cstr(env));
                     warmed = warmed + 1;
                 }
@@ -599,7 +623,7 @@ fn handle_costs(cfd) {
         str_builder_add_cstr(sb, "{\"provider\":\"");
         str_builder_add_cstr(sb, provider_name(prov));
         str_builder_add_cstr(sb, "\",\"base_url\":\"");
-        str_builder_add_cstr(sb, load64(rec + 8));
+        sb_add_json_escaped(sb, load64(rec + 8));
         str_builder_add_cstr(sb, "\",\"is_local\":");
         if (provider_is_local(prov) == 1) {
             str_builder_add_cstr(sb, "true");
@@ -635,20 +659,28 @@ fn handle_cost_estimate(cfd, body_ptr, body_len) {
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var model = bayan_json_get_by_cstr(pairs, "model");
     if (model == 0) { return http_bad_request(cfd, "missing model"); }
-    var model_cstr = to_cstr_a(req_arena(), model);
+    if (_req_is_nested(pairs, "model") == 1) { return http_bad_request(cfd, "model must be a string"); }
+    var model_cstr = model_name_a(req_arena(), str_data(model), str_len(model));
     var in_tok = 0;
     var it = bayan_json_get_by_cstr(pairs, "input_tokens");
-    if (it != 0) { in_tok = str_to_int(it); }
+    if (it != 0) { in_tok = req_whole(it); }        # 2.15.5: 100.0 was 1000
     var out_tok = 0;
     var ot = bayan_json_get_by_cstr(pairs, "output_tokens");
-    if (ot != 0) { out_tok = str_to_int(ot); }
+    if (ot != 0) { out_tok = req_whole(ot); }
     # 2.13.3: a count below 0 was answered with a cost below 0, "-24.-9-9-9000" in USD.
     if (in_tok < 0 || out_tok < 0) { return http_bad_request(cfd, "input_tokens and output_tokens cannot be below 0"); }
-    # Provider of the route that serves this model (drives fallback pricing).
+    if (in_tok > TOKENS_MOST || out_tok > TOKENS_MOST) {
+        return http_bad_request(cfd, "input_tokens and output_tokens cannot be above 1000000000000");
+    }
+    # The route that serves this model: its own price, and its provider's fallback.
     var prov = PROV_OPENAI;
+    var base = 0;
     var route = router_select(_router, model_cstr);
-    if (route != 0) { prov = route_provider(route); }
-    var micro = estimate_cost_micro(model_cstr, prov, in_tok, out_tok);
+    if (route != 0) {
+        prov = route_provider(route);
+        base = route_base_url(route);
+    }
+    var micro = estimate_cost_on(model_cstr, prov, base, in_tok, 0, 0, 0, out_tok);
     var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, "{\"model\":\"");
     str_builder_add_cstr(sb, model_cstr);
@@ -773,9 +805,9 @@ fn handle_tokens_check(cfd, body_ptr, body_len) {
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
     var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr_a(req_arena(), pool_name);
+    var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
     var tokens = 0;
-    if (tokens_str != 0) { tokens = str_to_int(tokens_str); }
+    if (tokens_str != 0) { tokens = req_whole(tokens_str); }
     # _chat_lock guards the shared budget — concurrent with chat reserve/commit
     # and other token handlers on the pool workers (v2.4.0).
     mutex_lock(_chat_lock);
@@ -804,9 +836,9 @@ fn handle_tokens_reserve(cfd, body_ptr, body_len) {
     var pool_name = bayan_json_get_by_cstr(pairs, "pool");
     var tokens_str = bayan_json_get_by_cstr(pairs, "tokens");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr_a(req_arena(), pool_name);
+    var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
     var tokens = 0;
-    if (tokens_str != 0) { tokens = str_to_int(tokens_str); }
+    if (tokens_str != 0) { tokens = req_whole(tokens_str); }
     mutex_lock(_chat_lock);
     var reserved = budget_reserve(_budget, pname, tokens);
     var p = budget_get_pool(_budget, pname);
@@ -833,11 +865,11 @@ fn handle_tokens_report(cfd, body_ptr, body_len) {
     var reserved_str = bayan_json_get_by_cstr(pairs, "reserved");
     var actual_str = bayan_json_get_by_cstr(pairs, "actual");
     if (pool_name == 0) { return http_bad_request(cfd, "missing 'pool'"); }
-    var pname = to_cstr_a(req_arena(), pool_name);
+    var pname = _json_text_a(req_arena(), str_data(pool_name), str_len(pool_name));
     var reserved = 0;
     var actual = 0;
-    if (reserved_str != 0) { reserved = str_to_int(reserved_str); }
-    if (actual_str != 0) { actual = str_to_int(actual_str); }
+    if (reserved_str != 0) { reserved = req_whole(reserved_str); }
+    if (actual_str != 0) { actual = req_whole(actual_str); }
     mutex_lock(_chat_lock);
     var p = budget_get_pool(_budget, pname);
     var used = 0;
@@ -886,7 +918,7 @@ fn handle_heartbeat(cfd) {
             str_builder_add_cstr(sb, "{\"id\":\"");
             str_builder_add_cstr(sb, provider_name(route_provider(r)));
             str_builder_add_cstr(sb, ":");
-            str_builder_add_cstr(sb, route_base_url(r));
+            sb_add_json_escaped(sb, route_base_url(r));
             str_builder_add_cstr(sb, "\",\"status\":\"online\"}");
             first = 0;
         }
@@ -921,7 +953,19 @@ fn _hw_out_of_range(cfd, field, cap) {
     return http_bad_request(cfd, sb_cstr(sb));
 }
 
-# POST /v1/hardware/placement
+var HW_QUANT_NAMES = "invalid quantization (fp32/fp16/bf16/int8/int4)";
+
+# The "quantization" a client asks for: `missing` when it says none, -1 when there is no such one. fp32 is
+# ai-hwaccel's QUANT_NONE, which is 0 and not "none given": through 2.15.4 simulate and placement planned
+# FP16 for it, and took a name they did not know (2.15.5).
+fn _hw_quant_asked(pairs, missing) {
+    var asked = bayan_json_get_by_cstr(pairs, "quantization");
+    if (asked == 0) { return missing; }
+    var name = to_cstr_a(req_arena(), asked);
+    if (strlen(name) == 0 || streq(name, "null") == 1) { return missing; }
+    return quant_from_str(name);
+}
+
 # POST /v1/hardware/simulate (2.5.9)
 # {model_params, quantization?, remove_count?, add_devices:[{memory_bytes}]}
 # rust-old handlers.rs:1099-1183. Validation mirrors it: model_params must be
@@ -940,10 +984,8 @@ fn handle_hw_simulate(cfd, body_ptr, body_len) {
         return http_bad_request(cfd, "model_params must be greater than 0");
     }
 
-    var quant = 0;
-    var q_str = bayan_json_get_by_cstr(pairs, "quantization");
-    if (q_str != 0) { quant = quant_from_str(to_cstr_a(req_arena(), q_str)); }
-    if (quant == 0) { quant = hw_suggest_quant(mp); }
+    var quant = _hw_quant_asked(pairs, hw_suggest_quant(mp));
+    if (quant < 0) { return http_bad_request(cfd, HW_QUANT_NAMES); }
 
     var rm = 0;
     var rm_str = bayan_json_get_by_cstr(pairs, "remove_count");
@@ -957,6 +999,7 @@ fn handle_hw_simulate(cfd, body_ptr, body_len) {
     if (nd == 0 - 1) { return http_bad_request(cfd, "device memory_bytes must be a positive whole number"); }
     if (nd == 0 - 3) { return http_bad_request(cfd, "device memory_bytes must be greater than 0"); }
     if (nd == 0 - 4) { return http_bad_request(cfd, "add_devices limited to 64 entries"); }
+    if (nd == 0 - 5) { return http_bad_request(cfd, "add_devices must be a list of {\"memory_bytes\": n}"); }
 
     var sb = sb_room_a(req_arena(), 1024);
     hw_simulate_json(sb, mp, quant, rm, add_mem);
@@ -1015,15 +1058,8 @@ fn handle_hw_placement(cfd, body_ptr, body_len) {
         }
     }
     if (model_params == 0) { model_params = 7000000000; }
-    var quant = 0;
-    var q_str = bayan_json_get_by_cstr(pairs, "quantization");
-    if (q_str != 0) {
-        var qs = to_cstr_a(req_arena(), q_str);
-        if (streq(qs, "fp16") == 1) { quant = QUANT_FP16; }
-        if (streq(qs, "bf16") == 1) { quant = QUANT_BF16; }
-        if (streq(qs, "int8") == 1) { quant = QUANT_INT8; }
-        if (streq(qs, "int4") == 1) { quant = QUANT_INT4; }
-    }
+    var quant = _hw_quant_asked(pairs, hw_suggest_quant(model_params));
+    if (quant < 0) { return http_bad_request(cfd, HW_QUANT_NAMES); }
     var sb = sb_room_a(req_arena(), 2048);
     hw_placement_json(sb, model_params, quant);
     return http_json_sb(cfd, sb);
@@ -1148,19 +1184,15 @@ fn _hw_model_info(sb, m, quant, total) {
 # pick for a 7B model, as rust-old did. GET keeps the fixed size table above.
 fn handle_hw_models_post(cfd, body_ptr, body_len) {
     var name = 0;
-    var quant = 0 - 1;   # unset; QUANT_NONE (fp32) is 0
+    var quant = hw_suggest_quant(7000000000);
     if (body_len > 0) {
         var pairs = req_json(body_ptr, body_len);
         if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
         var mn = bayan_json_get_by_cstr(pairs, "model");
         if (mn != 0 && str_len(mn) > 0) { name = to_cstr_a(req_arena(), mn); }
-        var q_str = bayan_json_get_by_cstr(pairs, "quantization");
-        if (q_str != 0) {
-            quant = quant_from_str(to_cstr_a(req_arena(), q_str));
-            if (quant < 0) { return http_bad_request(cfd, "invalid quantization (fp32/fp16/bf16/int8/int4)"); }
-        }
+        quant = _hw_quant_asked(pairs, quant);
+        if (quant < 0) { return http_bad_request(cfd, HW_QUANT_NAMES); }
     }
-    if (quant < 0) { quant = hw_suggest_quant(7000000000); }
     var total = hw_accel_memory();
     var models = hw_catalogue();
     var sb = sb_room_a(req_arena(), 4096);
@@ -1207,12 +1239,8 @@ fn handle_hw_cost(cfd, body_ptr, body_len) {
     if (pairs == 0) { return http_bad_request(cfd, "invalid JSON"); }
     var mn = bayan_json_get_by_cstr(pairs, "model");
     if (mn == 0) { return http_bad_request(cfd, "missing 'model' (e.g. \"70b\")"); }
-    var quant = QUANT_INT8;
-    var q_str = bayan_json_get_by_cstr(pairs, "quantization");
-    if (q_str != 0) {
-        quant = quant_from_str(to_cstr_a(req_arena(), q_str));
-        if (quant < 0) { return http_bad_request(cfd, "invalid quantization (fp32/fp16/bf16/int8/int4)"); }
-    }
+    var quant = _hw_quant_asked(pairs, QUANT_INT8);
+    if (quant < 0) { return http_bad_request(cfd, HW_QUANT_NAMES); }
     return http_json_ok(cfd, cost_to_json(to_cstr_a(req_arena(), mn), quant));
 }
 
@@ -1317,7 +1345,7 @@ fn handle_metrics(cfd) {
     str_builder_add_cstr(hdr, cr);
     str_builder_add_cstr(hdr, cr);
     sys_write(cfd, sb_cstr(hdr), sb_len(hdr));
-    sys_write(cfd, str_data(body), str_len(body));
+    http_write_answer(cfd, str_data(body), str_len(body));     # 2.15.5: all of it, for a client that reads slowly too
     return 0;
 }
 
@@ -1329,35 +1357,20 @@ fn _validate_chat(pairs, x) {
     var mc = str_data(model);
     var mlen = str_len(model);
     if (mlen == 0) { return "model field is required"; }
-    if (mlen > 256) { return "invalid model name"; }
     # 2.12.4: the model goes into the body between quotes hoosh writes, so an array or object there, quotes and all,
     # closed them early.
     if (_req_is_nested(pairs, "model") == 1) { return "model must be a string"; }
-    # Check for control chars in model name
-    var vi = 0;
-    while (vi < mlen) {
-        var vc = load8(mc + vi);
-        if (vc < 32) { return "invalid model name"; }
-        vi = vi + 1;
-    }
-    # Check messages array exists
-    var has_messages = 0;
-    if (req_at(x, RK_MESSAGES) >= 0) { has_messages = 1; }
-    var has_prompt = 0;
-    if (bayan_json_get_by_cstr(pairs, "prompt") != 0) { has_prompt = 1; }
-    if (has_messages == 0) {
-        if (has_prompt == 0) { return "messages array is required"; }
-    }
-    return 0;
+    if (model_name_ok(mc, mlen) == 0) { return "invalid model name"; }
+    return _req_messages_err(pairs, x);
 }
 
 # Upper bound on messages in one chat request (rust-old: handlers.rs).
 var MAX_MESSAGES = 256;
 
-# "temperature must be between 0.0 and 2.0, got 3.5" — the offending value is
-# echoed so a client can see what it actually sent.
+# "temperature must be between 0.0 and 2.0, got 3.5" — the offending value, at body[at], is
+# echoed so a client can see what it actually sent (2.15.5: as it wrote it).
 # 2.11.2: these three messages are built in the request arena, as _resp_err, which copies them, is (ADR 013).
-fn _range_err(field, milli, lo, hi) {
+fn _range_err(field, body_ptr, body_len, at, lo, hi) {
     var sb = sb_room_a(req_arena(), 128);
     str_builder_add_cstr(sb, field);
     str_builder_add_cstr(sb, " must be between ");
@@ -1365,20 +1378,20 @@ fn _range_err(field, milli, lo, hi) {
     str_builder_add_cstr(sb, " and ");
     str_builder_add_cstr(sb, hi);
     str_builder_add_cstr(sb, ", got ");
-    if (milli < 0) {
-        str_builder_add_cstr(sb, "-");
-        _sb_add_milli(sb, 0 - milli);
-    } else {
-        _sb_add_milli(sb, milli);
-    }
+    sb_add_bytes(sb, body_ptr + at, _req_num_len(body_ptr, body_len, at));
     return sb_cstr(sb);
 }
 
-# "Token pool 'staging' does not exist"
+# "Token pool 'staging' does not exist", of a name as text (2.15.5; _resp_err escapes it, once).
 fn _pool_err(name) {
-    var sb = sb_room_a(req_arena(), 64 + strlen(name));
+    var sb = sb_room_a(req_arena(), 64 + NAME_QUOTED_MAX);
     str_builder_add_cstr(sb, "Token pool '");
-    str_builder_add_cstr(sb, _json_text(name));        # 2.10.2: text: _resp_err escapes, once
+    if (strlen(name) <= NAME_QUOTED_MAX) {
+        str_builder_add_cstr(sb, name);
+    } else {
+        sb_add_bytes(sb, name, utf8_cut(name, strlen(name), NAME_QUOTED_MAX));
+        str_builder_add_cstr(sb, "...");
+    }
     str_builder_add_cstr(sb, "' does not exist");
     return sb_cstr(sb);
 }
@@ -1408,7 +1421,8 @@ fn _stream_charge(route, model, bpool, reserved, st, gen, counted) {
     var ctok = load64(&c + 8);
     outcome_cache_clamp(ptok, st + OC_CREAD);     # 2.13.0: three counts in a row, inside ptok
     mutex_lock(_chat_lock);
-    if (bpool != 0) { pool_commit(bpool, reserved, ptok + load64(&c + 16)); }
+    var waste = cost_record_waste(route);
+    if (bpool != 0) { pool_commit(bpool, reserved, ptok + load64(&c + 16) + waste); }
     var cost = cost_record_cached(prov, route_base_url(route), ptok, outcome_cread(st), outcome_cwrite(st),
       outcome_cwriteh(st), ctok, model);
     mutex_unlock(_chat_lock);
@@ -1433,11 +1447,10 @@ enum StreamServed {
 # not give both counts, because a client must not be handed an estimate as a count.
 fn _stream_meter(route, model, bpool, est_tokens, st, gen, served) {
     if (served == SERVED_NONE) {
-        if (bpool != 0) {
-            mutex_lock(_chat_lock);
-            pool_commit(bpool, est_tokens, 0);
-            mutex_unlock(_chat_lock);
-        }
+        mutex_lock(_chat_lock);
+        var waste = cost_record_waste(route);
+        if (bpool != 0) { pool_commit(bpool, est_tokens, waste); }
+        mutex_unlock(_chat_lock);
         return 0;
     }
     var cost = _stream_charge(route, model, bpool, est_tokens, st, gen, served == SERVED_BUFFERED);
@@ -1497,6 +1510,7 @@ fn _stream_unserved(cfd, route, model, oc) {
 fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, bpool, est_tokens, sp) {
     # 2.7.0: one id and created time for every chunk of this stream.
     chat_id_new();
+    forward_waste_none();
     var oc = outcome_new_a(req_arena());      # 2.8.0: finish reason, usage, the tool guard (outcome.cyr); 2.11.2: arena
     if (oc == 0) {
         if (bpool != 0) {
@@ -1560,8 +1574,9 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
                 end = STREAM_NONE;
             }
             outcome_reset(oc);
+            if (provider_last_error_status() == 504) { break; }     # 2.15.5: it said nothing for too long (relay.cyr)
             rresult = retry_forward_again(
-              _retry_cfg, route, model, "hello", msg_raw, msg_len,
+              _retry_cfg, route, model, 0, msg_raw, msg_len,
               tools_raw, tools_len, gen, &tries);
             if (rresult != FWD_AGAIN) { break; }
             rresult = 0;
@@ -1587,7 +1602,9 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
                 }
                 var rtc = load64(rresult + 32);
                 if (rtc != 0) {
-                    _sse_tool_chunk(cfd, model, rtc);
+                    var gone[8];
+                    store64(&gone, 0);
+                    _sse_tool_chunk(cfd, model, calls_openai(req_arena(), rtc, &gone));
                     outcome_note_tools(oc);
                 }
                 # 2.8.0: the buffered answer's own counts and finish reason stand for the stream's.
@@ -1601,7 +1618,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
             }
         }
         if (_audit_chain != 0) {
-            # _chat_lock: audit-chain append may race a background batch worker.
+            # audit_record takes the chain's own lock (2.11.2), and needs nothing of this one.
             mutex_lock(_chat_lock);
             audit_record(_audit_chain, "inference.stream", "info",
               "streaming inference (remote)",
@@ -1638,7 +1655,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
     _stream_request_end(sp, route, model, oc, lserved);
     _sse_stop(cfd, model, outcome_finish_final(outcome_finish(oc), outcome_tools(oc)), luchunk);
     if (_audit_chain != 0) {
-        # _chat_lock: audit-chain append may race a background batch worker.
+        # audit_record takes the chain's own lock (2.11.2), and needs nothing of this one.
         mutex_lock(_chat_lock);
         audit_record(_audit_chain, "inference.stream",
           "info", "streaming inference", provider_name(route_provider(route)), model);
@@ -1647,7 +1664,6 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
     return 0;
 }
 
-# Exact-key response-cache key: sha256-hex over model + the raw request body.
 # Scope for a semantic index entry: caller identity + model. The index matches
 # on vector similarity, so the exact cache key's identity does NOT protect it —
 # a near-identical prompt from another tenant would still score above the
@@ -1694,7 +1710,7 @@ fn _embed_query_body(model, route, body_ptr, body_len) {
         # Bounded, as a forward is: a backend that hangs holds this worker
         # for so long (and through 2.15.1, under _chat_lock, all of them).
         # 2.9.3: in this thread's scratch arena; the vector body is copied out below.
-        var sresp = sandhi_http_post_opts_a(_remote_arena(), url, hdrs, body, blen, _remote_http_opts_for(route));
+        var sresp = _remote_post(route, url, hdrs, body, blen);
         if (sresp == 0) { return 0; }
         if (sandhi_http_err_kind(sresp) != SANDHI_OK) { return 0; }
         var sst = sandhi_http_status(sresp);
@@ -1831,7 +1847,7 @@ fn _cache_copy(a, key) {
 #   +8  route / terminal-descriptor   +16 model_cstr   +24 msg_raw
 #   +32 msg_raw_len   +40 tools_raw    +48 tools_len    +56 bpool
 #   +64 est_tokens    +72 prompt_cstr  +80 ckey         +88 sem_vec  +96 sem_n
-#   +104 thinking_budget (2.5.0)      +112 how the cache answered (2.15.0)   +120 semantic_era (2.15.1)
+#   +104 its options (genopts_new_a)  +112 how the cache answered (2.15.0)   +120 semantic_era (2.15.1)
 # Cache lookups are skipped when is_stream != 0 (matches the prior behavior:
 # streaming responses are never cache-served).
 #
@@ -1849,12 +1865,12 @@ fn _chat_prep(req, is_stream) {
     var pics = images_count(load64(req + CR_IMAGES));
     var x = req + CR_INDEX;
     splice_warn_begin();           # 2.12.4: a tool call sent as {} is logged once per request (provider.cyr)
-    var out = alloc_via(a, 128);   # 2.5.0: +104 holds the extended-thinking budget (104 bytes were all used)
+    var out = alloc_via(a, 128);
     store64(out, 0);
     store64(out + 80, 0);    # what the cache would keep the answer under (_chat_cached)
     store64(out + 88, 0);
     store64(out + 96, 0);
-    store64(out + 104, 0);   # default: thinking off (set below from reasoning_effort)
+    store64(out + 104, 0);   # the request's options (genopts_new_a), set below
     store64(out + 112, 0);   # 2.15.0: how the cache answered, "hit" or "semantic"
     store64(out + 120, 0);   # 2.15.1: which embedding model +88 is of (semantic_era)
     if (body_len == 0) {
@@ -1878,7 +1894,8 @@ fn _chat_prep(req, is_stream) {
     if (g_temp != GEN_UNSET) {
         if (g_temp < 0 || g_temp > 2000) {
             store64(out + 8, _resp_err("400", "Bad Request",
-                _range_err("temperature", g_temp, "0.0", "2.0"), "invalid_request_error"));
+                _range_err("temperature", body_ptr, body_len, req_at(x, RK_TEMPERATURE), "0.0", "2.0"),
+                "invalid_request_error"));
             return out;
         }
     }
@@ -1886,7 +1903,8 @@ fn _chat_prep(req, is_stream) {
     if (g_topp != GEN_UNSET) {
         if (g_topp < 0 || g_topp > 1000) {
             store64(out + 8, _resp_err("400", "Bad Request",
-                _range_err("top_p", g_topp, "0.0", "1.0"), "invalid_request_error"));
+                _range_err("top_p", body_ptr, body_len, req_at(x, RK_TOP_P), "0.0", "1.0"),
+                "invalid_request_error"));
             return out;
         }
     }
@@ -1928,7 +1946,7 @@ fn _chat_prep(req, is_stream) {
 
     var model = bayan_json_get_by_cstr(pairs, "model");
     # 2.11.2: in the arena (ADR 013's fourth item). audit_record copies what it keeps; nothing else stores it.
-    var model_cstr = to_cstr_a(a, model);
+    var model_cstr = model_name_a(a, str_data(model), str_len(model));
     # 2.5.9: hardware-aware selection. When the model's size can be read from
     # its name and it does not fit the VRAM actually free, prefer a remote
     # provider over a local one that would OOM. Unknown-size models and
@@ -1951,7 +1969,7 @@ fn _chat_prep(req, is_stream) {
         return out;
     }
     if (dlp_level == CLASS_CONFIDENTIAL) {
-        if (provider_is_local(route_provider(route)) == 0) {
+        if (route_keeps_local(route) == 0) {
             var lroute = router_select_local(_router, model_cstr);
             if (lroute == 0) {
                 hlog_warn("dlp: confidential content, no local provider");
@@ -1988,7 +2006,9 @@ fn _chat_prep(req, is_stream) {
     # Token budget: reserve before inference
     var pool_name = "default";
     var pool_str = bayan_json_get_by_cstr(pairs, "pool");
-    if (pool_str != 0) { pool_name = to_cstr_a(a, pool_str); }   # a lookup key (budget_get_pool)
+    if (pool_str != 0) {
+        pool_name = _json_text_a(a, str_data(pool_str), str_len(pool_str));      # a lookup key (budget_get_pool)
+    }
     # 2.5.2: per-provider output clamp. A route may cap what any one request can
     # ask for, so an over-limit request is trimmed rather than refused.
     var mt_limit = route_max_tokens_limit(route);
@@ -2060,6 +2080,7 @@ fn _chat_prep(req, is_stream) {
         store64(out + 8, _resp_err("400", "Bad Request", no_tools, "invalid_request_error"));
         return out;
     }
+    dropped_note(model_cstr, load64(x + RX_DROPPED));      # 2.15.5: what the client asked for and will not get
     mutex_lock(_chat_lock);
     var bpool = budget_get_pool(_budget, pool_name);
     var held = 0;
@@ -2112,7 +2133,7 @@ fn _chat_prep(req, is_stream) {
         }
     }
 
-    var prompt_cstr = "hello";
+    var prompt_cstr = 0;              # none beside messages; without them _validate_chat has seen that there is one
     if (msg_raw == 0) {
         var prompt_val = bayan_json_get_by_cstr(pairs, "prompt");
         if (prompt_val != 0) {
@@ -2148,7 +2169,7 @@ const CR_LEN     = 8;
 const CR_IMAGES  = 16;
 const CR_DIGESTS = 24;     # a span
 const CR_INDEX   = 40;     # where its settings are (reqparse.cyr's req_index), of the body without its images
-const CR_SIZE    = 168;    # CR_INDEX and RX_SIZE
+const CR_SIZE    = 176;    # CR_INDEX and RX_SIZE
 
 # Returns 1 when the client asked for a stream, and it `may` have one (a batch item is never one).
 fn _chat_open(body_ptr, body_len, may, req) {
@@ -2184,6 +2205,7 @@ fn _chat_forward(prep) {
     var tools_raw = load64(prep + 40);
     var tools_len = load64(prep + 48);
     var prompt_cstr = load64(prep + 72);
+    forward_waste_none();
     return retry_forward(
       _retry_cfg, route, model_cstr, prompt_cstr, msg_raw, msg_raw_len,
       tools_raw, tools_len, load64(prep + 104));
@@ -2217,8 +2239,10 @@ fn _chat_assemble(prep, result) {
     var sem_vec = load64(prep + 88);
     var sem_n = load64(prep + 96);
 
+    # 2.15.5: with what the attempts took that gave no answer. A provider bills for them, and says so.
+    var waste = cost_record_waste(route);
     if (result == 0) {
-        if (bpool != 0) { pool_commit(bpool, est_tokens, 0); }
+        if (bpool != 0) { pool_commit(bpool, est_tokens, waste); }
         # 2.13.2: the provider did not fail, and nobody reads this answer.
         if (client_gone() == 1) {
             hlog_info("chat: the client left before the provider answered");
@@ -2249,7 +2273,7 @@ fn _chat_assemble(prep, result) {
     var resp_tool_calls = load64(result + 32);
 
     if (bpool != 0) {
-        pool_commit(bpool, est_tokens, resp_ptok + resp_ctok);
+        pool_commit(bpool, est_tokens, resp_ptok + resp_ctok + waste);
     }
 
     # 2.5.6: accumulate per-provider spend. Runs under _chat_lock (held by every

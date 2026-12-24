@@ -15,8 +15,7 @@ var _pricing_ix = 0;     # 2.9.25: keyindex.cyr's index over the table, publishe
 # Entry: key(0) in(8) out(16) long_threshold(24) long_in(32) long_out(40) cache_read(48) cache_write(56) — 64 bytes. A
 # long-context tier (2.8.0) applies when a request's input exceeds long_threshold tokens; 0 = the model has one flat
 # rate. The cache rates (2.13.0) are thousandths of the input rate in force, so one pair serves both tiers: every
-# provider scales them together. 1000 is the full rate, which is what a model nobody published one for is billed: a cost
-# hoosh reports may be too high, and never too low.
+# provider scales them together. 1000 is the full rate, which is what a model nobody published one for is billed.
 var PRICING_ROW = 64;
 
 fn _pricing_add(arr, idx, key, in_s, out_s) {
@@ -265,45 +264,70 @@ fn _pricing_row(model) {
     return keyidx_find(ix, model);
 }
 
-# A KNOWN price for `model` into out[0], out[8] ($/M x1000): the operator's [[models]] rates, then the
-# provider's own (OpenRouter lists one per model), then the compiled table; local providers are free.
-# Returns 1 when known, 0 when only the provider-level guess would apply — /v1/models/catalog publishes a price
-# only when it is known (2.8.0), and the guess stays what the cost tracker falls back to.
-fn pricing_known(model, prov, out) {
-    if (_pricing_said(model, prov, out) == 1) { return 1; }
-    var row = _pricing_row(model);
-    if (row != 0) {
-        store64(out, load64(row + 8));
-        store64(out + 8, load64(row + 16));
-        return 1;
-    }
-    return 0;
+# Where a price came from, best first (_pricing_find).
+enum PriceFrom {
+    PRICE_FREE     = 0;      # a local provider: whatever the model is called
+    PRICE_OPERATOR = 1;      # a [[models]] block with both rates
+    PRICE_LISTED   = 2;      # the list of the provider that serves it (OpenRouter's has them)
+    PRICE_TABLE    = 3;      # the table's row, by the model's name or the longest that it begins with
+    PRICE_OTHER    = 4;      # another route's list
+    PRICE_GUESS    = 5;      # nobody's: the provider-level fallback
 }
 
-# The part of it somebody said of this very model: free, the operator's rates, or the provider's own.
-fn _pricing_said(model, prov, out) {
-    if (provider_is_local(prov) == 1) {
-        store64(out, 0);
-        store64(out + 8, 0);
-        return 1;
-    }
-    var ce = catalog_config_find(model);
-    if (ce != 0) {
-        if (cat_e_in_price(ce) >= 0 && cat_e_out_price(ce) >= 0) {
-            store64(out, cat_e_in_price(ce));
-            store64(out + 8, cat_e_out_price(ce));
-            return 1;
+# What a price is made of: in(0) out(8), $/M x1000, and cache_read(16) cache_write(24), the same or -1 where nobody gave
+# one, and row(32), the table's row for the model or 0, which has its long-context tier and its cache rates.
+const PRICE_SIZE = 40;
+
+# The price of `model` into `out` (PRICE_SIZE bytes), and where it is from (PRICE_*). 2.15.5: `base_url` is that of the
+# route that served the request, or 0 when there is none yet, and then any route of `prov` will do. The same model can
+# have one price at Groq and another at OpenRouter, and through 2.15.4 both were billed at that of the first route that
+# listed it. What another route lists is better than a guess, and no more than that.
+fn _pricing_find(model, prov, base_url, out) {
+    store64(out, 0);
+    store64(out + 8, 0);
+    store64(out + 16, 0 - 1);
+    store64(out + 24, 0 - 1);
+    store64(out + 32, 0);
+    # The table is keyed by model NAME, and plenty of hosted-model names are served locally — `llama-3.3-70b` on
+    # Ollama would match the Groq row and be billed at 590/790 per million for tokens generated on your own GPU.
+    if (provider_is_local(prov) == 1) { return PRICE_FREE; }
+    var row = _pricing_row(model);
+    store64(out + 32, row);
+    var from = PRICE_OPERATOR;
+    var e = catalog_config_find(model);
+    if (catalog_entry_priced(e) == 0) {
+        from = PRICE_LISTED;
+        e = catalog_find_priced(prov, base_url, model);
+        if (e == 0) {
+            if (row != 0) {
+                store64(out, load64(row + 8));
+                store64(out + 8, load64(row + 16));
+                return PRICE_TABLE;
+            }
+            from = PRICE_OTHER;
+            e = catalog_find_priced(0 - 1, 0, model);
         }
     }
-    var le = catalog_find_any(model);
-    if (le != 0) {
-        if (cat_e_in_price(le) >= 0 && cat_e_out_price(le) >= 0) {
-            store64(out, cat_e_in_price(le));
-            store64(out + 8, cat_e_out_price(le));
-            return 1;
-        }
+    if (e == 0) {
+        _pricing_fallback(prov, out);
+        return PRICE_GUESS;
     }
-    return 0;
+    store64(out, cat_e_in_price(e));
+    store64(out + 8, cat_e_out_price(e));
+    store64(out + 16, cat_e_cr_price(e));
+    store64(out + 24, cat_e_cw_price(e));
+    return from;
+}
+
+# A KNOWN price for `model` into out[0], out[8] ($/M x1000); local providers are free. Returns 1 when known, 0 when only
+# the provider-level guess would apply — /v1/models/catalog publishes a price only when it is known (2.8.0), and the
+# guess stays what the cost tracker falls back to.
+fn pricing_known(model, prov, out) {
+    var px[PRICE_SIZE];
+    if (_pricing_find(model, prov, 0, &px) == PRICE_GUESS) { return 0; }
+    store64(out, load64(&px));
+    store64(out + 8, load64(&px + 8));
+    return 1;
 }
 
 # 1 when `id` is the model `key` names: the same words, or those and a release's date or number ("-20251001",
@@ -329,83 +353,57 @@ fn _pricing_same_model(id, key) {
 # `model` begins with, and by that `gpt-5-pro` costs what `gpt-5` does. That is as good a guess as any for a model
 # already chosen, and none to choose one by (recommend.cyr).
 fn pricing_sure(model, prov) {
-    var px[16];
-    if (_pricing_said(model, prov, &px) == 1) { return 1; }
-    var row = _pricing_row(model);
-    if (row == 0) { return 0; }
-    return _pricing_same_model(model, load64(row));
+    var px[PRICE_SIZE];
+    return _pricing_own(model, _pricing_find(model, prov, 0, &px), &px);
 }
 
-# Look up (input_scaled, output_scaled) for a model into out[0],out[8]:
-# 1) a known price (pricing_known), 2) the provider fallback.
+# The same of a price _pricing_find gave.
+fn _pricing_own(model, from, px) {
+    if (from == PRICE_GUESS) { return 0; }
+    if (from != PRICE_TABLE) { return 1; }
+    return _pricing_same_model(model, load64(load64(px + 32)));
+}
+
+# (input_scaled, output_scaled) for a model into out[0],out[8]: a known price, else the provider fallback.
 fn pricing_lookup(model, prov, out) {
-    # Local providers are free, whatever the model is called. The table is keyed
-    # by model NAME, and plenty of hosted-model names are served locally —
-    # `llama-3.3-70b` on Ollama would otherwise match the Groq row and be billed
-    # at 590/790 per million for tokens generated on your own GPU. The fallback
-    # below already zeroed local providers; it was only reached for models
-    # absent from the table, so exactly the realistic cases were mispriced.
-    # (Found while verifying 2.5.6 accumulation: a local route reported spend.)
-    if (pricing_known(model, prov, out) == 1) { return 0; }
-    _pricing_fallback(prov, out);
+    var px[PRICE_SIZE];
+    _pricing_find(model, prov, 0, &px);
+    store64(out, load64(&px));
+    store64(out + 8, load64(&px + 8));
     return 0;
 }
 
-# Estimate request cost in micro-USD (1e-6 USD). 2.8.0: a model with a long-context tier is priced at the tier's
-# rates when the input exceeds its threshold (the whole request, as Anthropic bills it).
-#
-# 2.9.25: one lookup of each kind per call. Through 2.9.24 this ran pricing_lookup, which looked up the operator's
-# block, the live catalog and the compiled table, and then looked up the table and the operator's block again for
-# the tier; cost_record calls it for every completion, under _chat_lock. It also took its 16-byte scratch from the
-# arena that never frees, once per completion; the fallback's scratch is on the stack now. Same answers: the
-# operator's price, else the provider's, else the table's, else the provider-level guess; the table's
-# long-context tier applies unless an operator block names the model. Local providers are free.
+# Estimate request cost in micro-USD (1e-6 USD), on no route in particular. 2.8.0: a model with a long-context tier is
+# priced at the tier's rates when the input exceeds its threshold (the whole request, as Anthropic bills it), unless the
+# rates are the operator's. 2.15.5: a [[models]] block that sets no price leaves the tier as it is; through 2.15.4 any
+# block for the model took it away.
 fn estimate_cost_micro(model, prov, in_tok, out_tok) {
-    return estimate_cost_cached(model, prov, in_tok, 0, 0, 0, out_tok);
+    return estimate_cost_on(model, prov, 0, in_tok, 0, 0, 0, out_tok);
 }
 
-# The same with the cached part of the input told apart (2.13.0): `cread` tokens of in_tok came from the provider's
-# prompt cache, `cwrite` were written to it, `cwriteh` of those for an hour. The rates are the provider's own when its
-# list has them (OpenRouter), else thousandths of the input rate in force: the table row's, and for a Claude model with
-# no row Anthropic's usual ones. A tier's threshold is the whole prompt, cached or not.
 fn estimate_cost_cached(model, prov, in_tok, cread, cwrite, cwriteh, out_tok) {
-    var rd = 0 - 1;                  # an absolute rate, when the provider's list gave one
-    var wr = 0 - 1;
-    if (provider_is_local(prov) == 1) { return 0; }
-    var fb[16];
-    var in_s = 0 - 1;
-    var out_s = 0 - 1;
-    var ce = catalog_config_find(model);
-    if (ce != 0) {
-        if (cat_e_in_price(ce) >= 0 && cat_e_out_price(ce) >= 0) {
-            in_s = cat_e_in_price(ce);
-            out_s = cat_e_out_price(ce);
-            rd = cat_e_cr_price(ce);
-        }
-    }
-    if (in_s < 0) {
-        var le = catalog_find_any(model);
-        if (le != 0) {
-            if (cat_e_in_price(le) >= 0 && cat_e_out_price(le) >= 0) {
-                in_s = cat_e_in_price(le);
-                out_s = cat_e_out_price(le);
-                rd = cat_e_cr_price(le);
-                wr = cat_e_cw_price(le);
-            }
-        }
-    }
-    var row = _pricing_row(model);
-    if (in_s < 0) {
-        if (row != 0) {
-            in_s = load64(row + 8);
-            out_s = load64(row + 16);
-        } else {
-            _pricing_fallback(prov, &fb);
-            in_s = load64(&fb);
-            out_s = load64(&fb + 8);
-        }
-    }
-    if (row != 0 && ce == 0) {
+    return estimate_cost_on(model, prov, 0, in_tok, cread, cwrite, cwriteh, out_tok);
+}
+
+# The same on the route of `base_url` (2.15.5; 0 for none), with the cached part of the input told apart (2.13.0):
+# `cread` tokens of in_tok came from the provider's prompt cache, `cwrite` were written to it, `cwriteh` of those for an
+# hour. The rates are those of the list that gave the price when it has them (OpenRouter), else thousandths of the input
+# rate in force: the table row's, and for a Claude model with no row Anthropic's usual ones. A tier's threshold is the
+# whole prompt, cached or not.
+fn estimate_cost_on(model, prov, base_url, in_tok, cread, cwrite, cwriteh, out_tok) {
+    var px[PRICE_SIZE];
+    var from = _pricing_find(model, prov, base_url, &px);
+    return _pricing_cost(prov, from, &px, in_tok, cread, cwrite, cwriteh, out_tok);
+}
+
+fn _pricing_cost(prov, from, px, in_tok, cread, cwrite, cwriteh, out_tok) {
+    if (from == PRICE_FREE) { return 0; }
+    var in_s = load64(px);
+    var out_s = load64(px + 8);
+    var rd = load64(px + 16);        # an absolute rate, when a list gave one
+    var wr = load64(px + 24);
+    var row = load64(px + 32);
+    if (row != 0 && from != PRICE_OPERATOR) {
         if (load64(row + 24) > 0 && in_tok > load64(row + 24)) {
             in_s = load64(row + 32);
             out_s = load64(row + 40);
@@ -496,8 +494,42 @@ fn cost_record(prov, base_url, in_tok, out_tok, model) {
 }
 
 fn cost_record_cached(prov, base_url, in_tok, cread, cwrite, cwriteh, out_tok, model) {
+    return _cost_add(prov, base_url, in_tok, cread, cwrite, out_tok,
+      estimate_cost_on(model, prov, base_url, in_tok, cread, cwrite, cwriteh, out_tok));
+}
+
+# A request for embeddings (2.15.5): `in_tok` tokens and no reply. The provider-level guess is what a chat model costs,
+# a hundred times an embedding model's price, and so is a table row that only begins as the name does. Without a price
+# of the model's own the tokens are counted and no cost: the operator can give one ([[models]], both rates).
+fn cost_record_embed(prov, base_url, in_tok, model) {
+    var px[PRICE_SIZE];
+    var from = _pricing_find(model, prov, base_url, &px);
+    var cost_micro = 0;
+    if (_pricing_own(model, from, &px) == 1) { cost_micro = _pricing_cost(prov, from, &px, in_tok, 0, 0, 0, 0); }
+    return _cost_add(prov, base_url, in_tok, 0, 0, 0, cost_micro);
+}
+
+# What the attempts of this thread's last request took that gave no answer (http_client.cyr forward_waste_add), against
+# the record of the `route` they went to, each as a request; and none after it. Returns their tokens, for the pool.
+# Under _chat_lock, as cost_record. No answer's own cost has them in it.
+fn cost_record_waste(route) {
+    var w = _forward_waste();
+    if (w == 0) { return 0; }
+    var n = load64(w + FWST_COUNT);
+    if (n == 0) { return 0; }
+    var prov = route_provider(route);
+    var base = route_base_url(route);
+    _cost_add(prov, base, load64(w + FWST_PTOK), load64(w + FWST_CREAD), load64(w + FWST_CWRITE), load64(w + FWST_CTOK),
+      load64(w + FWST_COST));
+    var r = _cost_find(prov, base);
+    store64(r + 40, load64(r + 40) + n - 1);
+    var tokens = load64(w + FWST_PTOK) + load64(w + FWST_CTOK);
+    forward_waste_none();
+    return tokens;
+}
+
+fn _cost_add(prov, base_url, in_tok, cread, cwrite, out_tok, cost_micro) {
     var r = _cost_find(prov, base_url);
-    var cost_micro = estimate_cost_cached(model, prov, in_tok, cread, cwrite, cwriteh, out_tok);
     store64(r + 48, load64(r + 48) + cread);
     store64(r + 56, load64(r + 56) + cwrite);
     store64(r + 16, load64(r + 16) + in_tok);

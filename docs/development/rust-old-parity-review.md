@@ -152,7 +152,7 @@ Reported by the mapping pass but **not** hand-checked. Treat as leads.
 per-provider `max_tokens_limit`; per-route HTTP method enforcement → 405.
 
 **Budget**: unknown `pool` name → `400 "Token pool 'X' does not exist"` (port reportedly falls
-through silently); budget pool state surviving `/v1/admin/reload`; the 5-tier priority queue
+through silently); budget pool state surviving `/v1/admin/reload` (confirmed and ported in 2.15.5); the 5-tier priority queue
 (Critical→Background) behind `/v1/queue/status`.
 
 **Audit**: `[audit]` config section (`enabled`, `signing_key` with `$ENV` expansion, random

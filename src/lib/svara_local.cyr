@@ -122,7 +122,7 @@ enum SpkThreadField {
     SPK_T_SIZE   = 48;
 }
 
-# Thread-local slot 13 (0-15 are the application's; reqmem.cyr lists hoosh's 1-12).
+# Thread-local slot 13 (0-15 are the application's; reqmem.cyr lists hoosh's 1 to 11).
 var SPK_SLOT = 13;
 
 var _spk_lock = 0;
@@ -189,13 +189,6 @@ fn spk_voice_parse(p, n) {
     return 0 - 1;
 }
 
-fn spk_voice_name(id) {
-    if (id == SPK_VOICE_MALE) { return "male"; }
-    if (id == SPK_VOICE_FEMALE) { return "female"; }
-    if (id == SPK_VOICE_CHILD) { return "child"; }
-    return "unknown";
-}
-
 # SPK_FMT_*, -2 for a format that needs an encoder this gateway does not have, -1 for one OpenAI does not name.
 fn spk_format_parse(p, n) {
     if (n == 3 && memeq(p, "wav", 3) == 1) { return SPK_FMT_WAV; }
@@ -215,7 +208,8 @@ fn spk_format_ctype(fmt) {
 # ---- the request -------------------------------------------------------------------------------------------------
 
 # The JSON string field `key` decoded into `a` (NUL-terminated): its pointer to out[0], its length to out[8]. 1 when
-# present and a string, 0 when absent, -1 when present and not a string, -2 when it cannot be stored.
+# present and a string, 0 when absent, -1 for an array or an object, -2 when it cannot be stored. A number, true, false
+# and null are 0 too: _json_raw_value reads none of them.
 fn _spk_str_field_a(a, body, len, key, keylen, out) {
     var sp[16];
     if (_json_raw_value(body, len, key, keylen, &sp) == 0) { return 0; }
@@ -281,7 +275,8 @@ fn spk_request_parse_a(a, body, len, outp) {
     }
 
     store64(r + SPK_R_SPEED, F64_ONE);
-    var sp = _json_value_pos(body, len, "speed", 5);
+    var sp = _json_own_value(body, len, _json_body_at(body, len), "speed", 5);
+    if (sp >= 0 && sp + 4 <= len && memeq(body + sp, "null", 4) == 1) { sp = 0 - 1; }        # not set, like the others
     if (sp >= 0) {
         # _json_raw_value spans strings, arrays and objects; a number is the run of number bytes at the value.
         var e = sp;

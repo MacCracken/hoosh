@@ -4,7 +4,8 @@
 # for real instead of keeping copies, several of which had drifted (2.9.16 CHANGELOG). handlers.cyr itself needs
 # the whole server and cannot be included in the tests.
 #   - a chat's settings, messages and tools, all found in one pass: req_index (2.15.4); what each says: _req_is_stream,
-#     _req_num_milli, _req_is_nested, and catalog.cyr's catalog_req_*;
+#     _req_num_milli, _req_is_nested, _req_messages_err, and catalog.cyr's catalog_req_*;
+#   - a count in any other endpoint's body: req_whole (2.15.5);
 #   - the response cache's key and the warming body: _cache_key, _warming_body;
 #   - the hardware endpoints' inputs: _hoosh_req_from_str, _hw_blank, _hw_num_byte, _hw_whole_bounded,
 #     _hw_json_whole, and add_devices' sizes, _hw_add_devices (2.9.22);
@@ -45,7 +46,82 @@ enum ReqKey {
 const RX_MSGS  = 88;           # the `messages` array, brackets and all
 const RX_COUNT = 104;          # the objects in it
 const RX_TOOLS = 112;          # the `tools` array; an empty one is no tools
-const RX_SIZE  = 128;
+const RX_DROPPED = 128;        # the settings it has that hoosh does not carry, a bit for each (2.15.5)
+const RX_SIZE  = 136;
+
+# OpenAI's settings for a chat that no body hoosh sends has in it. A client that sends one gets its answer without it,
+# so the log has to say so (provider.cyr dropped_note).
+enum ReqDropped {
+    RD_STOP = 0;
+    RD_RESPONSE_FORMAT = 1;
+    RD_SEED = 2;
+    RD_COUNT = 3;              # n
+    RD_PRESENCE = 4;           # presence_penalty
+    RD_FREQUENCY = 5;          # frequency_penalty
+    RD_LOGIT_BIAS = 6;
+    RD_LOGPROBS = 7;
+    RD_TOP_LOGPROBS = 8;
+    RD_PARALLEL = 9;           # parallel_tool_calls
+    REQ_DROPPED_N = 10;
+}
+
+fn req_dropped_name(k) {
+    if (k == RD_STOP) { return "stop"; }
+    if (k == RD_RESPONSE_FORMAT) { return "response_format"; }
+    if (k == RD_SEED) { return "seed"; }
+    if (k == RD_COUNT) { return "n"; }
+    if (k == RD_PRESENCE) { return "presence_penalty"; }
+    if (k == RD_FREQUENCY) { return "frequency_penalty"; }
+    if (k == RD_LOGIT_BIAS) { return "logit_bias"; }
+    if (k == RD_LOGPROBS) { return "logprobs"; }
+    if (k == RD_TOP_LOGPROBS) { return "top_logprobs"; }
+    return "parallel_tool_calls";
+}
+
+# Which of those p[0..n) is, or -1. No two are of one length but the first and the third.
+fn _req_dropped(p, n) {
+    var k = 0 - 1;
+    if (n == 4) {
+        k = RD_STOP;
+        if (load8(p + 1) == 'e') { k = RD_SEED; }
+    }
+    elif (n == 1) { k = RD_COUNT; }
+    elif (n == 8) { k = RD_LOGPROBS; }
+    elif (n == 10) { k = RD_LOGIT_BIAS; }
+    elif (n == 12) { k = RD_TOP_LOGPROBS; }
+    elif (n == 15) { k = RD_RESPONSE_FORMAT; }
+    elif (n == 16) { k = RD_PRESENCE; }
+    elif (n == 17) { k = RD_FREQUENCY; }
+    elif (n == 19) { k = RD_PARALLEL; }
+    if (k < 0 || memeq(p, req_dropped_name(k), n) == 0) { return 0 - 1; }
+    return k;
+}
+
+# 1 when the value at body[v] asks for something: not null, and not what the provider does without being told.
+fn _req_dropped_asks(body, len, v, k) {
+    if (v >= len || load8(body + v) == 'n') { return 0; }
+    if (k == RD_SEED) { return 1; }                                          # 0 is a seed like any other
+    if (k == RD_PARALLEL) { return load8(body + v) != 't'; }
+    if (k == RD_COUNT) { return _req_num_milli(body, len, v) != 1000; }
+    if (k == RD_PRESENCE || k == RD_FREQUENCY) { return _req_num_milli(body, len, v) != 0; }
+    if (k == RD_RESPONSE_FORMAT) {
+        var t = _json_own_value(body, len, v, "type", 4);
+        if (t >= 0 && t + 6 <= len && memeq(body + t, "\"text\"", 6) == 1) { return 0; }
+    }
+    return _says_nothing(body, len, v) == 0;
+}
+
+# The top-level string body[at..q) is none of the settings that are read: note it when it is one of these.
+fn _req_note_dropped(body, len, at, q, x) {
+    var k = _req_dropped(body + at, q - at);
+    if (k < 0) { return 0; }
+    var v = _json_ws(body, len, q + 1);
+    if (v >= len || load8(body + v) != 58) { return 0; }                    # a value, as in req_index
+    if (_req_dropped_asks(body, len, _json_ws(body, len, v + 1), k) == 1) {
+        store64(x + RX_DROPPED, load64(x + RX_DROPPED) | (1 << k));
+    }
+    return 0;
+}
 
 # Which key p[0..n) is, or -1.
 fn _req_key(p, n) {
@@ -102,6 +178,7 @@ fn req_index(body, len, x) {
             var q = _json_quote_at(body, len, i);
             if (depth == 1 && q < len) {
                 k = _req_key(body + i + 1, q - i - 1);
+                if (k < 0) { _req_note_dropped(body, len, i + 1, q, x); }
                 if (k >= 0 && req_at(x, k) < 0) {
                     # a key when a colon follows: else it is a value that says "stream"
                     var v = _json_ws(body, len, q + 1);
@@ -142,6 +219,12 @@ fn _req_is_stream(body, len, j) {
 # The number at body[j] -> its value x1000, or GEN_UNSET when j is -1 (absent) or there is no number there.
 # Fractions beyond 3 decimals are truncated; a leading '-' is preserved so
 # out-of-range negatives reach validation rather than being silently dropped.
+#
+# 2.15.5: with its exponent. Python writes 0.00001 as 1e-05, which was read as 1: a client that asked for next to no
+# randomness was given all of it. What is not 0 does not become 0 either, but the least there is, 0.001: a server that
+# refuses 0 takes it. A number past REQ_NUM_MAX is that, where it wrapped to a small one or to one below 0.
+const REQ_NUM_MAX = 1000000000000000000;
+
 fn _req_num_milli(body_ptr, body_len, j) {
     if (j < 0) { return GEN_UNSET; }
     var neg = 0;
@@ -149,31 +232,76 @@ fn _req_num_milli(body_ptr, body_len, j) {
         neg = 1;
         j = j + 1;
     }
-    var ip = 0;
+    var v = 0;                 # its digits, whatever side of the point they are on
+    var ten = 3;               # and the power of ten that makes thousandths of them
+    var point = 0;
     var digits = 0;
     while (j < body_len) {
         var c = load8(body_ptr + j) & 0xFF;
+        if (c == 46 && point == 0 && digits > 0) {
+            point = 1;
+            j = j + 1;
+            continue;
+        }
         if (c < 48 || c > 57) { break; }
-        ip = ip * 10 + (c - 48);
+        if (v < REQ_NUM_MAX / 10) {
+            v = v * 10 + (c - 48);
+            ten = ten - point;
+        } else { ten = ten + 1 - point; }        # no room for more of them: only how many there are
         digits = digits + 1;
         j = j + 1;
     }
     if (digits == 0) { return GEN_UNSET; }
-    var frac = 0;
-    var scale = 100;
-    if (j < body_len && load8(body_ptr + j) == 46) {
+    if (j < body_len && (load8(body_ptr + j) | 32) == 101) {
         j = j + 1;
-        while (j < body_len && scale > 0) {
-            var fc = load8(body_ptr + j) & 0xFF;
-            if (fc < 48 || fc > 57) { break; }
-            frac = frac + (fc - 48) * scale;
-            scale = scale / 10;
+        var down = 0;
+        if (j < body_len && (load8(body_ptr + j) == 45 || load8(body_ptr + j) == 43)) {
+            down = load8(body_ptr + j) == 45;
             j = j + 1;
         }
+        var e = 0;
+        while (j < body_len) {
+            var d = (load8(body_ptr + j) & 0xFF) - 48;
+            if (d < 0 || d > 9) { break; }
+            if (e < REQ_NUM_MAX / 1000) { e = e * 10 + d; }
+            j = j + 1;
+        }
+        if (down == 1) { ten = ten - e; } else { ten = ten + e; }
     }
-    var v = ip * 1000 + frac;
-    if (neg == 1) { return 0 - v; }
+    if (v > 0) {
+        while (ten < 0 && v > 0) { v = v / 10; ten = ten + 1; }
+        while (ten > 0 && v < REQ_NUM_MAX / 10) { v = v * 10; ten = ten - 1; }
+        if (ten > 0) { v = REQ_NUM_MAX; }
+        if (v == 0) { v = 1; }
+    }
+    if (neg == 1) {
+        if (v == 1) { return 0 - 2; }            # -1 is GEN_UNSET, and a number below 0 is refused, however small
+        return 0 - v;
+    }
     return v;
+}
+
+# How many bytes at body[j] a client's number has, for a refusal that quotes it: 32 at most.
+fn _req_num_len(body_ptr, body_len, j) {
+    var n = 0;
+    while (n < 32 && j + n < body_len && _hw_num_byte(load8(body_ptr + j + n)) == 1) { n = n + 1; }
+    return n;
+}
+
+# The most tokens a cost is worked out for: more, times a price, is no number any more (2.15.5: it was a cost below 0).
+const TOKENS_MOST = 1000000000000;
+
+# The whole part of a number of a request's, a value as json_get gives it: 100 for 100.0, 1000 for 1e3. 0 when it is
+# absent, or is no number. 2.15.5: str_to_int leaves out what is no digit, so a client whose counts are floats, as a
+# division makes them, was taken to ask for ten times as many tokens.
+fn req_whole(s) {
+    if (s == 0) { return 0; }
+    var p = str_data(s);
+    var len = str_len(s);
+    while (len > 0 && _hw_blank(load8(p)) == 1) { p = p + 1; len = len - 1; }
+    var v = _req_num_milli(p, len, 0);
+    if (v == GEN_UNSET) { return 0; }
+    return v / 1000;
 }
 
 # 1 when the request's top-level `key` is an array or an object. bayan's pairs hold every value as text, so a caller
@@ -192,6 +320,35 @@ fn _req_is_nested(pairs, key) {
         }
         i = i + 1;
     }
+    return 0;
+}
+
+# 1 when the request has a `key` at its top, and it is not null: a client may write a field it does not set so.
+fn _req_has(pairs, key) {
+    var n = vec_len(pairs);
+    var kl = strlen(key);
+    var i = 0;
+    while (i < n) {
+        var p = vec_get(pairs, i);
+        var k = bayan_json_key(p);
+        if (str_len(k) == kl && memeq(str_data(k), key, kl) == 1) {
+            if (bayan_json_pair_kind(p) != JSON_K_BARE) { return 1; }
+            return str_eq_cstr(bayan_json_value(p), "null") == 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Why a chat has nothing to ask a model, or 0 when it has: `messages`, a list, or a bare `prompt` with no messages.
+# `x` is req_index's record. 2.15.5: one that is there and is no list is refused. It was taken for none and not missed,
+# and the model was asked, and paid, to answer "hello".
+fn _req_messages_err(pairs, x) {
+    if (_req_has(pairs, "messages") == 1) {
+        if (load64(x + RX_MSGS) == 0) { return "messages must be an array"; }
+        return 0;
+    }
+    if (_req_has(pairs, "prompt") == 0) { return "messages array is required"; }
     return 0;
 }
 
@@ -272,7 +429,7 @@ fn _hoosh_req_from_str(s) {
 }
 
 # ── Whole-number inputs for the hardware planners (2.6.13) ──
-# str_to_int skips every byte that is not a digit and wraps on overflow: "7e9" is
+# str_to_int skips every byte that is not a digit, but for a '-' before the first, and wraps on overflow: "7e9" is
 # 79, "7000000000.0" is 70000000000 and "18446744073709551617" is 1. The planners
 # multiply what they are given, so a wrapped or huge model_params came back as a
 # negative memory requirement with "fits": true.
@@ -329,31 +486,37 @@ fn _hw_json_whole(s, cap) {
     return _hw_whole_bounded(p, len, cap);
 }
 
-# POST /v1/hardware/simulate's add_devices sizes: every `"memory_bytes":` value in the body, in order, pushed onto
-# `out`, a vec of the request arena's (2.15.2). A raw scan, because json_parse is flat and cannot reach into the
-# nested objects (the constraint the sampling params hit in 2.5.2). 2.6.13: each size is the whole-number token after
-# the key, bounded by SIM_MAX_DEVICE_BYTES (hardware.cyr). The old digit loop had no bound, so 18446744073709551615
-# wrapped to a -1 byte card, and sizes that fit in i64 still wrapped the totals once summed. It also stopped at the
-# first non-digit, so 1.5e9 was a 1 byte card. Moved from handle_hw_simulate in 2.9.22 (the tests had a copy of the
-# token loop). Returns the number of sizes, or -1 (a size that is not a positive whole number), -2 (one above
-# SIM_MAX_DEVICE_BYTES), -3 (a 0-byte device) or -4 (more than SIM_MAX_DEVICES), at the first bad one.
+# POST /v1/hardware/simulate's add_devices sizes: the own `memory_bytes` of each object in the list, in order, pushed
+# onto `out`, a vec of the request arena's (2.15.2). 2.6.13: each is a whole number, bounded by SIM_MAX_DEVICE_BYTES
+# (hardware.cyr). The old digit loop had no bound, so 18446744073709551615 wrapped to a -1 byte card, and sizes that fit
+# in i64 still wrapped the totals once summed. It also stopped at the first non-digit, so 1.5e9 was a 1 byte card. Moved
+# from handle_hw_simulate in 2.9.22. 2.15.5: the list is read; it was a search for the bytes `"memory_bytes":`, so a
+# device with a space before its colon was not added, and nobody was told.
+# Returns the number of sizes, or -1 (a device without a size, or whose size is not a positive whole number), -2 (one
+# above SIM_MAX_DEVICE_BYTES), -3 (a 0-byte device), -4 (more than SIM_MAX_DEVICES) or -5 (no list of objects), at the
+# first bad one.
 fn _hw_add_devices(body_ptr, body_len, out) {
-    var i = 0;
-    while (i + 15 < body_len) {
-        if (memeq(body_ptr + i, "\"memory_bytes\":", 15) == 1) {
-            var j = i + 15;
-            while (j < body_len && load8(body_ptr + j) == 32) { j = j + 1; }
-            # The token: digits plus any point, exponent or sign that belong to it.
-            var k = j;
-            while (k < body_len && _hw_num_byte(load8(body_ptr + k)) == 1) { k = k + 1; }
-            var v = _hw_whole_bounded(body_ptr + j, k - j, SIM_MAX_DEVICE_BYTES);
-            if (v < 0) { return v; }
-            if (v == 0) { return 0 - 3; }
-            if (vec_len(out) >= SIM_MAX_DEVICES) { return 0 - 4; }
-            vec_push_a(req_arena(), out, v);
-            i = k;
-        }
-        i = i + 1;
+    var i = _top_key_value(body_ptr, body_len, "\"add_devices\"", 13);
+    if (i < 0) { return 0; }
+    if (i + 4 <= body_len && memeq(body_ptr + i, "null", 4) == 1) { return 0; }
+    if (i >= body_len) { return 0 - 5; }
+    # One device may stand there without a list around it, as it could before.
+    var list = load8(body_ptr + i) == 91;
+    if (list == 1) { i = _json_ws(body_ptr, body_len, i + 1); }
+    while (i < body_len && load8(body_ptr + i) != 93) {
+        if (load8(body_ptr + i) != 123) { return 0 - 5; }
+        var j = _json_own_value(body_ptr, body_len, i, "memory_bytes", 12);
+        if (j < 0) { return 0 - 1; }
+        # The token: digits plus any point, exponent or sign that belong to it.
+        var k = j;
+        while (k < body_len && _hw_num_byte(load8(body_ptr + k)) == 1) { k = k + 1; }
+        var v = _hw_whole_bounded(body_ptr + j, k - j, SIM_MAX_DEVICE_BYTES);
+        if (v < 0) { return v; }
+        if (v == 0) { return 0 - 3; }
+        if (vec_len(out) >= SIM_MAX_DEVICES) { return 0 - 4; }
+        vec_push_a(req_arena(), out, v);
+        if (list == 0) { break; }
+        i = _json_next(body_ptr, body_len, i);
     }
     return vec_len(out);
 }
@@ -366,7 +529,7 @@ var BATCH_COMPLETED = 2;
 var BATCH_CANCELLED = 3;
 # 2.6.7: terminal state for a batch whose coordinator thread could not be
 # spawned. Without it such a batch sat at BATCH_QUEUED forever — the client
-# polled "queued" with null results and _batch_evict_terminal, which skips
+# polled "queued" with null results and _batch_drop_ended, which skips
 # non-terminal batches, could never reclaim the slot.
 var BATCH_FAILED    = 4;
 
@@ -411,6 +574,7 @@ fn _batch_extract_requests_a(a, body_ptr, body_len) {
             }
             i = i + 1;
         }
+        if (i > body_len) { i = body_len; }        # 2.15.5: a body that ends inside a string was read a byte past it
         var out = alloc_via(a, 16);
         store64(out, body_ptr + start);
         store64(out + 8, i - start);
@@ -419,54 +583,67 @@ fn _batch_extract_requests_a(a, body_ptr, body_len) {
     return 0;
 }
 
-# Split the raw array (incl. surrounding [ ]) into top-level object slices.
+# Max items per request.
+var BATCH_MAX_ITEMS = 64;
+
+# Split the raw array (incl. surrounding [ ]) into the values right in it, up to one more than a batch may have (2.15.5:
+# of a body full of numbers it kept a slice for each, 100 MB in every worker that had read one).
 # Returns a vec of alloc(16) [ptr, len]. String-escape and nesting aware.
+# 2.15.5: a value that is no object is one of them, and is refused in its own place. It was passed over, so in
+# [A, null, C] the answer to C had the index 1, which is another request's.
 fn _batch_split(arr_ptr, arr_len) { return _batch_split_a(default_alloc(), arr_ptr, arr_len); }
 
 fn _batch_split_a(a, arr_ptr, arr_len) {
     var items = vec_new_a(a);
-    var i = 0;
-    while (i < arr_len && load8(arr_ptr + i) != 91) { i = i + 1; }
-    if (i >= arr_len) { return items; }
+    var i = _json_find(arr_ptr, arr_len, 91);
+    if (i < 0) { return items; }
     i = i + 1;
-    var depth = 0;
-    var start = 0 - 1;
-    while (i < arr_len) {
+    while (i < arr_len && vec_len(items) <= BATCH_MAX_ITEMS) {
+        i = _json_ws(arr_ptr, arr_len, i);
+        if (i >= arr_len) { break; }
         var ch = load8(arr_ptr + i);
-        if (ch == 34) {
-            i = i + 1;
-            while (i < arr_len) {
-                var c2 = load8(arr_ptr + i);
-                if (c2 == 92) { i = i + 2; } else {
-                    if (c2 == 34) { break; }
-                    i = i + 1;
-                }
-            }
-            i = i + 1;
-        } else {
-            if (ch == 123 || ch == 91) {
-                if (depth == 0 && start < 0) { start = i; }
-                depth = depth + 1;
-                i = i + 1;
-            } else {
-                if (ch == 125 || ch == 93) {
-                    depth = depth - 1;
-                    i = i + 1;
-                    if (depth < 0) { break; }
-                    if (depth == 0 && start >= 0) {
-                        var slc = alloc_via(a, 16);
-                        store64(slc, arr_ptr + start);
-                        store64(slc + 8, i - start);
-                        vec_push_a(a, items, slc);
-                        start = 0 - 1;
-                    }
-                } else {
-                    i = i + 1;
-                }
-            }
-        }
+        if (ch == 44) { i = i + 1; continue; }
+        if (ch == 93 || ch == 125) { break; }
+        var e = _batch_value_end(arr_ptr, arr_len, i);
+        if (e < 0) { break; }
+        var slc = alloc_via(a, 16);
+        store64(slc, arr_ptr + i);
+        store64(slc + 8, e - i);
+        vec_push_a(a, items, slc);
+        i = e;
     }
     return items;
+}
+
+# The index just past the value at p[i], or -1 when it does not end inside the array. A word ends at the first byte that
+# cannot be in it.
+fn _batch_value_end(p, len, i) {
+    var ch = load8(p + i);
+    if (ch == 34) {
+        i = _json_quote_at(p, len, i);
+        if (i >= len) { return 0 - 1; }
+        return i + 1;
+    }
+    if (ch == 123 || ch == 91) {
+        var depth = 0;
+        while (i < len) {
+            ch = load8(p + i);
+            if (ch == 34) { i = _json_quote_at(p, len, i); }
+            if (ch == 123 || ch == 91) { depth = depth + 1; }
+            if (ch == 125 || ch == 93) {
+                depth = depth - 1;
+                if (depth == 0) { return i + 1; }
+            }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+    while (i < len) {
+        ch = load8(p + i);
+        if (ch == 44 || ch == 93 || ch == 125 || ch == 91 || ch == 123 || ch == 34 || _hw_blank(ch) == 1) { return i; }
+        i = i + 1;
+    }
+    return i;
 }
 
 # True if the request opts into async mode via a top-level "async": true.

@@ -286,11 +286,13 @@ fn _trace_all_zero(p, n) {
 
 # Find the incoming `traceparent` header in a raw HTTP request and validate its value. Returns a pointer to the
 # value's 55 characters inside buf, or 0 if absent or invalid. The header name is matched case-insensitively at a
-# line start.
+# line start, and only in the head: through 2.15.4 a request without the header had its whole body looked through, and a
+# line of the body could be taken for it.
 fn _trace_find(buf, buf_len) {
     var i = 0;
     while (i < buf_len - 12) {
         if (i == 0 || load8(buf + i - 1) == 10) {
+            if (i > 0 && (load8(buf + i) == 13 || load8(buf + i) == 10)) { return 0; }      # the blank line (2.15.5)
             if (_trace_ci_eq(buf + i, "traceparent:", 12) == 1) {
                 var j = i + 12;
                 while (j < buf_len && (load8(buf + j) == 32 || load8(buf + j) == 9)) { j = j + 1; }

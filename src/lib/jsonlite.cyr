@@ -116,21 +116,94 @@ fn _json_extract_str_in(body, len, key, keylen, buf, cap) {
     return buf;
 }
 
-# 2.10.2: a JSON string's body as the text it stands for, a fresh cstr. _json_extract_str and bayan's pairs keep a
+# 2.10.2: a JSON string's body p[0..n) as the text it stands for, in `a`. _json_extract_str and bayan's pairs keep a
 # value's escapes, which is right for one that goes back into JSON whole (a chat reply), and wrong for a value on its
 # way into a sentence: escaped again it reads `\\"`, and a clip can cut an escape in half. The stdlib's decoder takes
-# all of RFC 8259 §7: Ollama is written in Go, whose encoder writes `<` as `\u003c`.
-fn _json_text(raw) {
-    var t = str_json_unescape_cstr(raw, strlen(raw));
-    if (t == 0) { return ""; }
-    return t;
-}
-
-# _json_text of the string body p[0..n), in `a` (2.13.4). "" when `a` refuses.
+# all of RFC 8259 §7: Ollama is written in Go, whose encoder writes `<` as `\u003c`. "" when `a` refuses.
 fn _json_text_a(a, p, n) {
     var t = alloc_via(a, n + 1);
     if (t == 0) { return ""; }
     store8(t + _str_json_unesc_into(t, p, n), 0);
+    return t;
+}
+
+# ── A name a client sent (2.15.5) ──
+# The longest model name. It is kept with every audit entry, and a text column of patra's holds 255 bytes: a longer one
+# was not stored, and the stored chain had a hole.
+var MODEL_NAME_MAX = 255;
+
+# Whether p[0..n), the value of a request's "model" as it was sent, can be a model's name: 1 to MODEL_NAME_MAX bytes of
+# UTF-8, and no control byte. Chat, embeddings and speech ask here, the last two before they copy the name.
+fn model_name_ok(p, n) {
+    if (n <= 0 || n > MODEL_NAME_MAX) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 255;
+        if (c < 32) { return 0; }
+        var k = 1;
+        if (c > 127) { k = _pe_utf8_seq(p + i, n - i); }
+        if (k == 0) { return 0; }
+        i = i + k;
+    }
+    return 1;
+}
+
+# The name p[0..n), a "model" as it was sent, NUL-terminated in `a` as the rest of hoosh has one: JSON text, which goes
+# between quotes as it is, with nothing escaped that need not be. PHP writes a "/" as `\/`, and through 2.15.4 such a
+# name was no route's but a "*" one's, and had no price.
+fn model_name_a(a, p, n) {
+    var t = alloc_via(a, n + 1);
+    if (t == 0) { return ""; }
+    memcpy(t, p, n);
+    store8(t + n, 0);
+    if (_json_find(p, n, 92) < 0) { return t; }
+    var d = alloc_via(a, n + 1);
+    if (d == 0) { return t; }
+    var dn = _str_json_unesc_into(d, p, n);
+    var i = 0;
+    while (i < dn) {
+        if (load8(d + i) < 32) { return t; }        # no model's name; it stays what it is
+        i = i + 1;
+    }
+    var sb = sb_room_a(a, n + 1);
+    _json_escape_into(sb, d, dn);
+    return sb_cstr(sb);
+}
+
+# Where the byte c first is in p[0..n), or -1.
+fn _json_find(p, n, c) {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == c) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# The most of the text p[0..n) that is no more than `max` bytes and does not end inside a UTF-8 character.
+fn utf8_cut(p, n, max) {
+    if (n <= max) { return n; }
+    var k = max;
+    while (k > 0 && k > max - 4 && (load8(p + k) & 192) == 128) { k = k - 1; }
+    # Four bytes back and still no first byte: it is not UTF-8, and is cut where it is.
+    if ((load8(p + k) & 192) == 128) { return max; }
+    return k;
+}
+
+# The value `raw` as a sentence quotes it, in `a`: its text, cut at NAME_QUOTED_MAX bytes and then marked "...". A
+# client's value can be as long as its body is, and a refusal said all of it, from a copy on the heap for each.
+var NAME_QUOTED_MAX = 255;
+var NAME_QUOTED_READ = 2048;         # no escape is over 6 bytes for one of text: what is cut off is past the mark
+fn _json_quoted_a(a, raw) {
+    var n = strlen(raw);
+    if (n > NAME_QUOTED_READ) { n = NAME_QUOTED_READ; }
+    var t = alloc_via(a, n + 4);
+    if (t == 0) { return ""; }
+    store8(t + _str_json_unesc_into(t, raw, n), 0);
+    n = strlen(t);
+    if (n <= NAME_QUOTED_MAX) { return t; }
+    n = utf8_cut(t, n, NAME_QUOTED_MAX);
+    memcpy(t + n, "...", 4);
     return t;
 }
 
@@ -150,48 +223,6 @@ fn _json_extract_int(body, len, key, keylen) {
     var p = _json_value_pos(body, len, key, keylen);
     if (p < 0) { return 0; }
     return atoi(body + p);
-}
-
-# Scan a JSON object's bytes for a string field `"<key>":"<value>"`. Returns
-# a 16-byte {value_ptr(8), value_len(8)} for the value slice (escaped `\"`
-# preserved, quote-skipping mirrors the extractors above), or 0 when the key
-# is absent or its value is not a JSON string.
-# 2.11.2 (ADR 013): the record is in this thread's request arena (reqmem.cyr), released when its next job starts. Every
-# caller reads it where it gets it; through 2.11.1 each lookup kept 16 bytes on the heap, several per message of a
-# forwarded Anthropic or Gemini request. A per-token path uses _json_obj_str_field_in with a record on its stack.
-fn _json_obj_str_field(p, len, key, keylen) {
-    var r = alloc_via(req_arena(), 16);
-    if (r == 0) { return 0; }
-    return _json_obj_str_field_in(p, len, key, keylen, r);
-}
-
-# _json_obj_str_field into the caller's 16-byte record `out`: returns out, or 0.
-fn _json_obj_str_field_in(p, len, key, keylen, out) {
-    var i = 0;
-    while (i < len - keylen - 1) {
-        if (load8(p + i) == 34) {
-            if (memeq(p + i + 1, key, keylen) == 1) {
-                if (load8(p + i + 1 + keylen) == 34) {
-                    var j = i + 2 + keylen;
-                    while (j < len) {
-                        var c = load8(p + j);
-                        if (c == 32) { j = j + 1; continue; }
-                        if (c == 58) { j = j + 1; continue; }
-                        break;
-                    }
-                    if (j >= len) { return 0; }
-                    if (load8(p + j) != 34) { return 0; }
-                    var vs = j + 1;
-                    j = _json_quote_at(p, len, j);
-                    store64(out, p + vs);
-                    store64(out + 8, j - vs);
-                    return out;
-                }
-            }
-        }
-        i = i + 1;
-    }
-    return 0;
 }
 
 # Index just past the `}` matching the `{` at `start`. String-aware (braces
@@ -267,6 +298,9 @@ fn _top_key_value(body, len, key, keylen) {
 }
 
 # Index just past the close matching the `{`/`[` at `start` (string-aware).
+#
+# 2.15.5: a list of numbers is read eight bytes at once, as _json_quote_at reads a long string: an answer to an
+# embeddings request is megabytes of them, and what it took is said behind them (embed_tokens).
 fn _json_span_end(p, len, start) {
     var depth = 0;
     var i = start;
@@ -282,6 +316,24 @@ fn _json_span_end(p, len, start) {
             }
         }
         i = i + 1;
+        if (ch == 44 && i < len && load8(p + i) < 58 && load8(p + i) != 34) { i = _json_numbers_end(p, len, i); }
+    }
+    return i;
+}
+
+# Where the numbers from p[i] end: the first quote, `[`, `]`, `{` or `}`, or less than eight bytes before the end.
+fn _json_numbers_end(p, len, i) {
+    var lo = 0x0101010101010101;
+    var hi = 0x8080808080808080;
+    while (i + 8 <= len) {
+        var w = load64(p + i);
+        var q = w ^ 0x2222222222222222;
+        w = w | 0x2020202020202020;      # `[` to `{` and `]` to `}`, and no other byte to either
+        var o = w ^ 0x7B7B7B7B7B7B7B7B;
+        var c = w ^ 0x7D7D7D7D7D7D7D7D;
+        var z = (((q - lo) & ~q) | ((o - lo) & ~o) | ((c - lo) & ~c)) & hi;
+        if (z != 0) { return i + ((((z & (0 - z)) >> 7) * 0x0001020304050607) >> 56); }
+        i = i + 8;
     }
     return i;
 }
@@ -376,6 +428,10 @@ fn _json_next(p, len, i) {
     return i;
 }
 
+# Where a client's object opens in a body: at its first brace, as the chat's parser has it, so what is before it, such
+# as a byte order mark, is passed over. -1 when there is none.
+fn _json_body_at(p, len) { return _json_find(p, len, 123); }
+
 # The value of the object's own `name`, where the object opens at p[i]; -1 when it has none or p[i] opens no object.
 fn _json_own_value(p, len, i, name, namelen) {
     if (i < 0 || i >= len || load8(p + i) != 123) { return 0 - 1; }
@@ -391,7 +447,7 @@ fn _json_own_value(p, len, i, name, namelen) {
 # Span of the raw JSON value of `"<key>"` at the top of an object: a string, an
 # array or an object. out: ptr(8) len(8). Returns 1, or 0 when absent/malformed.
 fn _json_raw_value(body, len, key, keylen, out) {
-    var s = _json_value_pos(body, len, key, keylen);
+    var s = _json_own_value(body, len, _json_body_at(body, len), key, keylen);      # 2.15.5: it was the first anywhere
     if (s < 0 || s >= len) { return 0; }
     var c = load8(body + s);
     var e = 0 - 1;

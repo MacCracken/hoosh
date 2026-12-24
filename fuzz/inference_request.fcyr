@@ -1,12 +1,15 @@
 # Fuzz: how a chat request is read (2.15.4): src/lib/reqparse.cyr's req_index and what reads the settings it finds,
 # jsonlite.cyr's strings and spans, and compression.cyr's whitespace, themselves. Through 2.15.3 this file had copies of
-# the readers of before 2.6.9.
+# the readers of before 2.6.9. 2.15.5: and a batch's list, split into its items (batch_split.fcyr had a copy of that), and
+# a request's model.
 #
 # They take a client's bytes, find everything in one pass, and skip text a word at a time. The judge is the same rule a
 # byte and a key at a time, as 2.15.3 had it, written out below (_plain_*):
 #   - each setting is where a search for it alone finds it;
 #   - the messages, how many there are, and the tools are what a scan of each alone gives, and end inside the body;
-#   - a string ends, and its whitespace collapses, as a byte at a time has it.
+#   - a string ends, and its whitespace collapses, as a byte at a time has it;
+#   - a batch's items are the values right in its list, whole, one after another, and inside the body;
+#   - a model's name is no longer than it was sent, and is itself when it is read again.
 #
 # Exits non-zero only on a violation; a crash or hang is caught by CI's build+run under `timeout`.
 
@@ -49,11 +52,11 @@ include "src/lib/auth.cyr"
 include "src/lib/http_server.cyr"
 include "src/lib/jsonlite.cyr"
 include "src/lib/jsonsplice.cyr"
+include "src/lib/turns.cyr"
 include "src/lib/compact.cyr"
 include "src/lib/provider_err.cyr"
 include "src/lib/catalog.cyr"
 include "src/lib/outcome.cyr"
-include "src/lib/tentib_local.cyr"
 include "src/lib/svara_local.cyr"
 include "src/lib/urlparse.cyr"
 include "src/lib/mcp.cyr"
@@ -64,6 +67,7 @@ include "src/lib/route.cyr"
 include "src/lib/cache.cyr"
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"
+include "src/lib/tentib_local.cyr"
 include "src/lib/events.cyr"
 include "src/lib/hardware.cyr"
 include "src/lib/router.cyr"
@@ -74,7 +78,6 @@ include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
 include "src/lib/span.cyr"
 include "src/lib/otlp.cyr"
-include "src/lib/turns.cyr"
 include "src/lib/images.cyr"
 include "src/lib/toolsig.cyr"
 include "src/lib/gemini.cyr"
@@ -184,6 +187,53 @@ fn _plain_collapse(d, p, len) {
     return o;
 }
 
+fn _plain_is(items, n, from, end) {
+    if (n >= vec_len(items)) { return 0; }
+    var it = vec_get(items, n);
+    return load64(it) == from && load64(it + 8) == end - from;
+}
+
+# The items of the list at p[i], as _batch_split_a should give them: `items` has them in this order, and no more.
+fn _plain_items(p, len, i, items) {
+    var depth = 0;
+    var from = 0;
+    var n = 0;
+    while (i < len) {
+        var c = load8(p + i);
+        var at = i;
+        if (c == 34) {
+            i = _plain_quote(p, len, i);
+            if (depth == 1) {
+                if (i >= len) { break; }
+                if (_plain_is(items, n, p + at, p + i + 1) == 0) { return 0; }
+                n = n + 1;
+            }
+        } elif (c == 123 || c == 91) {
+            if (depth == 1) { from = i; }
+            depth = depth + 1;
+        } elif (c == 125 || c == 93) {
+            depth = depth - 1;
+            if (depth == 0) { break; }
+            if (depth == 1) {
+                if (_plain_is(items, n, p + from, p + i + 1) == 0) { return 0; }
+                n = n + 1;
+            }
+        } elif (depth == 1 && c != 44 && c != 32 && c != 9 && c != 10 && c != 13) {
+            # a word: up to the first byte that ends one
+            while (i + 1 < len) {
+                c = load8(p + i + 1);
+                if (c == 44 || c == 34 || c == 32 || c == 9 || c == 10 || c == 13) { break; }
+                if (c == 123 || c == 91 || c == 125 || c == 93) { break; }
+                i = i + 1;
+            }
+            if (_plain_is(items, n, p + at, p + i + 1) == 0) { return 0; }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n == vec_len(items);
+}
+
 fn _bad(what, p, len) {
     println(what);
     sys_write(1, p, len);
@@ -240,6 +290,25 @@ fn _check(p, len) {
         i = i + 1;
     }
     req_arena_begin();
+    i = 0;
+    while (i < len && load8(p + i) != 91) { i = i + 1; }
+    if (_plain_items(p, len, i, _batch_split_a(req_arena(), p, len)) == 0) { _bad("batch items", p, len); }
+    var list = _batch_extract_requests_a(req_arena(), p, len);
+    if (list != 0) {
+        if (load64(list) < p || load64(list) + load64(list + 8) > p + len) { _bad("batch list", p, len); }
+    }
+    i = 0;
+    while (i < len) {
+        var q = _plain_quote(p, len, i);
+        if (load8(p + i) == 34 && q < len) {
+            var name = model_name_a(req_arena(), p + i + 1, q - i - 1);
+            var nl = strlen(name);
+            if (nl > q - i - 1) { _bad("name", p, len); }
+            if (streq(name, model_name_a(req_arena(), name, nl)) == 0) { _bad("name again", p, len); }
+            i = q;
+        }
+        i = i + 1;
+    }
     var r = compress_ws_json_a(req_arena(), p, len);
     var o = _plain_collapse(_room, p, len);
     if (load64(r + 8) != o || memeq(load64(r), _room, o) == 0) { _bad("collapse", p, len); }
@@ -281,6 +350,8 @@ fn main() {
     vec_push(corpus, "{\"content\":\"a trailing escape in a long enough text\\\\\",\"stream\":\"\\");
     vec_push(corpus, "{\"messages\":[{]},\"tools\":[}],\"stream\":1}}}{\"tools\":[1");
     vec_push(corpus, "}]}]}]}][[{{\"messages\":[{");
+    vec_push(corpus, "{\"requests\":[null, {} ,\"a ] \\\" b\",-1.5e3 ,[7],true]}");
+    vec_push(corpus, "{\"requests\":[{\"x\":[1,[2,[3]]]},{},[{}],\"]}\\\"\",{\"model\":\"a\\/b\\u00e9\\ud83d\\u0001\"}]}");
 
     # Every seed cut at every byte, then with a few of its bytes changed.
     var alphabet = "{}[]\":,\\ \n0a-.tn\xA2\xDC#";
@@ -331,6 +402,8 @@ fn main() {
     vec_push(pieces, "\"temperature\"");
     vec_push(pieces, "\"tool_choice\":\"auto\"");
     vec_push(pieces, "\"reasoning_effort\":");
+    vec_push(pieces, "\"requests\":[");
+    vec_push(pieces, "\\/\\u002f\\");
     var rb = alloc(1024);
     var len = 0;
     var iter = 0;

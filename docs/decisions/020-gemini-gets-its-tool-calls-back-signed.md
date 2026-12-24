@@ -43,6 +43,19 @@ returned the same two ways, so `toolsig.cyr` holds it as well:
 - **A call may have 256 KB,** where a signature had 32. What is kept is in pieces of 2 KB, 16384 of them, so the 32 MB stay the bound
   whatever the lengths are.
 
+## Update (2.15.5): a tool's schema is sent as JSON Schema
+
+OpenAI's and Anthropic's tools are described in JSON Schema, and hoosh put that into Gemini's `parameters`. That field is Google's own `Schema`, which has only a part
+of it, and an unknown word is a 400 for the whole request: `additionalProperties`, which OpenAI's strict mode insists on, `$ref` and `$defs`, `const`, a `type` that
+is a list. It goes into `parametersJsonSchema` now, which takes JSON Schema.
+
+This was found and checked without a key, because Google judges a request's form before its key: one that is well formed is refused for the key, and one that is not
+for its form. Of 95 requests of every kind that hoosh sends, the 41 with a strict tool were refused for their form before, and none after. What a model
+makes of such a schema has not been tried.
+
+- **Taking out what `parameters` does not know** was the other way. The model would then not be told what the client had asked for, and a list of words has
+  to be kept up with Google's.
+
 ## Alternatives
 
 - **The client's copy alone.** agnosai writes a message again from its own types, and thoth puts a streamed one together

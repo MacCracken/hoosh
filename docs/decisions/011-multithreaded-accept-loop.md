@@ -195,3 +195,25 @@ What a request changes outside the lock has its own way to be safe: the rate lim
 add, what was learned of a model a compare-and-swap.
 
 The order in which a request is checked is the same, so a client with two faults is told of the same one first.
+
+## Update (2.15.5): a request comes whole, and in its time
+
+A worker reads the request it serves, so a client decided how long a worker was held: 30 seconds for each read, however little came with
+it. Sixteen clients that sent a byte now and then stopped the gateway, and needed no token.
+
+- **There is a limit for the whole of each part:** 5 seconds for the first byte, 30 for the head, and for the body 30 and one more for each
+  64 KB. In a body no single silence may be longer than 30 seconds, so a client that has gone is not waited for to the end of that. A request that
+  is not whole by then is answered 408 and not run. An answer to a slow reader has 30 seconds and one more for each
+  16 KB.
+- **The head is read to its end before anything in it is judged.** It was judged by what the first read had brought, so a request in two
+  pieces could be refused for a token that was on its way. A head over 64 KB is a 431.
+- **A token is asked for before the body is waited for.**
+- **A request ends where its `Content-Length` says.** What came behind it was taken as part of the body.
+- **A connection on which nothing comes** holds a worker for its 5 seconds. Many of them still delay others: with 16 workers, about a
+  third of a second for each one.
+- **Without a file descriptor to spare,** the accept loop waits a little and says so in the log. It had taken a whole core.
+- **No socket is passed on to a program that a tool starts** (close-on-exec), so such a program does not hold another client's stream open.
+
+**A reload is one step** (`config_reload`), whether a signal or a request asked for it. The file is read and checked whole before anything of
+it is stored (`_config_check`), and one that is refused changes nothing: the endpoint answers 500 and the log says why. A pool that is in both
+files keeps what it has used.

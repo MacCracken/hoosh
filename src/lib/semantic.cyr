@@ -152,9 +152,7 @@ fn semantic_remove(key) {
     var i = 0;
     while (i < count) {
         var e = vec_get(_sem_entries, i);
-        # streq, not pointer equality: the caller passes a freshly allocated
-        # sha256_hex cstr, so `load64(e) == key` never matched and the
-        # expired-on-read removal path was dead.
+        # By the text, not the pointer: the cache passes its own copy of the key, and an entry may hold another.
         if (streq(load64(e), key) == 0) {
             if (w != i) { vec_set(_sem_entries, w, e); }
             w = w + 1;

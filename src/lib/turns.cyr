@@ -48,7 +48,8 @@ fn _turn_role(p, len, i) {
     return TR_USER;
 }
 
-# The message object p[0..len) into `t` (TURN_SIZE bytes).
+# The message object that opens at p into `t` (TURN_SIZE bytes). Returns its length, or -1 when it is not one whole
+# object in p[0..len): `t` has what was read up to there, and `len` for its length.
 fn turn_read(p, len, t) {
     memset(t, 0, TURN_SIZE);
     store64(t + TURN_P, p);
@@ -57,7 +58,8 @@ fn turn_read(p, len, t) {
     store64(t + TURN_CALLS, 0 - 1);
     var key[16];
     var named = 0;                    # the thinking came as reasoning_content
-    var i = _json_member(p, len, 1, &key);
+    var e = 1;                        # past the last member
+    var i = _json_member(p, len, e, &key);
     while (i >= 0) {
         if (_key_is(&key, "role") == 1) { store64(t + TURN_ROLE, _turn_role(p, len, i)); }
         elif (_key_is(&key, "content") == 1) { store64(t + TURN_CONTENT, i); }
@@ -71,9 +73,13 @@ fn turn_read(p, len, t) {
         elif (_key_is(&key, "reasoning") == 1) { if (named == 0) { _oc_str_at(p, len, i, t + TURN_THINK); } }
         elif (_key_is(&key, "tool_call_id") == 1) { _oc_str_at(p, len, i, t + TURN_ID); }
         elif (_key_is(&key, "name") == 1) { _oc_str_at(p, len, i, t + TURN_NAME); }
-        i = _json_member(p, len, _json_value_end(p, len, i), &key);
+        e = _json_value_end(p, len, i);
+        i = _json_member(p, len, e, &key);
     }
-    return 0;
+    e = _json_ws(p, len, e);
+    if (e >= len || load8(p + e) != 125) { return 0 - 1; }
+    store64(t + TURN_LEN, e + 1);
+    return e + 1;
 }
 
 # The messages array in p[0..len): `i = turn_next(p, len, turns_open(p, len), t)` reads the first message into `t`, and
@@ -88,6 +94,9 @@ fn turn_next(p, len, i, t) {
     i = _json_ws(p, len, i);
     if (i < len && load8(p + i) == 44) { i = _json_ws(p, len, i + 1); }
     if (i >= len || load8(p + i) != 123) { return 0 - 1; }
+    # 2.15.5: where its members end is where it ends. It was looked for first, which read each message twice.
+    var n = turn_read(p + i, len - i, t);
+    if (n > 0) { return i + n; }
     var e = _json_span_end(p, len, i);
     turn_read(p + i, e - i, t);
     return e;

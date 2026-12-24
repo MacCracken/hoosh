@@ -1,16 +1,18 @@
 # wq.cyr — the worker pool's work queue and its job constructors (split out of pool.cyr in 2.9.20).
 #
-# The accept loop pushes one JOB_CONN per connection, batch.cyr one JOB_BATCH_ITEM per item, the OTLP exporter a
-# JOB_OTLP_EXPORT, and catalog_fetch.cyr its own JOB_CATALOG_REFRESH (3); pool.cyr's workers pop them and job_process
+# The accept loop pushes one JOB_CONN per connection, batch.cyr one JOB_BATCH_ITEM per item of an async batch and
+# JOB_BATCH_TICKETs for a sync one, the OTLP exporter a JOB_OTLP_EXPORT, and catalog_fetch.cyr its own
+# JOB_CATALOG_REFRESH (3); pool.cyr's workers pop them and job_process
 # dispatches on the type word. Nothing here touches a socket or a handler, so tests/hoosh.tcyr includes this file
 # and runs the real ring: through 2.9.19 it tested a copy of the ring arithmetic, without the lock or wq_done.
 #
 # Requires: alloc, store64/load64, chan_* (lib/thread.cyr), atomic_* (lib/atomic.cyr), mutex_* (lib/sync.cyr),
-# str_builder (wq_status_json), trace.cyr and reqmem.cyr (job_begin, 2.10.3).
+# str_builder (wq_status_json), trace.cyr and reqmem.cyr (job_begin, 2.10.3), auth.cyr (AUTH_IDENT_SLOT, 2.15.5).
 
 var JOB_CONN = 0;
 var JOB_BATCH_ITEM = 1;
 var JOB_OTLP_EXPORT = 2;
+var JOB_BATCH_TICKET = 4;   # 2.15.5: [type, batch]: run the batch's next item that nobody has begun, if there is one
 
 # ── Work queue: one of the stdlib's channels, a bounded ring that a worker can wait on ──
 # 2.13.3. Through 2.13.2 the ring was hoosh's own and had nothing to wait on, so an idle worker looked every
@@ -64,7 +66,7 @@ fn wq_push(job) {
     return 0;
 }
 
-# The next job, or 0 when there is none: for the barrier of a sync batch, which steals work while it waits.
+# The next job, or 0 when there is none: for a serial backend (wq_serial_turn).
 fn wq_pop() { return chan_try_recv(_wq); }
 
 # The next job, waiting for one: a worker's.
@@ -79,8 +81,8 @@ fn wq_done() {
 # A serial thread backend (THREADS_CONCURRENT = 0, AGNOS today): thread_create runs its body inline, so a body
 # that loops forever never returns to its caller, and hoosh, which logs that it is serving before any of this,
 # never reached sock_accept. So on such a target no forever-thread starts, no worker exists, and the accept loop
-# is the one thread there is: it runs each job itself. Requests are served one at a time, a batch still drains
-# through its own work-stealing barrier, and nothing runs on a timer: pool_start says so. `process` is
+# is the one thread there is: it runs each job itself. Requests are served one at a time, a batch's items are run by
+# whoever waits for them (batch.cyr), and nothing runs on a timer: pool_start says so. `process` is
 # job_process, since this file touches no handler. Returns 1 when a job ran, and is a no-op with real workers.
 fn wq_serial_turn(process) {
     if (THREADS_CONCURRENT != 0) { return 0; }
@@ -151,15 +153,17 @@ fn job_conn_release(j) {
 }
 
 # A batch item: [type, req_ptr, req_len, result_slot, completed_ctr, failed_ctr, trace_in].
-# completed_ctr / failed_ctr are absolute addresses of atomic counters (the batch
-# barrier reads completed_ctr; failed_ctr may be 0 to skip failure accounting).
+# completed_ctr / failed_ctr are absolute addresses of atomic counters (whoever waits
+# for the batch reads completed_ctr; failed_ctr may be 0 to skip failure accounting).
 # trace_in (2.10.3) is the submitting request's inbound traceparent, a copy the batch owns, or 0: the item's span is a
 # child of the caller's span, or a root.
 # client (2.13.2) is the descriptor of the client that waits for the batch, open until every item is done, or -1 for an
 # async batch, which nobody waits for.
+# ident (2.15.5) is the identity of who posted the batch (auth.cyr), under which its item is answered from the response
+# cache and kept there.
 # 2.15.2: written at `j`, JOB_BATCH_SIZE bytes in the batch's own block (batchstate.cyr); it was a heap block per item.
-const JOB_BATCH_SIZE = 64;
-fn job_batch_item_at(j, req_ptr, req_len, slot, completed_ctr, failed_ctr, trace_in, client) {
+const JOB_BATCH_SIZE = 72;
+fn job_batch_item_at(j, req_ptr, req_len, slot, completed_ctr, failed_ctr, trace_in, client, ident) {
     store64(j, JOB_BATCH_ITEM);
     store64(j + 8, req_ptr);
     store64(j + 16, req_len);
@@ -168,6 +172,7 @@ fn job_batch_item_at(j, req_ptr, req_len, slot, completed_ctr, failed_ctr, trace
     store64(j + 40, failed_ctr);
     store64(j + 48, trace_in);
     store64(j + 56, client);
+    store64(j + 64, ident);
     return j;
 }
 
@@ -182,9 +187,15 @@ fn job_trace_begin(job) {
 
 # 2.10.3: what every job does before job_process runs it: its own trace context, and the thread's request arena
 # released (reqmem.cyr). Whatever the thread's last job built there is dead: what it handed a keeper was copied.
-# A sync batch's barrier runs jobs on the submitting thread, so the batch handler holds nothing in the arena.
+# The worker that serves a sync batch runs items of it too, so the batch handler holds nothing in the arena meanwhile.
+# 2.15.5: and whom it works for. A batch item runs for whoever posted the batch, and every other job for nobody until
+# auth_check says for whom. Through 2.15.4 the slot was left as the worker's last connection had it, so a batch item was
+# answered from another caller's cached answers, and its own answer was kept among them.
 fn job_begin(job) {
     job_trace_begin(job);
+    var who = 0;
+    if (load64(job) == JOB_BATCH_ITEM) { who = load64(job + 64); }
+    thread_local_set(AUTH_IDENT_SLOT, who);
     req_arena_begin();
     return 0;
 }

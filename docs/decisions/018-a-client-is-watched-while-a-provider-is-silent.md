@@ -47,3 +47,19 @@ included.
 - **A short socket timeout, and try again.** It works on plaintext. Inside TLS a timeout in the middle of a record is a
   failed connection.
 - **More workers.** It takes more clients to stop the gateway, and nothing else changes.
+
+## Update (2.15.5): why an answer did not come
+
+A request that got no whole answer was asked again, whatever the reason. After 300 silent seconds that is a prompt paid for up to four
+times, and twenty minutes of a worker's. What became of it is now one of these (`_forward_lost`, `src/lib/provider.cyr`):
+
+| | Asked again | The client reads |
+|---|---|---|
+| no connection, or one that was closed at once | yes | provider backend unreachable |
+| an answer that was cut, or is no HTTP | yes | the provider's answer was cut before it ended, or is not HTTP |
+| nothing for 300 seconds | no | the provider did not answer within 300 s |
+| more than 8 MiB | no | the provider's answer is longer than 8 MiB |
+
+**A plain-http answer has an end:** its `Content-Length`, its last chunk, or the close of the connection when it gives neither. One that ended
+before that was taken for whole, given to the client as a 200, and cached. The end is also where hoosh stops waiting, so a provider that
+leaves its connection open no longer costs 300 seconds.

@@ -1,6 +1,6 @@
 # outcome.cyr — how a completion ENDED, and what it used, as the provider said (2.8.0).
-# Requires: jsonlite.cyr (_json_value_pos, _json_extract_str_in, _json_extract_int), provider_err.cyr
-#           (sb_add_chat_head), string + str (lib). Nothing that reaches `_router`, so tests include it for real.
+# Requires: jsonlite.cyr (_json_value_pos, _json_own_value), provider_err.cyr (sb_add_chat_head, _pe_own_text), string +
+#           str (lib). Nothing that reaches `_router`, so tests include it for real.
 #
 # Two things every OpenAI-compatible client reads off a completion, which hoosh did not carry through 2.7.1:
 #
@@ -31,17 +31,6 @@ fn outcome_finish_name(f) {
     return "stop";
 }
 
-# Does p[0..len) contain `needle`?
-fn _oc_has(p, len, needle) {
-    var nl = strlen(needle);
-    var i = 0;
-    while (i + nl <= len) {
-        if (memeq(p + i, needle, nl) == 1) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
-
 fn _oc_is(s, want) {
     if (s == 0) { return 0; }
     return streq(s, want);
@@ -59,8 +48,11 @@ fn outcome_finish_anthropic(raw) {
     return FIN_STOP;
 }
 
-# Gemini finishReason: STOP, MAX_TOKENS, and a family of safety stops.
+# Gemini finishReason: STOP, MAX_TOKENS, a family of safety stops, and words for a reply that failed, such as
+# MALFORMED_FUNCTION_CALL. 2.15.5: any word not known here is one of those. They were an end like STOP, so a client had
+# an empty answer that was whole, and the cache kept it. FINISH_REASON_UNSPECIFIED is no word at all.
 fn outcome_finish_gemini(raw) {
+    if (_oc_is(raw, "STOP") == 1) { return FIN_STOP; }
     if (_oc_is(raw, "MAX_TOKENS") == 1) { return FIN_LENGTH; }
     if (_oc_is(raw, "SAFETY") == 1) { return FIN_CONTENT_FILTER; }
     if (_oc_is(raw, "RECITATION") == 1) { return FIN_CONTENT_FILTER; }
@@ -68,9 +60,12 @@ fn outcome_finish_gemini(raw) {
     if (_oc_is(raw, "PROHIBITED_CONTENT") == 1) { return FIN_CONTENT_FILTER; }
     if (_oc_is(raw, "SPII") == 1) { return FIN_CONTENT_FILTER; }
     if (_oc_is(raw, "IMAGE_SAFETY") == 1) { return FIN_CONTENT_FILTER; }
+    if (_oc_is(raw, "IMAGE_PROHIBITED_CONTENT") == 1) { return FIN_CONTENT_FILTER; }
+    if (_oc_is(raw, "IMAGE_RECITATION") == 1) { return FIN_CONTENT_FILTER; }
+    if (_oc_is(raw, "LANGUAGE") == 1) { return FIN_CONTENT_FILTER; }
     if (raw == 0) { return FIN_NONE; }
-    if (strlen(raw) == 0) { return FIN_NONE; }
-    return FIN_STOP;
+    if (strlen(raw) == 0 || _oc_is(raw, "FINISH_REASON_UNSPECIFIED") == 1) { return FIN_NONE; }
+    return FIN_ERROR;
 }
 
 # How a Gemini reply, or one chunk of its stream, says it finished. 2.13.1: a prompt Gemini blocks has no candidate, and
@@ -79,7 +74,7 @@ fn outcome_gemini_finish(data, dlen) {
     var i = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "promptFeedback", 14);
     if (_json_own_value(data, dlen, i, "blockReason", 11) >= 0) { return FIN_CONTENT_FILTER; }
     var fw[64];
-    return outcome_finish_gemini(_json_extract_str_in(data, dlen, "finishReason", 12, &fw, 64));
+    return outcome_finish_gemini(outcome_finish_word(data, dlen, FW_GEMINI, &fw));
 }
 
 # OpenAI-compatible finish_reason, and Ollama's done_reason, which uses the same words. 2.14.2: and those by which a
@@ -98,14 +93,34 @@ fn outcome_finish_openai(raw) {
     return FIN_STOP;
 }
 
-# The word an OpenAI-shaped reply or chunk ends with, its first choice's own, or Ollama's (`ollama` = 1), as a cstr in
-# the 64 bytes at `buf`; 0 when there is none. 2.14.2: it was the first of that name at any depth, which can be an
-# argument of a tool call.
-fn outcome_finish_word(p, len, ollama, buf) {
-    var i = 0 - 1;
-    if (ollama == 1) { i = _json_own_value(p, len, _json_ws(p, len, 0), "done_reason", 11); }
-    else { i = _json_own_value(p, len, _oc_first_choice(p, len), "finish_reason", 13); }
+# Whose word outcome_finish_word looks for.
+enum FinishShape {
+    FW_OPENAI = 0;
+    FW_OLLAMA = 1;
+    FW_GEMINI = 2;       # 2.15.5
+}
+
+# The word an OpenAI-shaped reply or chunk ends with, its first choice's own, or Ollama's or Gemini's (`shape`), as a
+# cstr in the 64 bytes at `buf`; 0 when there is none. 2.14.2: it was the first of that name at any depth, which can be
+# an argument of a tool call.
+fn outcome_finish_word(p, len, shape, buf) {
+    if (shape == FW_OLLAMA) { return _oc_own_word(p, len, _json_ws(p, len, 0), "done_reason", 11, buf); }
+    if (shape == FW_GEMINI) {
+        return _oc_own_word(p, len, _oc_first_of(p, len, "candidates", 10), "finishReason", 12, buf);
+    }
+    return _oc_own_word(p, len, _oc_first_choice(p, len), "finish_reason", 13, buf);
+}
+
+# How an Anthropic reply, or the `delta` of a message_delta, says it finished, where that object opens at p[i].
+fn outcome_anthropic_finish(p, len, i) {
+    var fw[64];
+    return outcome_finish_anthropic(_oc_own_word(p, len, i, "stop_reason", 11, &fw));
+}
+
+# The object's own string `name`, where the object opens at p[i], as a cstr in the 64 bytes at `buf`, or 0.
+fn _oc_own_word(p, len, i, name, namelen, buf) {
     var s[16];
+    i = _json_own_value(p, len, i, name, namelen);
     if (i < 0 || _oc_str_at(p, len, i, &s) == 0) { return 0; }
     var n = load64(&s + 8);
     if (n > 63) { n = 63; }
@@ -114,9 +129,26 @@ fn outcome_finish_word(p, len, ollama, buf) {
     return buf;
 }
 
-# What a client is told of a reply that ended with `word` (FIN_ERROR) and no error beside it, in `a`.
+# What a client is told of the reply or chunk p[0..len) that ended with a word for an error and has no error beside it,
+# in `a`. 2.15.5: with Gemini's finishMessage, which says more than its word.
+fn outcome_broke_said(a, p, len, shape) {
+    var fw[64];
+    var said = outcome_broke_text(a, outcome_finish_word(p, len, shape, &fw));
+    if (shape != FW_GEMINI) { return said; }
+    var why = _pe_clip(_pe_own_text(a, p, len, _oc_first_of(p, len, "candidates", 10), "finishMessage", 13));
+    if (strlen(why) == 0) { return said; }
+    var sb = sb_room_a(a, strlen(said) + strlen(why) + 8);
+    str_builder_add_cstr(sb, said);
+    str_builder_add_cstr(sb, ": ");
+    str_builder_add_cstr(sb, why);
+    return sb_cstr(sb);
+}
+
+# The same of the word alone.
 fn outcome_broke_text(a, word) {
-    if (streq(word, "error") == 1) { return "the provider ended the reply with an error and gave no reason"; }
+    if (word == 0 || streq(word, "error") == 1) {
+        return "the provider ended the reply with an error and gave no reason";
+    }
     var sb = sb_room_a(a, 128);
     str_builder_add_cstr(sb, "the provider broke off the reply: ");
     str_builder_add_cstr(sb, word);
@@ -138,7 +170,7 @@ fn outcome_finish_final(f, tools) {
 #   +8  completion tokens    -1 until a frame reports them
 #   +16 finish               FIN_* (FIN_NONE until the provider says)
 #   +24 tools                1 once a tool call was forwarded
-#   +32 started              bitmask of Anthropic content-block indices whose tool_use START was forwarded (0..62)
+#   +32 calls                the Anthropic tool calls that have started, the latest first (TC_*)
 #   +40 orphans              input_json_delta fragments dropped because their block's start never was
 #   +48 cache reads          of the prompt tokens, those read from the provider's cache (2.13.0), 0 until reported
 #   +56 cache writes         ... and those written to it
@@ -152,7 +184,7 @@ enum OutcomeField {
     OC_CTOK    = 8;
     OC_FINISH  = 16;
     OC_TOOLS   = 24;
-    OC_STARTED = 32;
+    OC_CALLS   = 32;
     OC_ORPHANS = 40;
     OC_CREAD   = 48;
     OC_CWRITE  = 56;
@@ -181,7 +213,7 @@ fn outcome_reset(st) {
     store64(st + OC_CTOK, 0 - 1);
     store64(st + OC_FINISH, FIN_NONE);
     store64(st + OC_TOOLS, 0);
-    store64(st + OC_STARTED, 0);
+    store64(st + OC_CALLS, 0);
     store64(st + OC_ORPHANS, 0);
     store64(st + OC_CREAD, 0);
     store64(st + OC_CWRITE, 0);
@@ -252,12 +284,62 @@ fn outcome_has_usage(st) {
 }
 
 # The integer at `"key"` when the key is present (a frame without it leaves the count alone), else -1.
-fn _oc_int(data, dlen, key, keylen) {
-    if (_json_value_pos(data, dlen, key, keylen) < 0) { return 0 - 1; }
-    var n = _json_extract_int(data, dlen, key, keylen);
-    if (n < 0) { return 0 - 1; }
+fn _oc_int(data, dlen, key, keylen) { return _oc_count_at(data, dlen, _json_value_pos(data, dlen, key, keylen)); }
+
+# The object's own count `name`, where the object opens at p[i], else -1 (2.15.5). Anthropic, Gemini and Ollama have a
+# tool call's arguments as JSON, before the reply's counts. So where the first count of that name anywhere was read, an
+# argument called `input_tokens` was what the request was charged.
+fn _oc_own_count(p, len, i, name, namelen) { return _oc_count_at(p, len, _json_own_value(p, len, i, name, namelen)); }
+
+# The usage of a reply or an event in OpenAI's shape, else -1: its own, or where some have it when that is not there or
+# null: Moonshot in the choice, and Groq has had it in `x_groq` (2.15.5).
+fn _oc_openai_usage(p, len) {
+    var top = _json_ws(p, len, 0);
+    var u = _json_own_value(p, len, top, "usage", 5);
+    if (u >= 0 && load8(p + u) == 123) { return u; }
+    u = _json_own_value(p, len, _oc_first_choice(p, len), "usage", 5);
+    if (u >= 0 && load8(p + u) == 123) { return u; }
+    return _json_own_value(p, len, _json_own_value(p, len, top, "x_groq", 6), "usage", 5);
+}
+
+# The completion tokens of the usage at p[u] in OpenAI's shape, else -1. OpenAI's count has the reasoning in it. xAI's
+# has it beside it, at the same price, and only in the total (2.15.5: what Grok thought was in no count, and it is most
+# of what a short answer costs). So it is added where the total says that it is not in.
+fn _oc_openai_ctok(p, len, u) {
+    var c = _oc_own_count(p, len, u, "completion_tokens", 17);
+    if (c < 0) { return c; }
+    var r = _oc_own_count(p, len, _json_own_value(p, len, u, "completion_tokens_details", 25), "reasoning_tokens", 16);
+    if (r <= 0) { return c; }
+    var total = _oc_own_count(p, len, u, "total_tokens", 12);
+    if (total == _oc_own_count(p, len, u, "prompt_tokens", 13) + c + r) { return c + r; }
+    return c;
+}
+
+# The number at p[v] as a count, or -1 where there is none (v < 0), or it is null or below zero. It writes nothing: a
+# usage is read inside the reply, and the byte after it is the reply's.
+fn _oc_count_at(p, len, v) {
+    if (v < 0) { return 0 - 1; }
+    var n = 0 - 1;
+    while (v < len) {
+        var d = (load8(p + v) & 255) - 48;
+        if (d < 0 || d > 9) { break; }
+        if (n < 0) { n = 0; }
+        if (n < 1000000000000) { n = n * 10 + d; }
+        v = v + 1;
+    }
     return n;
 }
+
+# Where the usage of an Anthropic reply or event opens in p[0..len): its own, or its message's in message_start; or -1.
+fn _oc_anthropic_usage(p, len) {
+    var top = _json_ws(p, len, 0);
+    var u = _json_own_value(p, len, top, "usage", 5);
+    if (u >= 0) { return u; }
+    return _json_own_value(p, len, _json_own_value(p, len, top, "message", 7), "usage", 5);
+}
+
+# Where Gemini's usageMetadata opens, or -1.
+fn _oc_gemini_usage(p, len) { return _json_own_value(p, len, _json_ws(p, len, 0), "usageMetadata", 13); }
 
 fn _oc_set_if(st, off, n) {
     if (n >= 0) { store64(st + off, n); }
@@ -279,18 +361,22 @@ fn _oc_set_if(st, off, n) {
 #   Gemini      cachedContentTokenCount, inside promptTokenCount
 #
 # Fills out[0] reads, out[8] writes, out[16] writes for an hour; a count the body lacks is -1. `kind`: 0 the OpenAI
-# family, 1 Anthropic, 2 Gemini.
+# family, 1 Anthropic, 2 Gemini, 3 Ollama's own shape, which has none (2.15.5).
 fn outcome_cache_counts(data, dlen, kind, out) {
+    store64(out, 0 - 1);
     store64(out + 8, 0 - 1);
     store64(out + 16, 0 - 1);
+    if (kind == 3) { return 0; }
     if (kind == 1) {
-        store64(out, _oc_int(data, dlen, "cache_read_input_tokens", 23));
-        store64(out + 8, _oc_int(data, dlen, "cache_creation_input_tokens", 27));
-        store64(out + 16, _oc_int(data, dlen, "ephemeral_1h_input_tokens", 25));
+        var u = _oc_anthropic_usage(data, dlen);
+        store64(out, _oc_own_count(data, dlen, u, "cache_read_input_tokens", 23));
+        store64(out + 8, _oc_own_count(data, dlen, u, "cache_creation_input_tokens", 27));
+        u = _json_own_value(data, dlen, u, "cache_creation", 14);
+        store64(out + 16, _oc_own_count(data, dlen, u, "ephemeral_1h_input_tokens", 25));
         return 0;
     }
     if (kind == 2) {
-        store64(out, _oc_int(data, dlen, "cachedContentTokenCount", 23));
+        store64(out, _oc_own_count(data, dlen, _oc_gemini_usage(data, dlen), "cachedContentTokenCount", 23));
         return 0;
     }
     var hit = _oc_int(data, dlen, "cached_tokens", 13);
@@ -344,12 +430,13 @@ fn outcome_add_cache_usage(sb, cread, cwrite) {
 # well, of the token or so there is by then, which is no count of the reply and is not read (2.13.1). A thinking block
 # is noted where it opens: what follows may be a summary of the thinking, or nothing, and all of it is billed.
 fn outcome_feed_anthropic(st, data, dlen) {
-    var is_start = _oc_has(data, dlen, "\"message_start\"");
-    var is_delta = _oc_has(data, dlen, "\"message_delta\"");
-    if (is_start == 0 && is_delta == 0) {
-        if (_oc_has(data, dlen, "\"content_block_start\"") == 1) {
-            var block = _json_own_value(data, dlen, _json_ws(data, dlen, 0), "content_block", 13);
-            var ts[16];
+    var top = _json_ws(data, dlen, 0);
+    var ts[16];
+    if (_oc_own_str(data, dlen, top, "type", 4, &ts) == 0) { return 0; }
+    var is_delta = _span_is(&ts, "message_delta");
+    if (is_delta == 0 && _span_is(&ts, "message_start") == 0) {
+        if (_span_is(&ts, "content_block_start") == 1) {
+            var block = _json_own_value(data, dlen, top, "content_block", 13);
             store64(&ts + 8, 0);
             block = _json_own_value(data, dlen, block, "type", 4);
             if (block >= 0) { _oc_str_at(data, dlen, block, &ts); }
@@ -360,16 +447,16 @@ fn outcome_feed_anthropic(st, data, dlen) {
     }
     # What is left of the prompt, and the cached parts beside it. A later event may repeat any of them, so the part that
     # was not cached is worked out from the total before the total is made again.
-    var left = _oc_int(data, dlen, "input_tokens", 12);
+    var usage = _oc_anthropic_usage(data, dlen);
+    var left = _oc_own_count(data, dlen, usage, "input_tokens", 12);
     if (left < 0 && load64(st + OC_PTOK) >= 0) {
         left = load64(st + OC_PTOK) - load64(st + OC_CREAD) - load64(st + OC_CWRITE);
     }
     _oc_cache(st, data, dlen, 1);
     if (left >= 0) { store64(st + OC_PTOK, left + load64(st + OC_CREAD) + load64(st + OC_CWRITE)); }
     if (is_delta == 1) {
-        _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "output_tokens", 13));
-        var fw[64];                        # 2.11.2: on the stack (ADR 013), as every word below
-        var f = outcome_finish_anthropic(_json_extract_str_in(data, dlen, "stop_reason", 11, &fw, 64));
+        _oc_set_if(st, OC_CTOK, _oc_own_count(data, dlen, usage, "output_tokens", 13));
+        var f = outcome_anthropic_finish(data, dlen, _json_own_value(data, dlen, top, "delta", 5));
         if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     }
     return 0;
@@ -379,11 +466,12 @@ fn outcome_feed_anthropic(st, data, dlen) {
 # the request carried stream_options.include_usage, or always by some providers).
 fn outcome_feed_openai(st, data, dlen) {
     var fw[64];
-    var f = outcome_finish_openai(outcome_finish_word(data, dlen, 0, &fw));
+    var f = outcome_finish_openai(outcome_finish_word(data, dlen, FW_OPENAI, &fw));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
-    if (_json_value_pos(data, dlen, "usage", 5) >= 0) {
-        _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "prompt_tokens", 13));
-        _oc_set_if(st, OC_CTOK, _oc_int(data, dlen, "completion_tokens", 17));
+    var u = _oc_openai_usage(data, dlen);
+    if (u >= 0) {
+        _oc_set_if(st, OC_PTOK, _oc_own_count(data, dlen, u, "prompt_tokens", 13));
+        _oc_set_if(st, OC_CTOK, _oc_openai_ctok(data, dlen, u));
         _oc_cache(st, data, dlen, 0);
     }
     return 0;
@@ -394,11 +482,12 @@ fn outcome_feed_openai(st, data, dlen) {
 fn outcome_feed_gemini(st, data, dlen) {
     var f = outcome_gemini_finish(data, dlen);
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
-    if (_json_value_pos(data, dlen, "usageMetadata", 13) >= 0) {
-        _oc_set_if(st, OC_PTOK, _oc_int(data, dlen, "promptTokenCount", 16));
+    var u = _oc_gemini_usage(data, dlen);
+    if (u >= 0) {
+        _oc_set_if(st, OC_PTOK, _oc_own_count(data, dlen, u, "promptTokenCount", 16));
         _oc_cache(st, data, dlen, 2);
-        var c = _oc_int(data, dlen, "candidatesTokenCount", 20);
-        var t = _oc_int(data, dlen, "thoughtsTokenCount", 18);
+        var c = _oc_own_count(data, dlen, u, "candidatesTokenCount", 20);
+        var t = _oc_own_count(data, dlen, u, "thoughtsTokenCount", 18);
         if (c < 0) { c = t; }                    # 2.13.1: thinking that came to no answer has no candidates' count
         elif (t > 0) { c = c + t; }
         _oc_set_if(st, OC_CTOK, c);
@@ -407,13 +496,16 @@ fn outcome_feed_gemini(st, data, dlen) {
 }
 
 # One Ollama NDJSON line: the final one ("done":true) carries prompt_eval_count / eval_count and done_reason. 1 for that
-# one (2.13.2), whose done_reason an older Ollama leaves out, else 0.
+# one (2.13.2), whose done_reason an older Ollama leaves out, else 0. 2.15.5: `done` is the line's own. A tool call with
+# an argument {"done":true} ended the stream before what came after it.
 fn outcome_feed_ollama(st, line, len) {
-    if ((_oc_has(line, len, "\"done\":true") == 0) && (_oc_has(line, len, "\"done\": true") == 0)) { return 0; }
-    _oc_set_if(st, OC_PTOK, _oc_int(line, len, "prompt_eval_count", 17));
-    _oc_set_if(st, OC_CTOK, _oc_int(line, len, "eval_count", 10));
+    var top = _json_ws(line, len, 0);
+    var done = _json_own_value(line, len, top, "done", 4);
+    if (done < 0 || load8(line + done) != 't') { return 0; }
+    _oc_set_if(st, OC_PTOK, _oc_own_count(line, len, top, "prompt_eval_count", 17));
+    _oc_set_if(st, OC_CTOK, _oc_own_count(line, len, top, "eval_count", 10));
     var fw[64];
-    var f = outcome_finish_openai(outcome_finish_word(line, len, 1, &fw));
+    var f = outcome_finish_openai(outcome_finish_word(line, len, FW_OLLAMA, &fw));
     if (f != FIN_NONE) { store64(st + OC_FINISH, f); }
     return 1;
 }
@@ -435,6 +527,17 @@ fn _oc_str_at(p, len, i, out) {
     if (q >= len || q == i + 1) { return 0; }
     store64(out, p + i + 1);
     store64(out + 8, q - i - 1);
+    return 1;
+}
+
+# The object's own string `name`, where the object opens at p[i], as a span, an empty one too. 1, or 0 when it has none.
+fn _oc_own_str(p, len, i, name, namelen, out) {
+    var v = _json_own_value(p, len, i, name, namelen);
+    if (v < 0 || load8(p + v) != 34) { return 0; }
+    var q = _json_quote_at(p, len, v);
+    if (q >= len) { return 0; }
+    store64(out, p + v + 1);
+    store64(out + 8, q - v - 1);
     return 1;
 }
 
@@ -505,8 +608,11 @@ fn _oc_spans_clear(think, text) {
 }
 
 # The index of the first of an OpenAI-shaped reply's or chunk's `choices`, or -1.
-fn _oc_first_choice(p, len) {
-    var i = _json_own_value(p, len, _json_ws(p, len, 0), "choices", 7);
+fn _oc_first_choice(p, len) { return _oc_first_of(p, len, "choices", 7); }
+
+# The same of the reply's own list `name`: Gemini has `candidates` (2.15.5).
+fn _oc_first_of(p, len, name, namelen) {
+    var i = _json_own_value(p, len, _json_ws(p, len, 0), name, namelen);
     if (i < 0 || load8(p + i) != 91) { return 0 - 1; }
     return _json_ws(p, len, i + 1);
 }
@@ -569,17 +675,41 @@ fn reply_read(a, p, len, is_anthropic, think, text) {
 # the fragments hands the client arguments belonging to no call: thoth carried such a nameless call into its
 # history, the provider rejected every later round, and the conversation was dead (thoth 0.44.2). A fragment
 # for an index whose start was not forwarded is now dropped and counted.
+#
+# One of them, TC_SIZE bytes in the request arena, the latest first at OC_CALLS (2.15.5). It was a bit in a mask of 63
+# blocks: a call behind those was no call.
+enum StreamedCall {
+    TC_PREV   = 0;
+    TC_BLOCK  = 8;       # the block it is in
+    TC_NUMBER = 16;      # how many calls began before it: `index` for the client
+    TC_ARGS   = 24;      # how much of its arguments has gone out
+    TC_INPUT  = 32;      # the arguments its start had, raw JSON, or 0
+}
+const TC_SIZE = 40;
+
+# A client takes the number for the call's place in its list. Claude counts blocks, and its text and thinking are
+# blocks too, so through 2.15.4 the first call of a reply that said something first was number 1: OpenAI's own client
+# then took its name for one call and its arguments for another. Returns the call, or 0 when there is no memory for it.
 fn outcome_tool_started(st, idx) {
-    if (idx < 0 || idx > 62) { return 0; }
-    store64(st + OC_STARTED, load64(st + OC_STARTED) | (1 << idx));
+    var tc = alloc_via(req_arena(), TC_SIZE);
+    if (tc == 0) { return 0; }
+    var prev = load64(st + OC_CALLS);
+    store64(tc + TC_PREV, prev);
+    store64(tc + TC_BLOCK, idx);
+    store64(tc + TC_NUMBER, 0);
+    if (prev != 0) { store64(tc + TC_NUMBER, load64(prev + TC_NUMBER) + 1); }
+    store64(tc + TC_ARGS, 0);
+    store64(tc + TC_INPUT, 0);
+    store64(st + OC_CALLS, tc);
     store64(st + OC_TOOLS, 1);
-    return 0;
+    return tc;
 }
 
+# The call in block `idx`, the latest when a server numbers no blocks, or 0.
 fn outcome_tool_known(st, idx) {
-    if (idx < 0 || idx > 62) { return 0; }
-    if ((load64(st + OC_STARTED) & (1 << idx)) != 0) { return 1; }
-    return 0;
+    var tc = load64(st + OC_CALLS);
+    while (tc != 0 && load64(tc + TC_BLOCK) != idx) { tc = load64(tc + TC_PREV); }
+    return tc;
 }
 
 fn outcome_note_orphan(st) {

@@ -69,15 +69,19 @@ fn _otlp_path(url) {
 fn otlp_on() { return _otlp_endpoint != 0 && _otlp_spans != 0; }
 
 # A collector refuses a whole batch over one text that is not UTF-8, and a client writes the model's name. `s`, or a
-# copy in `a` with a `?` for each byte that is not part of a character.
+# copy in `a` with a `?` for each byte that is not part of a character. 2.15.5: no more than OTLP_TEXT_MAX of it: the
+# exporter keeps a buffer for each span it holds, as long as the longest it has had.
+var OTLP_TEXT_MAX = 1024;
 fn _otlp_text(a, s) {
-    var n = strlen(s);
+    var full = strlen(s);
+    var n = utf8_cut(s, full, OTLP_TEXT_MAX);
     var i = 0;
     while (i < n && load8(s + i) < 128) { i = i + 1; }
-    if (i == n) { return s; }
+    if (i == full) { return s; }
     var t = alloc_via(a, n + 1);
     if (t == 0) { return ""; }
-    memcpy(t, s, n + 1);
+    memcpy(t, s, n);
+    store8(t + n, 0);
     while (i < n) {
         var k = 1;
         if (load8(t + i) >= 128) {

@@ -12,10 +12,9 @@
 # something had been permanent. **An error laundered into a success is worse than a crash**, because
 # nothing downstream can tell that it happened.
 #
-# SEPARATE MODULE, not a block inside provider.cyr, for one reason: provider.cyr reaches `_router`, which
-# is a global defined in main.cyr, so it cannot be included by the test binary. This surface is pure
-# string handling over untrusted provider bytes — exactly the thing that must be tested against the real
-# implementation rather than a mirror — so it lives where a test can reach it.
+# SEPARATE MODULE, not a block inside provider.cyr: this surface is string handling over untrusted provider
+# bytes, and reads nothing of a route's or of the router's. (Until 2.9.14 the test binary could not include
+# provider.cyr, which is why it began here.)
 
 var PROVIDER_ERR_MSG_CAP = 512;
 
@@ -178,7 +177,16 @@ fn sse_reasoning_send(cfd, model, content, content_len) {
       "\"},\"finish_reason\":null}]}");
 }
 
+# 2.15.5: a control byte in them, which can only be layout, is a space. A provider that indents its JSON gave a line
+# break here, and there an event of a stream ends.
 fn sse_tool_send(cfd, model, tool_calls) {
+    var i = 0;
+    var c = load8(tool_calls);
+    while (c != 0) {
+        if (c < 32) { store8(tool_calls + i, 32); }
+        i = i + 1;
+        c = load8(tool_calls + i);
+    }
     return sse_delta_send(cfd, model, "\"tool_calls\":", tool_calls, strlen(tool_calls), "},\"finish_reason\":null}]}");
 }
 
@@ -318,19 +326,21 @@ fn _chat_completion_body(model, resp_text, think, ptok, ctok, tool_calls, cost_m
 # provider error text. The message buffer was also truncated before being
 # re-terminated, so a concurrent strlen could splice new bytes onto a stale tail.
 #
-# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 16 bytes:
-#   0: status   8: msg cstr
+# Thread-local slot 3 (1 = trace, 2 = request buffer). Layout, 24 bytes:
+#   0: status   8: msg cstr   16: 1 when no provider sent that status (provider_err_lost)
 var PROVIDER_ERR_SLOT = 3;
 var PE_STATUS = 0;
 var PE_MSG = 8;
+var PE_LOST = 16;
 
 fn _pe() {
     var e = thread_local_get(PROVIDER_ERR_SLOT);
     if (e == 0) {
-        e = alloc(16);
+        e = alloc(24);
         if (e == 0) { return 0; }
         store64(e + PE_STATUS, 0);
         store64(e + PE_MSG, 0);
+        store64(e + PE_LOST, 0);
         thread_local_set(PROVIDER_ERR_SLOT, e);
     }
     return e;
@@ -405,6 +415,7 @@ fn provider_err_set(status, msg, len) {
     var e = _pe();
     if (e == 0) { return 0; }
     store64(e + PE_STATUS, status);
+    store64(e + PE_LOST, 0);
     var buf = load64(e + PE_MSG);
     if (buf == 0) {
         buf = alloc(PROVIDER_ERR_MSG_CAP);
@@ -441,6 +452,15 @@ fn provider_err_set(status, msg, len) {
     return 0;
 }
 
+# provider_err_set for a request that got no whole answer (2.15.5): the status is what hoosh makes of it, 502 or 504,
+# and neither the log nor the client is told that the provider sent it.
+fn provider_err_lost(status, why) {
+    provider_err_set(status, why, strlen(why));
+    var e = _pe();
+    if (e != 0) { store64(e + PE_LOST, 1); }
+    return 0;
+}
+
 # provider_err_log_line: `provider: HTTP <status>, not retrying - <message>`, or the pre-2.6.5 sentence
 # when nothing was captured — an allocation failure must not also cost the line that says something
 # went wrong. 2.14.2: this and the client's sentence are in the request arena. On the heap, what a provider refused was
@@ -452,6 +472,11 @@ fn provider_err_log_line() {
     if (st == 0) { return "provider: permanent error, not retrying"; }
     var m = load64(e + PE_MSG);
     var sb = sb_room_a(req_arena(), PROVIDER_ERR_MSG_CAP + 64);
+    if (load64(e + PE_LOST) == 1) {
+        str_builder_add_cstr(sb, "provider: ");
+        str_builder_add_cstr(sb, m);
+        return sb_cstr(sb);
+    }
     str_builder_add_cstr(sb, "provider: HTTP ");
     str_builder_add_int(sb, st);
     str_builder_add_cstr(sb, ", not retrying");
@@ -475,6 +500,7 @@ fn provider_err_client_msg() {
     var st = load64(e + PE_STATUS);
     if (st == 0) { return "provider backend unreachable"; }
     var m = load64(e + PE_MSG);
+    if (load64(e + PE_LOST) == 1) { return m; }
     var sb = sb_room_a(req_arena(), PROVIDER_ERR_MSG_CAP + 64);
     str_builder_add_cstr(sb, "upstream provider returned HTTP ");
     str_builder_add_int(sb, st);
@@ -633,6 +659,65 @@ fn _digits3(p) {
         i = i + 1;
     }
     return v;
+}
+
+# ── a provider's words, and the key it was sent (2.15.5) ──
+# A server, or a proxy before it, may repeat the request it was sent in its error, and the error goes to the client and
+# to the log. So the key is taken out of the body before anything is read of it: a part that is cut to its bound could
+# end in the middle of one.
+
+# The least a key has for it to be looked for: a shorter one can be a word of the sentence.
+const KEY_HIDE_LEAST = 8;
+
+# p[0..len) with *** in the place of every `key` (0: none), written over it. Returns its length, with a NUL there when
+# it became shorter.
+fn key_hide(p, len, key) {
+    if (key == 0) { return len; }
+    if (strlen(key) < KEY_HIDE_LEAST) { return len; }
+    var first = load8(key);
+    var i = 0;
+    var o = 0;
+    while (i < len) {
+        var c = load8(p + i);
+        var n = 0;
+        if (c == first || c == 92) { n = _key_spelt(p + i, len - i, key); }
+        if (n > 0) {
+            memcpy(p + o, "***", 3);
+            o = o + 3;
+            i = i + n;
+        } else {
+            if (o < i) { store8(p + o, c); }
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    if (o < len) { store8(p + o, 0); }
+    return o;
+}
+
+# How many bytes at the start of p[0..n) are `key`, as it is or as JSON may write it: with a backslash before a byte, or
+# a byte as \u00xx. Up to seven backslashes, for an error may have another's body in it, as a string. 0 when they are
+# not.
+fn _key_spelt(p, n, key) {
+    var i = 0;
+    var j = 0;
+    while (load8(key + j) != 0) {
+        var want = load8(key + j) & 255;
+        if (i >= n) { return 0; }
+        if ((load8(p + i) & 255) != want) {
+            if (load8(p + i) != 92) { return 0; }
+            var most = i + 7;
+            while (i < n && i < most && load8(p + i) == 92) { i = i + 1; }
+            if (i >= n) { return 0; }
+            if ((load8(p + i) & 255) != want) {
+                if (load8(p + i) != 'u' || _json_hex4(p, n, i + 1) != want) { return 0; }
+                i = i + 4;
+            }
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    return i;
 }
 
 # ── what a provider says is wrong (2.13.4) ──

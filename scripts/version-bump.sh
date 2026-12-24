@@ -15,10 +15,14 @@
 # Tag and push after bumping.
 set -euo pipefail
 
-[ $# -ne 1 ] && echo "Usage: $0 <version>  (current: $(cat VERSION))" && exit 1
-NEW="$1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+NEW="${1:-}"
+# Before anything is written: `--help` was once taken for the version (2.15.5).
+if [ $# -ne 1 ] || ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+    echo "Usage: $0 <version>, as in 2.15.5  (current: $(cat VERSION))"
+    exit 1
+fi
 OLD="$(tr -d '[:space:]' < VERSION)"
 
 # 1. VERSION file (source of truth)

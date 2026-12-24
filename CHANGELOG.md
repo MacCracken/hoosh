@@ -5,6 +5,201 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [2.15.5] — 2026-12-23
+
+**The last 2.x release: an audit of all of `src/`, with what it found fixed, and fewer round trips.** The audit found 49 faults, some as old as
+the port, and a review of the fixes 43 more. The worst could answer one token from another's cache, send confidential content to a
+hosted server, leave the gateway open after a misspelt `[auth]`, pay for one answer four times, cache half an answer as a whole one, lose
+messages of a long chat, or have Gemini refuse a request for its tools. What was found, and how each was tried, is in
+[the audit's report](docs/audit/2026-12-23-audit.md). At 40 ms from a provider, a chat that is not streamed takes
+41 ms on top of the model's own time where it took 175.
+
+### Before you upgrade
+
+No setting and no endpoint is gone. What was wrong and is now right can still be noticed:
+
+- **A reload no longer fills token pools again.** If a nightly `SIGHUP` or `POST /v1/admin/reload` was how you reset them, chats will be a 429 once
+  a pool is used up. Raise its `capacity` and reload, or restart the gateway where it has no `[[storage]]`.
+- **A config that started can be refused,** with the reason in the log and exit code 1: one that is there but cannot be read, an `[auth]` section
+  that gives no token, a list without its `]`, or a value without its closing quote. Each of these had silently switched off what came after
+  it, or itself. `hoosh info` reads the file as `serve` does, so it tells you beforehand.
+- **An audit chain that was signed with an empty key is `valid: false` from now on.** That is one whose `signing_key` named a variable that was set and empty.
+  Such a chain proved nothing. hoosh makes a key of its own now, as where none is given, and says so.
+- **With `[dlp]` on, a local provider behind `https` at a public name no longer gets confidential content** (`https://ollama.example.com`). Such a
+  request goes to another local route, or is a 403. Give its private address, or `http://`. DLP also sees more: secrets in a tool call's
+  arguments, and in a result that is JSON.
+- **With `[[auth]]` tokens, `[[warming]]` does nothing.** It asked for answers that no token could be given.
+- **An async batch has a long random id** (`batch-7c1d…`) where it had `batch-1`, and is a 404 to any other token.
+- **`POST /v1/admin/reload` answers 500 when the file is refused.** It answered `reloaded`. The log's lines about a reload have changed.
+- **`hoosh infer --server --stream` ends with exit code 1 when it was refused or cut.** It was 0.
+- **`capacity = 1e6` is a million.** It was 16. A number that hoosh cannot read as a whole one is named in the log.
+- **`/v1/costs` and `/metrics` have embeddings in them.** The cost of a chat can change where two providers list one model at different prices, or
+  where a tool call's arguments had a field like `input_tokens`.
+- **A request's body ends where its `Content-Length` says.** A client that counts letters there and not bytes had luck when the body came in one piece, and is
+  a 400 now.
+- **A slow request is cut.** One whose head takes longer than 30 seconds, or whose body takes more than 30 and one more for each 64 KB, is a
+  408. A connection on which nothing comes is closed after 5 seconds.
+- **Gemini's key goes in a header.** A proxy that read it from the URL has to be told.
+- **Going away in 3.0.0,** and warned of in the log now: `rate_limit_rpm` in `[[providers]]` (write `rate_limit`), and `hoosh serve <port>`
+  (write `hoosh serve -p <port>`). `pending` in `GET /v1/queue/status` goes too; read `queued`.
+
+### Changed
+
+- **A buffered request goes out on a connection that an earlier one left open** ([ADR 024](docs/decisions/024-a-connection-is-kept-for-the-next-request.md)).
+  That is a chat that is not streamed, an embedding, and the semantic cache's, to an `https` provider. Each had opened a connection of its
+  own. One waits for the next request for 30 seconds at most. A route with `tls_pinned_certs` or a client certificate takes no part, and
+  streams cannot yet: sandhi's stream verbs take no pool.
+- **A request that meets a connection its provider is just closing is sent again,** once and on a new one, when it failed within a second and
+  nothing of an answer had come. A provider that had the prompt for longer than that is not sent it twice.
+- **What hoosh writes goes at once** (`TCP_NODELAY`): to a provider, over TLS or plain http, and to a client. A request's body waited until the
+  provider had acknowledged its head, and a stream's event until the client had acknowledged the one before. Both cost a round trip, and
+  the pieces of a stream came to a distant client in clumps.
+
+  | At 40 ms there and back (`scripts/distance.py`) | 2.15.4 | 2.15.5 |
+  |---|---:|---:|
+  | https, buffered, once a connection is open | 175 ms | 41 ms |
+  | https, streamed | 175 ms | 141 ms |
+  | https, with pinned certificates | 175 ms | 143 ms |
+  | plain http, buffered or streamed | 122 ms | 83 ms |
+  | a stream's first words, the client away | 120 ms | 83 ms |
+
+- **A remote request keeps nothing.** It kept 96 bytes, its options. sandhi's part, about 175 KB for each TLS connection until its 1.14.0, is
+  measured to be gone: 600 requests over TLS leave the process as large as it was, on kept connections or new ones.
+
+### Added
+
+- **`scripts/distance.py`** says how long each kind of request takes with a provider or a client some way off, and how many round trips that is.
+  It compares gateways, and needs neither root nor a network.
+- **`wire-smoke.py --help`** prints its help, and a group's name that it does not know stops it. It had run nothing and said that all was well.
+
+### Security
+
+- **A token is answered from its own cached answers only.** They were kept apart by the token's place in the list, so after a reload that took
+  one out the next token had its answers. The items of a batch ran as whoever the worker had served last, and wrote and read their cache.
+- **A batch belongs to the token that posted it.** Any token could read or cancel one by counting ids.
+- **An `[auth]` section without a token refuses the config.** `token = "…"` for `tokens` let everyone in, without a word. `tokens = []` says it on
+  purpose, and is warned of. The log also names a section that hoosh does not know, `[Auth]` for one.
+- **A reload is whole or not at all.** A refused file had been applied in part: DLP and the cache by the new one, routes and tokens by the old.
+- **Confidential content stays near.** Every provider of a local type counted as local, a hosted one too.
+- **DLP reads JSON inside a JSON string,** which is what a tool call's arguments are, up to four levels down. A secret at the start of a line in one
+  was missed.
+- **Clients without a token cannot stop the gateway.** Sixteen that sent a byte now and then held every worker for as long as they liked. There
+  is a limit for the whole request now, and a token is asked for before the body is waited for.
+- **Gemini's API key is not in the URL,** and a key that a provider repeats in an error is `***` to the client and in the log.
+- **A program that a tool starts gets none of the gateway's sockets.** Another client's stream did not end until that program did.
+- **Enough synchronous batches at once stopped the gateway,** by running a worker's stack out. A worker that waits for a batch runs only that
+  batch's items now.
+
+### Fixed: what a model is told
+
+- **Gemini takes every tool that OpenAI does.** A tool's schema went into a field that knows only a part of JSON Schema, so `additionalProperties`,
+  `$ref`, `$defs` or `const` in one, as strict tools and most generators write them, was a 400 for the whole chat. It goes as `parametersJsonSchema` now.
+  Google was asked with 95 requests of every kind that hoosh sends: it refused the 41 that had
+  such a tool before, and refuses none now.
+- **A long run of tool calls keeps the task.** Once compaction had dropped the user's message, the model went on without knowing what for, and
+  Anthropic and Gemini refuse a chat that begins with the assistant. When there is no room for both, fewer than `keep_last_messages` are kept.
+- **Compaction loses no messages.** It knew a message only by `role` as its first key. A client that sorts its keys, or sends an SDK's own
+  assistant message back, lost turns once a chat was past 80% of the model's window, and the body could break. `developer` is kept as
+  `system` is.
+- **`[compression]` drops a tool call and its result together,** also for a client that writes a space after its colons, which had kept the
+  results alone. OpenAI and Anthropic refuse that.
+- **A tool reaches Claude and Gemini as it was described.** With its keys in another order it could get a parameter's description, or be left
+  out without a word. One without parameters is sent in the form each accepts.
+- **`temperature`, `top_p` and `max_tokens` may have an exponent.** `1e-05`, as Python writes it, was sent as 1.
+- **A bare `prompt` keeps its settings.** Its `max_tokens` and `temperature` were lost.
+- **`messages` that is no list is a 400.** It was answered as if you had said "hello", and charged.
+- **A tentib model reads content that is a list of parts.** It had an empty prompt.
+- **The log says once for each model what hoosh does not carry:** `stop`, `response_format`, `seed`, `n`, `parallel_tool_calls` and the penalties
+  among others. They were always left out, silently.
+- **A model's name is the request's own.** On `/v1/embeddings` and `/v1/audio/speech` it was the first `"model"` anywhere: to ask for the
+  embedding of the word "model" was refused when the input came first, as OpenAI's client sends it. And a name with an escaped slash
+  (`org\/model`, as PHP writes it) found no route and no price.
+- **`hoosh infer` takes a prompt with quotes and line breaks,** and prints a reply's as they are.
+
+### Fixed: what a client gets
+
+- **Half an answer is an error.** One from a plain-http provider that was cut was passed on as a 200 and cached.
+- **A streamed Claude call is whole.** A piece of its arguments with the name of a stream event in it was dropped, as when a model writes code
+  that reads such a stream. And calls are numbered 0, 1, 2 whatever text comes between: OpenAI's client made two calls of one that came
+  after a text.
+- **A stream that was fetched whole after a refusal numbers its calls too.** They had no `index`. A provider that indents its JSON no longer breaks
+  that stream, and calls that a server streams without an `index`, or with their arguments as an object, get the form OpenAI's have.
+- **A streamed Claude call without arguments has `{}`,** as it has when it is not streamed. It was an empty text, which is no JSON.
+- **A stream over plain http may come in chunks.** An event that lay over two of them was lost, and with some servers the whole text.
+- **`/v1/models` lists models only.** For a vLLM server it listed the ids of its permissions too.
+- **Tool calls from Ollama have ids of their own.** Every reply began again at `call_0`, or took an argument named `id`.
+- **A Gemini reply that failed is an error with Gemini's reason** (`MALFORMED_FUNCTION_CALL` for one). It was an empty answer that had ended
+  well, and it was cached.
+- **A request whose head comes in pieces is read whole.** It could get a 401 for the right token.
+- **A large answer reaches a client on a slow line.** It was cut after 30 seconds.
+- **An answer with nothing in it is a 502,** and not cached. It was an empty answer that had ended well.
+- **One token's async batches do not push out another's.** 64 are held, and the oldest went, read or not. Now it is the oldest of whoever has more
+  than half of them.
+- **`/v1/batch` answers an item that is no object** with an error at its place. It was left out, and the answers behind it had the index of another.
+- **A name with a quote in it** no longer breaks the JSON of `/v1/costs`, `/v1/tokens/pools` and two other answers, and a pool is found however its
+  name is escaped.
+- **`"speed": null` for speech** is no speed given, as it is for its other settings, and a body may begin with a byte order mark.
+
+### Fixed: what is paid and counted
+
+- **A prompt is not paid for four times.** When an answer took longer than 300 seconds, or was longer than 8 MiB, the request was sent again up to
+  three times, and the client was told that the provider could not be reached. It is sent once, and the error says which it was.
+- **Counts and the finish reason are the reply's own.** Those in a tool call's arguments came first, if they had such names.
+- **A Grok model's reasoning is counted and billed.** xAI gives it beside `completion_tokens` and not in it.
+- **Tokens of a reply that failed are counted** when the provider says that it took them: in `/metrics`, in `/v1/costs` and against the token budget. A Gemini
+  reply that broke off and was asked for again was counted once, however many there were.
+- **Each request is billed at the price of the route that served it,** not of the first that lists the model.
+- **A `[[models]]` block without a price** leaves the higher rate for long prompts in force.
+- **Embeddings are counted** in `/metrics`, `/v1/costs` and their span. No token budget is charged for them, as before.
+- **Token pools keep their count** over a reload, and a report of an enormous number no longer erases it.
+- **The token and cost endpoints read `100.0` as 100.** It was 1000.
+- **`/v1/cost/estimate` takes counts up to 1,000,000,000,000.** Above that it could answer a cost below zero, and is a 400 now.
+- **`/v1/hardware/placement` and `/simulate` plan fp32 when asked to.** They took it for no quantization and planned FP16, and passed over a name they did
+  not know, which is a 400 now.
+- **An audit entry is stored or the log says that it was not.** A model's name of 256 bytes left a hole in the stored chain, which was then
+  invalid after a restart. A name has at most 255 bytes, on every endpoint.
+
+### Fixed: the gateway itself
+
+- **A config that cannot be read stops the start.** hoosh began on its defaults, with no token asked for, and did not say so.
+- **A byte order mark in the config hides nothing.** The first section was lost behind it, `[auth]` for one.
+- **An audit key or an API key from an empty variable is none,** and the log says so. The chain was signed with an empty key.
+- **A provider that says nothing does not hold up the start,** which had waited for it for up to 300 seconds, and the health checks of the others for 100
+  at most. One whose model list is longer than 128 KiB is healthy.
+- **A provider's rate limit holds over a reload.** Each one gave it back in full.
+- **What a client sends behind its request is not part of it.** On `/v1/embeddings` it went to the provider.
+- **A refusal that comes early is the answer.** A provider that refused a large request before it had read all of it got it again for each retry.
+- **An interval of 0 turns the health probe or the hardware detection off.** After a reload it had used a whole core instead.
+- **A collector that hangs** no longer ends the export of spans for good.
+- **A refresh of the model catalog keeps nothing when nothing changed,** where it kept some 400 KB for 300 models. A SIGHUP refreshes too, a
+  `refresh_secs` that a reload turns on works, and a route is asked for 5000 models at most.
+- **Nothing is kept of** a CORS preflight, a refused model or pool name, or a budget written to disk.
+- **A tentib reply stops when its client has left.**
+- **Without a file descriptor to spare** the gateway waits, and says so. It had used a whole core.
+
+### Changed — tests and docs
+
+- **Much of what 2.13 to 2.15 brought has now been run at real servers.** Until now it had met stand-ins only. An Ollama on the development machine was asked in the four
+  shapes it speaks (its own, OpenAI's chat completions and `/v1/responses`, and Anthropic's), and the semantic cache and the OpenTelemetry collector were run for real. The
+  hosted providers have still not been asked, but for the form of Gemini's requests. [What was run](docs/audit/2026-12-23-audit.md#what-was-run-for-real) has the list.
+- **The unit suite and the wire test also pass on aarch64,** under emulation, and the AGNOS build serves on its own kernel in a virtual machine.
+- **The wire test has 1,957 checks,** with a group for what the reviews found (`found`).
+- **`scripts/version-bump.sh` takes a version number and nothing else.** `--help` was written into three files as the version.
+- **`SECURITY.md`, the decision records and the module map say what the code does.** Several described an earlier version, or the one in Rust.
+
+### Benchmarks
+
+73 rows, none new. They were run in turn with 2.15.4's five times each, on an idle machine, and are compared by their fastest runs. The median is
+where it was, and 46 are within 3%.
+
+- **Faster:** `models_list_200_arena`, a list of 200 models, 136 µs (510); `dlp_scan_clean_prompt`, 0.9 µs (2.5); `sse_chunk_send`, 0.67 µs
+  (1.28); `stream_line_anthropic`, 1.9 µs (3.1); `stream_line_responses`, 1.7 µs (2.3); `catalog_body_build_200`, 0.75 ms (0.94). The four
+  provider bodies of 4 KB take 8 to 10% less.
+- **Slower, for what they now do:** `batch_split_4`, 607 ns (408), sees that each item is an object and stops at the most a batch may have.
+  `cost_record_known_model`, 97 ns (77), `cost_record_live_catalog`, 295 ns (233), and `cost_record_local_free`, 53 ns (36), bill at the price of
+  the route that answered. `pool_reserve_commit`, 24 ns (20), holds a count to what a pool can have. A request does each of these once or twice.
+- **`semantic_parse_768`** is 30 µs (28), and `latency_bucket_find` 34 ns (32). Their own code did not change.
+
 ## [2.15.4] — 2026-12-23
 
 **A long chat reaches its provider in a fifth to a third of the time it took.** Nothing else changes: no setting, no endpoint and no

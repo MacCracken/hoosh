@@ -94,8 +94,10 @@ enum CatKind {
     CAT_KIND_OTHER     = 3;
 }
 
-fn catalog_entry_new(id, source) {
-    var e = alloc(CAT_E_SIZE);
+fn catalog_entry_new(id, source) { return catalog_entry_new_a(default_alloc(), id, source); }
+
+fn catalog_entry_new_a(k, id, source) {
+    var e = alloc_via(k, CAT_E_SIZE);
     store64(e + CAT_E_ID, id);
     store64(e + CAT_E_DISPLAY, 0);
     store64(e + CAT_E_CTX, 0 - 1);
@@ -136,14 +138,18 @@ fn cat_e_cr_price(e) { return load64(e + CAT_E_CR_PRICE); }
 fn cat_e_cw_price(e) { return load64(e + CAT_E_CW_PRICE); }
 
 # ── copying out of the parse arena ──
-# Provider bodies are parsed into a scratch arena that is reset after every route (see handlers.cyr), so nothing
-# an entry keeps may point into it. These copy onto the process heap.
+# Provider bodies are parsed into a scratch arena `a` that is reset within a route (_cat_ollama_show), so nothing an
+# entry has may point into it: these copy into `k`. 2.15.5: a refresh reads a list into scratch memory too, and only one
+# that says something new is copied onto the process heap (catalog_record_next); through 2.15.4 every refresh kept its
+# lists there. The parsers without `_a` read onto the heap.
 
 # A Str's bytes as a fresh NUL-terminated cstr, or 0 for a null Str.
-fn _cat_dup_str(s) {
+fn _cat_dup_str(s) { return _cat_dup_str_a(default_alloc(), s); }
+
+fn _cat_dup_str_a(k, s) {
     if (s == 0) { return 0; }
     var n = str_len(s);
-    var c = alloc(n + 1);
+    var c = alloc_via(k, n + 1);
     if (c == 0) { return 0; }
     memcpy(c, str_data(s), n);
     store8(c + n, 0);
@@ -151,18 +157,18 @@ fn _cat_dup_str(s) {
 }
 
 # A Str's bytes as a cstr, minus `skip` leading bytes when it starts with `prefix` (Google's "models/").
-fn _cat_dup_str_strip(s, prefix) {
+fn _cat_dup_str_strip_a(k, s, prefix) {
     if (s == 0) { return 0; }
     var n = str_len(s);
     var pl = strlen(prefix);
     if (n > pl && memeq(str_data(s), prefix, pl) == 1) {
-        var c = alloc(n - pl + 1);
+        var c = alloc_via(k, n - pl + 1);
         if (c == 0) { return 0; }
         memcpy(c, str_data(s) + pl, n - pl);
         store8(c + n - pl, 0);
         return c;
     }
-    return _cat_dup_str(s);
+    return _cat_dup_str_a(k, s);
 }
 
 # An id worth keeping: non-empty, at most 255 bytes, printable ASCII with no space, quote or backslash. A
@@ -184,9 +190,9 @@ fn catalog_id_ok(id) {
 
 # ── small readers over bayan values ──
 
-# The string at obj[key] as a fresh cstr, or 0.
-fn _cat_get_cstr(obj, key) {
-    return _cat_dup_str(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(obj, key)));
+# The string at obj[key] as a fresh cstr in `k`, or 0.
+fn _cat_get_cstr_a(k, obj, key) {
+    return _cat_dup_str_a(k, bayan_json_v_str(bayan_json_v_obj_get_by_cstr(obj, key)));
 }
 
 # The integer at obj[key], or -1 when absent or not a number.
@@ -223,6 +229,10 @@ fn _cat_arr_has(arr, want) {
     }
     return 0;
 }
+
+# The most models kept from one route (2.15.5). No provider lists as many; one that is broken or hostile could list
+# hundreds of thousands, and every listing walks them.
+var CAT_MAX_ENTRIES = 5000;
 
 # ── Anthropic ──
 
@@ -261,10 +271,14 @@ fn _cat_anthropic_caps(e, caps) {
     return 0;
 }
 
-# Parse one Anthropic GET /v1/models page (parsed into allocator `a`) and push its entries onto `out`. Returns
-# how many models the page held, or -1 when the body is not an Anthropic list. Pagination: *more = 1 when
-# has_more, and *last receives the page's last_id (a heap cstr, or 0).
+# Parse one Anthropic GET /v1/models page (parsed into allocator `a`) and push its entries, made in `k`, onto `out`,
+# to CAT_MAX_ENTRIES of them. Returns how many models the page held, or -1 when the body is not an Anthropic list.
+# Pagination: *more = 1 when has_more, and *last receives the page's last_id (a cstr in `k`, or 0).
 fn catalog_parse_anthropic(a, body, len, out, more, last) {
+    return catalog_parse_anthropic_a(default_alloc(), a, body, len, out, more, last);
+}
+
+fn catalog_parse_anthropic_a(k, a, body, len, out, more, last) {
     store64(more, 0);
     store64(last, 0);
     var v = bayan_json_v_parse_buf_a(a, body, len);
@@ -272,24 +286,24 @@ fn catalog_parse_anthropic(a, body, len, out, more, last) {
     if (bayan_json_v_is_arr(data) == 0) { return 0 - 1; }
     var n = bayan_json_v_arr_len(data);
     var i = 0;
-    while (i < n) {
+    while (i < n && vec_len(out) < CAT_MAX_ENTRIES) {
         var m = bayan_json_v_arr_get(data, i);
-        var id = _cat_get_cstr(m, "id");
+        var id = _cat_get_cstr_a(k, m, "id");
         if (catalog_id_ok(id) == 1) {
-            var e = catalog_entry_new(id, CATSRC_LIVE);
-            store64(e + CAT_E_DISPLAY, _cat_get_cstr(m, "display_name"));
-            store64(e + CAT_E_CREATED, _cat_get_cstr(m, "created_at"));
+            var e = catalog_entry_new_a(k, id, CATSRC_LIVE);
+            store64(e + CAT_E_DISPLAY, _cat_get_cstr_a(k, m, "display_name"));
+            store64(e + CAT_E_CREATED, _cat_get_cstr_a(k, m, "created_at"));
             store64(e + CAT_E_CTX, _cat_get_int(m, "max_input_tokens"));
             store64(e + CAT_E_MAXOUT, _cat_get_int(m, "max_tokens"));
             _cat_anthropic_caps(e, bayan_json_v_obj_get_by_cstr(m, "capabilities"));
             store64(e + CAT_E_KIND, CAT_KIND_CHAT);     # 2.10.2: this list holds Messages API models and nothing else
-            vec_push(out, e);
+            vec_push_a(k, out, e);
         }
         i = i + 1;
     }
     var hm = bayan_json_v_obj_get_by_cstr(v, "has_more");
     if (hm != 0 && bayan_json_v_bool(hm) == 1) {
-        var lid = _cat_get_cstr(v, "last_id");
+        var lid = _cat_get_cstr_a(k, v, "last_id");
         if (catalog_id_ok(lid) == 1) {
             store64(more, 1);
             store64(last, lid);
@@ -302,21 +316,25 @@ fn catalog_parse_anthropic(a, body, len, out, more, last) {
 
 # Parse one Gemini GET /v1beta/models page. Only models that support generateContent are chat models (the list
 # also carries embedding and attributed-QA models). Returns the page's model count, or -1; *next receives
-# nextPageToken (a heap cstr, or 0).
+# nextPageToken (a cstr in `k`, or 0). `k` and the bound are catalog_parse_anthropic_a's.
 fn catalog_parse_google(a, body, len, out, next) {
+    return catalog_parse_google_a(default_alloc(), a, body, len, out, next);
+}
+
+fn catalog_parse_google_a(k, a, body, len, out, next) {
     store64(next, 0);
     var v = bayan_json_v_parse_buf_a(a, body, len);
     var models = bayan_json_v_obj_get_by_cstr(v, "models");
     if (bayan_json_v_is_arr(models) == 0) { return 0 - 1; }
     var n = bayan_json_v_arr_len(models);
     var i = 0;
-    while (i < n) {
+    while (i < n && vec_len(out) < CAT_MAX_ENTRIES) {
         var m = bayan_json_v_arr_get(models, i);
         if (_cat_arr_has(bayan_json_v_obj_get_by_cstr(m, "supportedGenerationMethods"), "generateContent") == 1) {
-            var id = _cat_dup_str_strip(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(m, "name")), "models/");
+            var id = _cat_dup_str_strip_a(k, bayan_json_v_str(bayan_json_v_obj_get_by_cstr(m, "name")), "models/");
             if (catalog_id_ok(id) == 1) {
-                var e = catalog_entry_new(id, CATSRC_LIVE);
-                store64(e + CAT_E_DISPLAY, _cat_get_cstr(m, "displayName"));
+                var e = catalog_entry_new_a(k, id, CATSRC_LIVE);
+                store64(e + CAT_E_DISPLAY, _cat_get_cstr_a(k, m, "displayName"));
                 store64(e + CAT_E_CTX, _cat_get_int(m, "inputTokenLimit"));
                 store64(e + CAT_E_MAXOUT, _cat_get_int(m, "outputTokenLimit"));
                 # 2.10.2: generateContent is what makes it a chat model, but for the image and speech models that
@@ -324,12 +342,12 @@ fn catalog_parse_google(a, body, len, out, next) {
                 var gk = catalog_id_kind(id);
                 if (gk < 0) { gk = CAT_KIND_CHAT; }
                 store64(e + CAT_E_KIND, gk);
-                vec_push(out, e);
+                vec_push_a(k, out, e);
             }
         }
         i = i + 1;
     }
-    var tok = _cat_get_cstr(v, "nextPageToken");
+    var tok = _cat_get_cstr_a(k, v, "nextPageToken");
     if (catalog_id_ok(tok) == 1) { store64(next, tok); }
     return n;
 }
@@ -416,23 +434,27 @@ fn catalog_usd_per_token_to_micro_1k(s) {
 # Parse an OpenAI-compatible GET /v1/models body. `filter` = 1 drops the non-chat families above. Optional
 # fields some providers add are kept when present: OpenRouter's context_length, top_provider.max_completion_tokens,
 # pricing.{prompt,completion} and architecture.input_modalities; Mistral's max_context_length and
-# capabilities.vision. Returns the list's length, or -1.
+# capabilities.vision. Returns the list's length, or -1. `k` and the bound are catalog_parse_anthropic_a's.
 fn catalog_parse_openai(a, body, len, out, filter) {
+    return catalog_parse_openai_a(default_alloc(), a, body, len, out, filter);
+}
+
+fn catalog_parse_openai_a(k, a, body, len, out, filter) {
     var v = bayan_json_v_parse_buf_a(a, body, len);
     var data = bayan_json_v_obj_get_by_cstr(v, "data");
     if (bayan_json_v_is_arr(data) == 0) { return 0 - 1; }
     var n = bayan_json_v_arr_len(data);
     var i = 0;
-    while (i < n) {
+    while (i < n && vec_len(out) < CAT_MAX_ENTRIES) {
         var m = bayan_json_v_arr_get(data, i);
-        var id = _cat_get_cstr(m, "id");
+        var id = _cat_get_cstr_a(k, m, "id");
         var keep = catalog_id_ok(id);
         if (keep == 1 && filter == 1) {
             if (catalog_openai_nonchat(id) == 1) { keep = 0; }
         }
         if (keep == 1) {
-            var e = catalog_entry_new(id, CATSRC_LIVE);
-            store64(e + CAT_E_DISPLAY, _cat_get_cstr(m, "name"));
+            var e = catalog_entry_new_a(k, id, CATSRC_LIVE);
+            store64(e + CAT_E_DISPLAY, _cat_get_cstr_a(k, m, "name"));
             var ctx = _cat_get_int(m, "context_length");
             if (ctx < 0) { ctx = _cat_get_int(m, "max_context_length"); }
             store64(e + CAT_E_CTX, ctx);
@@ -460,7 +482,7 @@ fn catalog_parse_openai(a, body, len, out, filter) {
                 # 2.13.2: a listing with no input_modalities says nothing of images, where it was read as "none"
                 if (mods != 0) { store64(e + CAT_E_VISION, _cat_arr_has(mods, "image")); }
             }
-            vec_push(out, e);
+            vec_push_a(k, out, e);
         }
         i = i + 1;
     }
@@ -524,23 +546,27 @@ fn _cat_ollama_embed_family(det) {
     return 0;
 }
 
-# Parse Ollama's GET /api/tags. Returns the list's length, or -1.
+# Parse Ollama's GET /api/tags. Returns the list's length, or -1. `k` and the bound are catalog_parse_anthropic_a's.
 fn catalog_parse_ollama(a, body, len, out) {
+    return catalog_parse_ollama_a(default_alloc(), a, body, len, out);
+}
+
+fn catalog_parse_ollama_a(k, a, body, len, out) {
     var v = bayan_json_v_parse_buf_a(a, body, len);
     var models = bayan_json_v_obj_get_by_cstr(v, "models");
     if (bayan_json_v_is_arr(models) == 0) { return 0 - 1; }
     var n = bayan_json_v_arr_len(models);
     var i = 0;
-    while (i < n) {
+    while (i < n && vec_len(out) < CAT_MAX_ENTRIES) {
         var m = bayan_json_v_arr_get(models, i);
-        var id = _cat_get_cstr(m, "name");
-        if (id == 0) { id = _cat_get_cstr(m, "model"); }
+        var id = _cat_get_cstr_a(k, m, "name");
+        if (id == 0) { id = _cat_get_cstr_a(k, m, "model"); }
         if (catalog_id_ok(id) == 1) {
-            var e = catalog_entry_new(id, CATSRC_LIVE);
+            var e = catalog_entry_new_a(k, id, CATSRC_LIVE);
             if (_cat_ollama_embed_family(bayan_json_v_obj_get_by_cstr(m, "details")) == 1) {
                 store64(e + CAT_E_KIND, CAT_KIND_EMBEDDING);
             }
-            vec_push(out, e);
+            vec_push_a(k, out, e);
         }
         i = i + 1;
     }
@@ -681,13 +707,104 @@ fn catalog_record_note(r, status, entries, now_ms) {
     return 0;
 }
 
-# A refresh keeps a route's last good list when it does not ask that route again: copy it, its time and its index
-# from the previous snapshot's record. (catalog_fetch.cyr copied the entries and the time by hand through 2.9.24.)
-fn catalog_record_carry(r, prev) {
-    store64(r + CAT_R_INDEX, load64(prev + CAT_R_INDEX));
-    store64(r + CAT_R_ENTRIES, cat_r_entries(prev));
-    store64(r + CAT_R_GOOD_MS, cat_r_good_ms(prev));
-    return 0;
+# ── what a refresh keeps (2.15.5) ──
+# Nothing is freed, so a refresh that finds what the last one found must keep nothing: a client can ask for one as often
+# as it likes (POST /v1/models/refresh). A list is read into scratch memory and compared with the one the route's record
+# has. Its raw answer would not do: a local server writes the time into it, or a new id, each time it is asked.
+
+# Whether two entries say the same.
+fn _cat_entry_same(x, y) {
+    var at = 0;
+    while (at < CAT_E_SIZE) {
+        var p = load64(x + at);
+        var q = load64(y + at);
+        if (p != q) {
+            if (at != CAT_E_ID && at != CAT_E_DISPLAY && at != CAT_E_CREATED) { return 0; }
+            if (p == 0 || q == 0) { return 0; }
+            if (streq(p, q) == 0) { return 0; }
+        }
+        at = at + 8;
+    }
+    return 1;
+}
+
+# Whether the list `es` says what record `r` has already: the same models, and the same of each. In any order, since a
+# provider need not keep to one, and the first entry for an id is the one that counts (catalog_index_new). `k` is
+# scratch memory.
+fn catalog_list_same(k, r, es) {
+    var ix = load64(r + CAT_R_INDEX);
+    if (ix == 0) { return 0; }
+    var had = load64(ix + 8);
+    var seen = map_new_a(k);
+    if (seen == 0) { return 0; }
+    var n = vec_len(es);
+    var i = 0;
+    while (i < n) {
+        var e = vec_get(es, i);
+        if (map_has(seen, cat_e_id(e)) == 0) {
+            map_set_a(k, seen, cat_e_id(e), e);
+            var o = map_get(had, cat_e_id(e));
+            if (o == 0) { return 0; }
+            if (_cat_entry_same(o, e) == 0) { return 0; }
+        }
+        i = i + 1;
+    }
+    return map_size(seen) == map_size(had);
+}
+
+# The list `es`, entries and texts, on the process heap.
+fn _cat_list_keep(es) {
+    var n = vec_len(es);
+    var out = vec_with_capacity(n);
+    var i = 0;
+    while (i < n) {
+        var e = alloc(CAT_E_SIZE);
+        if (e == 0) { break; }
+        memcpy(e, vec_get(es, i), CAT_E_SIZE);
+        store64(e + CAT_E_ID, cstr_keep(cat_e_id(e)));
+        store64(e + CAT_E_DISPLAY, cstr_keep(cat_e_display(e)));
+        store64(e + CAT_E_CREATED, cstr_keep(load64(e + CAT_E_CREATED)));
+        vec_push(out, e);
+        i = i + 1;
+    }
+    return out;
+}
+
+# A route's record for the next snapshot. `old` is the one it has, or 0; `status`, `es` and `now_ms` are its answer, the
+# list in the scratch memory `k`, or all three 0 when it was not asked. A new record only for a route that had none, and
+# for a list that says something new. Otherwise it is `old`, with the status and the times stored into it, each by one
+# aligned store: readers have it.
+fn catalog_record_next(k, old, prov, base_url, status, es, now_ms) {
+    var good = status == 200 && es != 0;
+    if (old != 0) {
+        if (good == 0 || catalog_list_same(k, old, es) == 1) {
+            catalog_record_note(old, status, 0, now_ms);
+            if (good == 1) { store64(old + CAT_R_GOOD_MS, now_ms); }
+            return old;
+        }
+    }
+    var r = catalog_record_new(prov, base_url);
+    if (good == 1) { es = _cat_list_keep(es); }
+    catalog_record_note(r, status, es, now_ms);
+    return r;
+}
+
+# The snapshot of the records `recs`, a vec in scratch memory: `old` when it has the same ones in the same order, so
+# that what is held for it (models_catalog_body) stays good.
+fn catalog_snapshot_next(old, recs) {
+    var n = vec_len(recs);
+    var i = 0;
+    if (old != 0 && vec_len(old) == n) {
+        while (i < n && vec_get(old, i) == vec_get(recs, i)) { i = i + 1; }
+        if (i == n) { return old; }
+    }
+    var snap = vec_with_capacity(n);
+    i = 0;
+    while (i < n) {
+        vec_push(snap, vec_get(recs, i));
+        i = i + 1;
+    }
+    return snap;
 }
 
 # The snapshot is a vec of records, PUBLISHED by one aligned pointer store: readers on the pool workers load it
@@ -830,7 +947,8 @@ fn catalog_find_on(prov, base_url, model) {
     return catalog_record_entry(r, model);
 }
 
-# The first live entry for `model` on any route, or 0 — for the route-agnostic lookups (context window, price).
+# The first live entry for `model` on any route, or 0 — for the route-agnostic lookups (context window, kind). A price
+# is catalog_find_priced's.
 fn catalog_find_any(model) {
     var snap = _cat_snap;
     if (snap == 0) { return 0; }
@@ -840,6 +958,30 @@ fn catalog_find_any(model) {
         var e = catalog_record_entry(vec_get(snap, i), model);
         if (e != 0) { return e; }
         i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when entry `e` has a price: both rates. 0 for no entry.
+fn catalog_entry_priced(e) {
+    if (e == 0) { return 0; }
+    return cat_e_in_price(e) >= 0 && cat_e_out_price(e) >= 0;
+}
+
+# The first live entry for `model` that has a price, or 0 (2.15.5): on the route (prov, base_url), or with base_url 0 on
+# any route of `prov`, or with prov -1 on any route at all.
+fn catalog_find_priced(prov, base_url, model) {
+    var snap = _cat_snap;
+    if (snap == 0) { return 0; }
+    var n = vec_len(snap);
+    var i = 0;
+    while (i < n) {
+        var r = vec_get(snap, i);
+        i = i + 1;
+        if (prov >= 0 && cat_r_prov(r) != prov) { continue; }
+        if (base_url != 0 && streq(cat_r_base(r), base_url) == 0) { continue; }
+        var e = catalog_record_entry(r, model);
+        if (catalog_entry_priced(e) == 1) { return e; }
     }
     return 0;
 }
@@ -899,7 +1041,7 @@ fn catalog_config_find(model) {
 
 # Seconds between refreshes ([catalog] refresh_secs). 0 = only at startup, on a reload and on
 # POST /v1/models/refresh. Six hours by default: model lists change on the order of weeks, each refresh is one
-# unbilled GET per route, and hoosh's arena never frees what the parse allocates beyond its scratch arena.
+# unbilled GET per route, and a list that did change is kept for good, beside the one before it.
 var _cat_refresh_s = 21600;
 var _cat_last_ms = 0;
 var _cat_running = 0;
@@ -925,9 +1067,12 @@ fn catalog_refresh_begin() {
     if (atomic_cas(&_cat_running, 0, 1) == 1) { return 1; }
     return 0;
 }
+# 2.15.5: the fence is for catalog_refresh_all, which looks at the router next: it sees the one that a reload has just
+# put in force, or that reload's own catalog_kick sees that this refresh is over (config.cyr config_reload).
 fn catalog_refresh_end(now_ms) {
     _cat_last_ms = now_ms;
-    _cat_running = 0;
+    atomic_store(&_cat_running, 0);
+    atomic_fence();
     return 0;
 }
 fn catalog_refresh_running() { return _cat_running; }

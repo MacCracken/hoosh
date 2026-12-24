@@ -280,10 +280,26 @@ fn audit_record(chain, event, level, message, provider, model_in) {
     # GET /v1/audit reported "valid":false, the same answer as tampering.
     if (count > load64(chain + 48)) { _audit_evict_head(chain); }
 
-    # Write-through to durable storage (no-op when persistence is disabled).
-    storage_audit_insert(id, ts, event, level, message, provider, model, sig, prev_hash, ehash);
+    # Write-through to durable storage (no-op when persistence is disabled). 2.15.5: an entry that was not stored is
+    # said in the log. The stored chain has a hole then, and GET /v1/audit says it is not valid after a restart.
+    var rc = storage_audit_insert(id, ts, event, level, message, provider, model, sig, prev_hash, ehash);
     mutex_unlock(load64(chain + 72));
+    if (rc != 0) { _audit_not_stored(id, rc); }
     return e;
+}
+
+# "audit: entry 12 was not stored (patra: 6), so the stored chain has a hole there"
+fn _audit_not_stored(id, rc) {
+    var hdr[SB_HDR];
+    var buf[160];
+    var sb = sb_on(&hdr, &buf, 160);
+    str_builder_add_cstr(sb, "audit: entry ");
+    str_builder_add_int(sb, id);
+    str_builder_add_cstr(sb, " was not stored (patra: ");
+    str_builder_add_int(sb, rc);
+    str_builder_add_cstr(sb, "), so the stored chain has a hole there");
+    hlog_error(sb_cstr(sb));
+    return 0;
 }
 
 # Verify chain integrity. Returns 1 if valid, 0 if tampered.

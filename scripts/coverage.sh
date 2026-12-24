@@ -16,7 +16,7 @@
 #
 # KNOWN LIMITATIONS, stated plainly:
 #   - It reads NAMES, not execution, and that cuts both ways. A real module's internal helper that runs
-#     only through its caller (compression.cyr's _cmp_is_role, say) counts as uncovered; a mirror that
+#     only through its caller (compact.cyr's _cmp_chars, say) counts as uncovered; a mirror that
 #     reuses a src function's name used to count as covering it. 2.9.4 saw the number dip 306 -> 301
 #     when such same-name copies were deleted, though the real functions had just started running.
 #   - For a MIRRORED module it cannot catch drift: src and its copy diverging while both stay internally

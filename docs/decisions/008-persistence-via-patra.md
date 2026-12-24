@@ -22,12 +22,12 @@ in-memory, byte-for-byte as before (backward compatible).
 ### Schema (two tables, created on open; `PATRA_ERR_EXISTS` on reopen is ignored)
 - `audit (id INT, ts INT, event STR, level STR, message TEXT, provider STR,
   model STR, signature STR, prev_hash STR, entry_hash STR)` — `message` is
-  `TEXT` (variable length); everything else fits `STR` (256 B). Inserts use the
+  `TEXT` (variable length); everything else fits `STR` (255 bytes of text). Inserts use the
   **typed `patra_insert_row`**, never SQL-string building, so audit messages with
   quotes/commas can't break or inject SQL.
-- `budgets (name STR, capacity INT, used INT)` — one row per pool, written with
-  delete-then-typed-insert set-semantics on every `pool_commit`. Pool names come
-  from trusted config.
+- `budgets (name STR, capacity INT, used INT)` — one row per pool, updated in place
+  on every `pool_commit`, and inserted when there is none (2.15.5; it was deleted
+  and inserted, two writes to disk). The name is bound, never read as SQL.
 
 ### Write-through + restore
 - `audit_record` (audit.cyr) and `pool_commit` (budget.cyr) call the storage
@@ -45,13 +45,13 @@ in-memory, byte-for-byte as before (backward compatible).
   dependency (patra is stdlib); typed inserts make the audit write path
   injection-safe; opt-in keeps the default zero-cost and behavior-identical.
 - **Negative / constraints:**
-  - **patra is single-threaded** — all DB access must be serialized once the
-    threaded accept loop lands (roadmap concurrency item); the storage layer will
-    need a mutex or a dedicated DB-owner there.
-  - `STR` columns are capped at 256 B (fine for hoosh's event/level/provider/
-    model/hash fields); long content uses `TEXT`.
-  - Budget persistence rewrites a pool's row per commit (set-semantics) rather
-    than an in-place UPDATE — simpler and idempotent, slightly more writes.
+  - **patra locks each statement itself,** and nothing that takes several of them.
+    The budget's prepared statement is therefore used under `_chat_lock` only.
+  - `STR` columns are capped at 255 bytes of text, which is why a model's name is
+    at most 255 bytes (2.15.5: a longer one was served, its row was refused, and
+    the stored chain had a hole); long content uses `TEXT`.
+  - A commit is written and synced under `_chat_lock`, about 4 ms on an ordinary
+    disk, and other chats wait for that.
 - **Verification:** budget persistence is covered end-to-end (commit via
   `/v1/tokens/report`, restart, `used` restored). The audit table's typed
   multi-column + `TEXT` insert and ordered restore were validated against patra

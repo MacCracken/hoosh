@@ -2,17 +2,14 @@
 # Handles request building, response parsing, and text/token extraction.
 # Requires: types.cyr, route.cyr, http_client.cyr, metrics.cyr, jsonsplice.cyr
 
-# Build chat request JSON from model + prompt. 2.11.2 (ADR 013): in the request arena, as every body builder here; the
-# forward sends it before the thread's next job.
-fn _build_chat_body(model, prompt) {
-    var sb = sb_room_a(req_arena(), 96 + strlen(model) + strlen(prompt));
-    str_builder_add_cstr(sb, "{\"model\":\"");
-    str_builder_add_cstr(sb, model);
-    str_builder_add_cstr(sb, "\",\"stream\":false,");
-    str_builder_add_cstr(sb, "\"messages\":[{\"role\":\"user\",");
-    str_builder_add_cstr(sb, "\"content\":\"");
+# A bare prompt, the inside of a JSON string, as the list of one message that the body builders take, in `a`. 2.15.5:
+# each shape had a second builder for a prompt, which wrote none of the request's settings, so its max_tokens and
+# temperature never reached the provider.
+fn _prompt_messages(a, prompt) {
+    var sb = sb_room_a(a, 40 + strlen(prompt));
+    str_builder_add_cstr(sb, "[{\"role\":\"user\",\"content\":\"");
     str_builder_add_cstr(sb, prompt);
-    str_builder_add_cstr(sb, "\"}]}");
+    str_builder_add_cstr(sb, "\"}]");
     return sb_cstr(sb);
 }
 
@@ -69,6 +66,30 @@ fn _ollama_embed_to_openai(model, rb, rl) {
     str_builder_add_int(sb, ptok);
     str_builder_add_cstr(sb, "}}");
     return str_builder_build_a(a, sb);
+}
+
+# The tokens an answer to an embeddings request says it took, or -1 when it says none (2.15.5): Ollama's /api/embed has
+# prompt_eval_count (`ollama` = 1), every other usage.prompt_tokens, or usage.total_tokens alone, which is the same
+# where nothing is written. Each is the answer's own key, and is held below
+# 2^32, as _pack_tokens holds a chat's.
+fn embed_tokens(p, len, ollama) {
+    var v = _json_ws(p, len, 0);
+    if (ollama == 1) {
+        v = _json_own_value(p, len, v, "prompt_eval_count", 17);
+    } else {
+        var u = _json_own_value(p, len, v, "usage", 5);
+        v = _json_own_value(p, len, u, "prompt_tokens", 13);
+        if (v < 0) { v = _json_own_value(p, len, u, "total_tokens", 12); }
+    }
+    if (v < 0 || v >= len) { return 0 - 1; }
+    if (load8(p + v) < 48 || load8(p + v) > 57) { return 0 - 1; }
+    var n = 0;
+    while (v < len && load8(p + v) >= 48 && load8(p + v) <= 57) {
+        n = n * 10 + load8(p + v) - 48;
+        if (n > 0xFFFFFFFF) { return 0xFFFFFFFF; }
+        v = v + 1;
+    }
+    return n;
 }
 
 # What the operator's `[[models]] reasoning` says of the model: 1, 0, or -1 when it says nothing.
@@ -194,7 +215,7 @@ fn _json_blank(p, n) {
 # it, escapes and all, so it is decoded: the writers escape.
 fn _openai_no_tools_msg(model) {
     var sb = sb_room_a(req_arena(), 400 + strlen(model));
-    str_builder_add_cstr(sb, _json_text(model));
+    str_builder_add_cstr(sb, _json_quoted_a(req_arena(), model));
     str_builder_add_cstr(sb, " takes no function tools on /v1/chat/completions: OpenAI allows them there only with ");
     str_builder_add_cstr(sb, "reasoning off, and this model's cannot be turned off. It takes them on /v1/responses, ");
     str_builder_add_cstr(sb, "where hoosh sends function tools only, and only for a route that has it ([[providers]] ");
@@ -282,6 +303,36 @@ fn _sampling_note(model, what) {
     str_builder_add_cstr(sb, " ");
     str_builder_add_cstr(sb, what);
     str_builder_add_cstr(sb, " (said once for this model)");
+    hlog_warn(sb_cstr(sb));
+    return 1;
+}
+
+# The settings of a chat that hoosh does not carry (`dropped`, a bit for each REQ_DROPPED name, reqparse.cyr): the log
+# says once which, for each model and set of them (2.15.5). In a table of its own, as full as SAMPLING_TAB_MAX, so that
+# these cannot keep the others from being said.
+var _dropped_said[64];
+
+fn dropped_note(model, dropped) {
+    if (dropped == 0) { return 0; }
+    if (_sampling_tab_add(&_dropped_said, hash_str(model) * 31 + dropped) == 0) { return 0; }
+    var hdr[SB_HDR];
+    var line[384];
+    var sb = sb_on(&hdr, &line, 384);
+    str_builder_add_cstr(sb, "chat: ");
+    var n = strlen(model);
+    if (n > 64) { n = 64; }
+    sb_add_bytes(sb, model, n);
+    str_builder_add_cstr(sb, " is asked without what hoosh does not carry: ");
+    var k = 0;
+    var first = 1;
+    while (k < REQ_DROPPED_N) {
+        if ((dropped & (1 << k)) != 0) {
+            if (first == 0) { str_builder_add_cstr(sb, ", "); }
+            str_builder_add_cstr(sb, req_dropped_name(k));
+            first = 0;
+        }
+        k = k + 1;
+    }
     hlog_warn(sb_cstr(sb));
     return 1;
 }
@@ -665,26 +716,9 @@ fn _build_chat_body_raw_stream(model, messages_raw, messages_len, tools_raw, too
       ollama, route, 1);
 }
 
-# Forward to Ollama native API
-fn ollama_infer(base_url, model, prompt) {
-    var body = _build_chat_body(model, prompt);
-    return http_post_local(base_url, "/api/chat", body, strlen(body));
-}
-
-# Forward to OpenAI-compatible endpoint
-fn openai_compat_infer(base_url, model, prompt) {
-    var body = _build_chat_body(model, prompt);
-    return http_post_local(base_url, "/v1/chat/completions", body, strlen(body));
-}
-
 # Extract "content":"..." from JSON response body (handles nested objects)
 fn ollama_extract_text(resp_body, resp_len) {
     return _json_extract_str(resp_body, resp_len, "content", 7);
-}
-
-# Also works for OpenAI-format responses (same "content" field structure)
-fn openai_extract_text(resp_body, resp_len) {
-    return ollama_extract_text(resp_body, resp_len);
 }
 
 # Pack (prompt, completion) into one i64 as prompt * 2^32 + completion.
@@ -707,42 +741,40 @@ fn _pack_tokens(prompt, comp) {
 
 # Extract token counts from Ollama response
 # Returns packed: prompt_tokens * 0x100000000 + completion_tokens
+# 2.15.5: they are the reply's own, here and in the two below (outcome.cyr _oc_own_count).
 fn extract_ollama_tokens(body, blen) {
-    var prompt = _json_extract_int(body, blen, "prompt_eval_count", 17);
-    var comp = _json_extract_int(body, blen, "eval_count", 10);
-    return _pack_tokens(prompt, comp);
+    var top = _json_ws(body, blen, 0);
+    return _pack_tokens(_oc_own_count(body, blen, top, "prompt_eval_count", 17),
+      _oc_own_count(body, blen, top, "eval_count", 10));
 }
 
 # Extract token counts from an OpenAI-format response ("usage" object).
 # Returns packed: prompt_tokens * 0x100000000 + completion_tokens.
 fn extract_openai_tokens(body, blen) {
-    var prompt = _json_extract_int(body, blen, "prompt_tokens", 13);
-    var comp = _json_extract_int(body, blen, "completion_tokens", 17);
-    return _pack_tokens(prompt, comp);
+    var usage = _oc_openai_usage(body, blen);
+    return _pack_tokens(_oc_own_count(body, blen, usage, "prompt_tokens", 13), _oc_openai_ctok(body, blen, usage));
 }
 
-# True if the route targets a remote https endpoint (needs DNS + TLS + auth).
-# Local http:// backends keep the raw-socket fast path; https:// routes go
-# through sandhi (DNS resolve + TLS + auth headers).
 # Bounds for every REMOTE provider call.
 #
 # sandhi_http_post passes opts = 0, so every option getter returns 0: no
 # connect deadline, no read timeout, no total deadline, and the library
 # default max_bytes. A provider that accepted the connection and then went
 # silent parked a worker forever — the outbound twin of the accepted-socket
-# timeouts added in 2.6.6 — and seven such calls hang the gateway.
+# timeouts added in 2.6.6 — and as many such calls as there are workers hang
+# the gateway.
 #
 # max_bytes is raised well above the 256 KiB default because a long completion
-# legitimately exceeds it, and exceeding it surfaces as SANDHI_ERR_PROTOCOL ->
-# 0, which the retry layer treats as retryable: four identical re-POSTs, each
-# generating and billing a full completion upstream.
+# legitimately exceeds it. A request that meets one of these bounds after it was
+# sent is not sent again (_forward_lost).
 var REMOTE_CONNECT_MS = 10000;
 var REMOTE_READ_MS = 300000;
 var REMOTE_TOTAL_MS = 600000;
 var REMOTE_MAX_BYTES = 8388608;
 
+# 2.15.5: in the request arena, as a stream's are. They were the last thing of hoosh's own that a remote request kept.
 fn _remote_http_opts() {
-    var o = sandhi_http_options_new();
+    var o = sandhi_http_options_new_a(req_arena());
     if (o == 0) { return 0; }
     sandhi_http_options_connect_ms(o, REMOTE_CONNECT_MS);
     sandhi_http_options_read_ms(o, REMOTE_READ_MS);
@@ -753,12 +785,13 @@ fn _remote_http_opts() {
 }
 
 # ── Remote request scratch arena (2.9.3) ──
-# sandhi allocates everything a request needs (the connection, TLS state, record
-# buffers, and a receive buffer of max_response_bytes + 1 = 8 MiB, allocated up
-# front) through the allocator it is given. Through 2.9.2 that was the default
-# one, hoosh's never-freeing heap: every uncached buffered remote request kept
-# ~2.2 MB resident and ~8.5 MB of address space for the life of the process
-# (measured: 12 → 148 MB RSS over 60 requests to one HTTPS upstream).
+# sandhi allocates what a request needs (its head, and a receive buffer that
+# starts at 16 KiB and grows with the answer; until 1.14 it was all of
+# max_response_bytes, and the connection was in here too) through the allocator
+# it is given. Through 2.9.2 that was the default one, hoosh's never-freeing
+# heap: every uncached buffered remote request kept ~2.2 MB resident and ~8.5 MB
+# of address space for the life of the process (measured: 12 → 148 MB RSS over
+# 60 requests to one HTTPS upstream).
 #
 # Now each thread that makes remote calls owns one growable arena. It is reset
 # at the START of the thread's next remote call, so it settles at the largest
@@ -767,7 +800,8 @@ fn _remote_http_opts() {
 # (provider_forward's `rb`, the semantic-cache embedding), the error capture
 # copies into its own buffer, and a response written to the client is written
 # before the handler returns. Nothing from the arena may outlive the request
-# that made it, so connection pooling (whose conns would) cannot share it.
+# that made it. A connection kept for the next request does (_remote_post), and
+# since sandhi 1.14.0 it owns its memory, so nothing of it is in here.
 #
 # Slot 6 is a fixed thread-local slot (0-15 are fixed; trace 1, reqbuf 2,
 # provider_err 3, auth 4, chat id 5). Every remote caller runs on a pool worker
@@ -798,6 +832,138 @@ fn _remote_http_opts_for(route) {
     return o;
 }
 
+# ── Connections kept for the next buffered request (2.15.5) ──
+# A new connection to a provider costs a round trip for TCP and one or two for TLS before the request can go
+# (docs/development/performance.md has what that is). sandhi's pool keeps one that a 2xx left open, by host and port,
+# for any worker to take. A route with a TLS policy (pinned certificates, mTLS) never uses it: sandhi opens a
+# connection of its own for each such request. Streams cannot use it yet; sandhi's stream verbs take no pool.
+#
+# REMOTE_IDLE_MS is how long one may wait. It is well under what servers and NATs allow (60 s and more, mostly): past
+# theirs, a request can be sent to nobody. One that its server closed is seen to be closed, and is not used.
+var REMOTE_IDLE_MS = 30000;
+
+# The one case that cannot be seen: the server closes as the request goes out. The request then fails with nothing
+# received, and sandhi does not send a POST again, because it cannot know that it was not acted on. Before the pool
+# that could not happen, so hoosh sends it once more, on a new connection. For a chat it would have waited and tried
+# again; an embedding has no second try, and would have been a 502.
+#
+# It must not pay for a prompt twice. A server that has closed answers the first bytes with a reset, one round trip
+# away. One that took the prompt, worked on it and then died takes longer, and that failure goes back as it always
+# did. sandhi does not say whether the connection was a kept one, so a new one that fails this fast while others to the
+# same server wait is sent again too: to a server that took nothing, or refused.
+#
+# Or the server says 408 as it gives a connection up, and that crosses with the request. It has not read it then.
+var REMOTE_STALE_MS = 1000;
+
+var _remote_pool = 0;
+var _remote_pool_used = 0;      # when the last request that could use it ended (clock_now_ms)
+
+# Before the workers start, so that no two make one. `per_host` is the most that wait for one provider: more than
+# there are workers can never be in use. 0 when there is no memory for it, and then each request opens its own, as
+# before.
+fn remote_pool_start(per_host) {
+    if (_remote_pool == 0) { _remote_pool = sandhi_http_pool_new(per_host, REMOTE_IDLE_MS); }
+    return _remote_pool;
+}
+
+# From the health thread: when no request has come for REMOTE_IDLE_MS, close what still waits. The pool itself closes
+# the old ones only as others come back to it, so after the last request they would stay, half closed by the provider.
+# Returns how many there were.
+fn remote_pool_rest() {
+    if (_remote_pool == 0) { return 0; }
+    var n = sandhi_http_pool_idle_count(_remote_pool);
+    if (n == 0 || clock_now_ms() - _remote_pool_used < REMOTE_IDLE_MS) { return 0; }
+    sandhi_http_pool_close(_remote_pool);
+    return n;
+}
+
+# 1 when a connection to the server of `url` waits for the next request. It is asked for the server's own: a count over
+# all of them, another provider's too, had a prompt sent twice to one whose every connection was new.
+fn _remote_waits(url) {
+    var u = sandhi_url_parse_a(req_arena(), url);
+    if (u == 0) { return 0; }
+    return _sandhi_pool_has_idle(_remote_pool, sandhi_url_host(u), sandhi_url_port(u),
+      sandhi_url_scheme(u) == SANDHI_URL_HTTPS);
+}
+
+# 1 when a request that failed with `kind` after `ms` had met a connection its server was closing: see
+# REMOTE_STALE_MS. `idle` is 0 when no connection to that server waited when it was sent.
+fn _remote_was_stale(kind, status, idle, ms) {
+    if (idle == 0 || ms > REMOTE_STALE_MS) { return 0; }
+    if (kind == SANDHI_OK) { return status == 408; }
+    return kind == SANDHI_ERR_CONNECT || kind == SANDHI_ERR_TLS;
+}
+
+# POST to a remote provider and read its whole answer: sandhi's response, in the remote arena, or 0. Every buffered
+# request goes through here. `hdrs` and `body` must not be in the remote arena, which each try starts from empty.
+fn _remote_post(route, url, hdrs, body, blen) {
+    var o = _remote_http_opts_for(route);
+    var idle = 0;
+    if (o != 0 && _remote_pool != 0 && route_tls_policy(route) == 0) {
+        sandhi_http_options_pool(o, _remote_pool);
+        idle = _remote_waits(url);
+    }
+    var t0 = clock_now_ms();
+    var r = sandhi_http_post_opts_a(_remote_arena(), url, hdrs, body, blen, o);
+    var now = clock_now_ms();
+    _remote_pool_used = now;
+    if (r == 0) { return 0; }
+    if (_remote_was_stale(sandhi_http_err_kind(r), sandhi_http_status(r), idle, now - t0) == 0) { return r; }
+    if (client_gone() == 1) { return r; }
+    hlog_debug("provider: a kept connection was closed as the request went out; sent again on a new one");
+    sandhi_http_options_pool(o, 0);
+    return sandhi_http_post_opts_a(_remote_arena(), url, hdrs, body, blen, o);
+}
+
+# ── A request that was sent and got no whole answer (2.15.5) ──
+# Its provider may have made the answer all the same, and charge for it. When the time or the size it may take was used
+# up, the next try would most likely end so too: through 2.15.4 an answer that took more than 300 s was made and paid
+# for four times and held a worker for twenty minutes, and the client was told that the provider could not be reached.
+# Now it is asked for once. An answer that was cut is asked for again, as a stream that was cut is, and so is anything
+# that failed before the request was out.
+
+# What became of a buffered https request that failed with `kind` after `ms`, as http_lost has it for http. `msg` is
+# sandhi's, which over HTTP/1.1 it has for an answer over the cap and for no other PROTOCOL error.
+#
+# The kind does not tell silence: with a deadline for the whole request, which each has, sandhi calls a read that timed
+# out a CONNECT, and a connect that did a TIMEOUT. The time does: a connect is given up long before REMOTE_READ_MS. A
+# handshake that hangs for as long is taken for silence, and so is an answer that came in bits for as long and was cut.
+fn _remote_lost(kind, msg, ms) {
+    if (kind == SANDHI_ERR_PROTOCOL) {
+        if (msg != 0) { return HTTP_LOST_LONG; }
+        return HTTP_LOST_CUT;
+    }
+    if ((kind == SANDHI_ERR_TIMEOUT || kind == SANDHI_ERR_CONNECT) && ms >= REMOTE_READ_MS) { return HTTP_LOST_SILENT; }
+    return HTTP_LOST_NONE;
+}
+
+# What provider_forward answers for a request that was `lost`, a HTTP_LOST_*, after `ms`: 0 when it may be asked again,
+# or FWD_PERMANENT. Why is kept for the log and the client.
+fn _forward_lost(lost, ms) {
+    if (lost == HTTP_LOST_NONE || client_gone() == 1) { return 0; }
+    if (lost == HTTP_LOST_CUT) {
+        provider_err_lost(502, "the provider's answer was cut before it ended, or is not HTTP");
+        return 0;
+    }
+    var hdr[SB_HDR];
+    var line[96];
+    var sb = sb_on(&hdr, &line, 96);
+    var status = 504;
+    if (lost == HTTP_LOST_SILENT) {
+        str_builder_add_cstr(sb, "the provider did not answer within ");
+        str_builder_add_int(sb, ms / 1000);
+        str_builder_add_cstr(sb, " s");
+    } else {
+        status = 502;
+        str_builder_add_cstr(sb, "the provider's answer is longer than ");
+        str_builder_add_int(sb, REMOTE_MAX_BYTES / 1048576);
+        str_builder_add_cstr(sb, " MiB");
+    }
+    provider_err_lost(status, sb_cstr(sb));
+    hlog_warn(provider_err_log_line());
+    return FWD_PERMANENT;
+}
+
 # Options for a remote STREAM (2.7.0). The stream used sandhi_http_stream with no
 # options, so every getter answered 0: no connect deadline and no read timeout,
 # and a provider that accepted and then went silent parked a worker forever, the
@@ -805,7 +971,7 @@ fn _remote_http_opts_for(route) {
 # bound, as on the local stream path; there is no total deadline, so a long
 # generation is not cut off.
 fn _remote_stream_opts(route) {
-    var o = sandhi_http_options_new();
+    var o = sandhi_http_options_new_a(req_arena());
     if (o == 0) { return 0; }
     sandhi_http_options_connect_ms(o, REMOTE_CONNECT_MS);
     sandhi_http_options_read_ms(o, REMOTE_READ_MS);
@@ -831,38 +997,6 @@ fn _provider_path(route) {
 fn _chat_path(route, model, gen) {
     if (on_responses(route, model, gen) == 1) { return "/v1/responses"; }
     return _provider_path(route);
-}
-
-# Span (ptr,len) of the object value after `"key":{`, or 0 if not found. Keeps
-# searching past a same-name match that is a *value* (e.g. "function" appears as
-# both the value of "type" and the real object key in an OpenAI tool).
-# 2.11.2: the record is in the request arena, as _json_obj_str_field's (jsonlite.cyr).
-fn _json_obj_obj_span(p, len, key, keylen) {
-    var r = alloc_via(req_arena(), 16);
-    if (r == 0) { return 0; }
-    return _json_obj_obj_span_in(p, len, key, keylen, r);
-}
-
-# _json_obj_obj_span into the caller's 16-byte record `out`: returns out, or 0.
-fn _json_obj_obj_span_in(p, len, key, keylen, out) {
-    var i = 0;
-    while (i + keylen + 2 < len) {
-        if (load8(p + i) == 34 && memeq(p + i + 1, key, keylen) == 1
-          && load8(p + i + 1 + keylen) == 34) {
-            var j = i + 2 + keylen;
-            while (j < len && (load8(p + j) == 32 || load8(p + j) == 58)) {
-                j = j + 1;
-            }
-            if (j < len && load8(p + j) == 123) {
-                var end = _json_obj_end(p, len, j);
-                store64(out, p + j);
-                store64(out + 8, end - j);
-                return out;
-            }
-        }
-        i = i + 1;
-    }
-    return 0;
 }
 
 # Append ptr[0..len) into sb, JSON-escaping it for a string value: `"` and `\`
@@ -924,37 +1058,37 @@ fn _splice_warn(nm_p, nm_l, what) {
 # Ollama as it is (`objects` = 1), and to Anthropic as `{}`, as it always has. A call with no `arguments` is a call
 # with none: `{}`, and nothing to log.
 fn _sb_add_call_args(sb, fp, fl, nm_p, nm_l, objects) {
-    var fb[16];
-    var argf = _json_obj_str_field_in(fp, fl, "arguments", 9, &fb);
-    if (argf != 0) {
-        if (json_splice_args(sb, load64(argf), load64(argf + 8)) == 0) {
+    var v = _json_own_value(fp, fl, _json_ws(fp, fl, 0), "arguments", 9);
+    var c = 0;
+    if (v >= 0) { c = load8(fp + v); }
+    if (c == 34) {
+        if (json_splice_args(sb, fp + v + 1, _json_quote_at(fp, fl, v) - v - 1) == 0) {
             _splice_warn(nm_p, nm_l, "arguments are not one whole JSON object");
         }
         return 0;
     }
-    if (objects == 1) {
-        var argo = _json_obj_obj_span_in(fp, fl, "arguments", 9, &fb);
-        if (argo != 0) {
-            if (json_splice_object(sb, load64(argo), load64(argo + 8)) == 0) {
-                _splice_warn(nm_p, nm_l, "arguments are not one whole JSON object");
-            }
-            return 0;
+    if (objects == 1 && c == 123) {
+        if (json_splice_object(sb, fp + v, _json_span_end(fp, fl, v) - v) == 0) {
+            _splice_warn(nm_p, nm_l, "arguments are not one whole JSON object");
         }
+        return 0;
     }
     str_builder_add_cstr(sb, "{}");
-    if (_json_value_pos(fp, fl, "arguments", 9) >= 0) {
-        _splice_warn(nm_p, nm_l, "arguments are not a string holding a JSON object");
-    }
+    if (v >= 0) { _splice_warn(nm_p, nm_l, "arguments are not a string holding a JSON object"); }
     return 0;
 }
 
 # Convert an OpenAI `tools` array to Anthropic/Gemini shape. Each OpenAI tool is
 # `{"type":"function","function":{name,description,parameters}}`; we emit
 # `{"name","description","<schema_key>":<parameters>}` where schema_key is
-# "input_schema" (Anthropic) or "parameters" (Gemini). Returns a cstr array, in the request arena (2.11.2): never
-# longer than the tools it converts, and each field appended in place (a heap copy of each through 2.11.1).
+# "input_schema" (Anthropic) or "parametersJsonSchema" (Gemini). Returns a cstr array, in the request arena (2.11.2),
+# with each field appended in place (a heap copy of each through 2.11.1).
+# 2.15.5: the three are the function's own. The first of each name at any depth was taken, so a tool could go out with a
+# parameter's description, or not at all for a parameter called `name`. One with no description has none in what is
+# sent, and one with no parameters has the empty schema Anthropic insists on. Gemini refuses that one, and is told of
+# none.
 fn _tools_convert(tools_raw, tools_len, schema_key) {
-    var sb = sb_room_a(req_arena(), tools_len + 64);
+    var sb = sb_room_a(req_arena(), tools_len + 256);
     str_builder_putc(sb, '[');
     var first = 1;
     var i = 0;
@@ -969,34 +1103,33 @@ fn _tools_convert(tools_raw, tools_len, schema_key) {
                 i = tools_len;
             } else {
                 var obj_end = _json_obj_end(tools_raw, tools_len, i);
-                var func = _json_obj_obj_span(tools_raw + i, obj_end - i, "function", 8);
-                if (func != 0) {
-                    var fptr = load64(func);
-                    var flen = load64(func + 8);
-                    var nm = _json_obj_str_field(fptr, flen, "name", 4);
-                    var ds = _json_obj_str_field(fptr, flen, "description", 11);
-                    var pm = _json_obj_obj_span(fptr, flen, "parameters", 10);
-                    if (nm != 0) {
-                        if (first == 0) { str_builder_putc(sb, ','); }
-                        str_builder_add_cstr(sb, "{\"name\":\"");
-                        sb_add_bytes(sb, load64(nm), load64(nm + 8));
-                        str_builder_add_cstr(sb, "\",\"description\":\"");
-                        if (ds != 0) {
-                            sb_add_bytes(sb, load64(ds), load64(ds + 8));
-                        }
-                        str_builder_add_cstr(sb, "\",\"");
+                var func = _json_own_value(tools_raw, obj_end, i, "function", 8);
+                var nm[16];
+                var ds[16];
+                if (_oc_own_str(tools_raw, obj_end, func, "name", 4, &nm) == 1) {
+                    if (first == 0) { str_builder_putc(sb, ','); }
+                    str_builder_add_cstr(sb, "{\"name\":\"");
+                    sb_add_bytes(sb, load64(&nm), load64(&nm + 8));
+                    str_builder_putc(sb, '"');
+                    if (_oc_own_str(tools_raw, obj_end, func, "description", 11, &ds) == 1 && load64(&ds + 8) > 0) {
+                        str_builder_add_cstr(sb, ",\"description\":\"");
+                        sb_add_bytes(sb, load64(&ds), load64(&ds + 8));
+                        str_builder_putc(sb, '"');
+                    }
+                    var pm = _json_own_value(tools_raw, obj_end, func, "parameters", 10);
+                    if (pm >= 0 && load8(tools_raw + pm) == 123
+                      && _says_nothing(tools_raw, obj_end, pm) == 0) {
+                        str_builder_add_cstr(sb, ",\"");
                         str_builder_add_cstr(sb, schema_key);
                         str_builder_add_cstr(sb, "\":");
-                        if (pm != 0) {
-                            if (json_splice_object(sb, load64(pm), load64(pm + 8)) == 0) {
-                                _splice_warn(load64(nm), load64(nm + 8), "parameters are not one whole JSON object");
-                            }
-                        } else {
-                            str_builder_add_cstr(sb, "{}");
+                        if (json_splice_object(sb, tools_raw + pm, _json_span_end(tools_raw, obj_end, pm) - pm) == 0) {
+                            _splice_warn(load64(&nm), load64(&nm + 8), "parameters are not one whole JSON object");
                         }
-                        str_builder_putc(sb, '}');
-                        first = 0;
+                    } elif (streq(schema_key, "input_schema") == 1) {
+                        str_builder_add_cstr(sb, ",\"input_schema\":{\"type\":\"object\",\"properties\":{}}");
                     }
+                    str_builder_putc(sb, '}');
+                    first = 0;
                 }
                 i = obj_end;
             }
@@ -1362,43 +1495,24 @@ fn _build_anthropic_body(model, messages_raw, messages_len, tools_raw, tools_len
       blocks);
 }
 
-# Anthropic /v1/messages body from a bare prompt (no messages array), in the request arena (2.11.2).
-fn _build_anthropic_body_prompt(model, prompt) {
-    var sb = sb_room_a(req_arena(), 128 + strlen(model) + strlen(prompt));
-    str_builder_add_cstr(sb, "{\"model\":\"");
-    str_builder_add_cstr(sb, model);
-    str_builder_add_cstr(sb, "\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"");
-    str_builder_add_cstr(sb, prompt);
-    str_builder_add_cstr(sb, "\"}]}");
-    return sb_cstr(sb);
-}
-
 # Extract assistant text from an Anthropic response: content[].text.
 # Finds the first "text":"..." and returns the unescaped-boundary slice.
 fn anthropic_extract_text(resp_body, resp_len) {
     return _json_extract_str(resp_body, resp_len, "text", 4);
 }
 
-# Extract the extended-thinking text from an Anthropic streaming/response payload (2.5.0). Anthropic emits reasoning
-# as `thinking_delta` events ({"delta":{"type":"thinking_delta","thinking":"..."}}) and a thinking content block
-# ({"type":"thinking","thinking":"..."}); both carry the reasoning under "thinking". Only present on thinking
-# events, so a text_delta / signature_delta / message event extracts to empty (skipped by the caller). The
-# request must ENABLE thinking (budget_tokens, see _build_anthropic_body_x) for Anthropic to send these at all.
-fn anthropic_extract_thinking(resp_body, resp_len) {
-    return _json_extract_str(resp_body, resp_len, "thinking", 8);
-}
-
 # Extract token counts from an Anthropic response usage object.
 # Returns packed: the whole prompt * 0x100000000 + output_tokens. 2.13.0: the whole, because input_tokens is what is
 # left after the prompt cache (outcome_cache_counts).
 fn extract_anthropic_tokens(body, blen) {
-    var prompt = _json_extract_int(body, blen, "input_tokens", 12);
+    var u = _oc_anthropic_usage(body, blen);
+    var prompt = _oc_own_count(body, blen, u, "input_tokens", 12);
+    if (prompt < 0) { prompt = 0; }
     var c[24];
     outcome_cache_counts(body, blen, 1, &c);
     if (load64(&c) > 0) { prompt = prompt + load64(&c); }
     if (load64(&c + 8) > 0) { prompt = prompt + load64(&c + 8); }
-    var comp = _json_extract_int(body, blen, "output_tokens", 13);
-    return _pack_tokens(prompt, comp);
+    return _pack_tokens(prompt, _oc_own_count(body, blen, u, "output_tokens", 13));
 }
 
 # Extract assistant text from a Gemini response: candidates[].content.parts[].text.
@@ -1410,13 +1524,14 @@ fn gemini_extract_text(resp_body, resp_len) {
 # Extract token counts from a Gemini response usageMetadata object.
 # Returns packed: promptTokenCount * 0x100000000 + candidatesTokenCount.
 fn extract_gemini_tokens(body, blen) {
-    var prompt = _json_extract_int(body, blen, "promptTokenCount", 16);
-    var comp = _json_extract_int(body, blen, "candidatesTokenCount", 20);
+    var u = _oc_gemini_usage(body, blen);
+    var comp = _oc_own_count(body, blen, u, "candidatesTokenCount", 20);
     # 2.8.0: Gemini 2.5 and later think by default and bill the thinking as OUTPUT (usageMetadata
     # thoughtsTokenCount, outside candidatesTokenCount) — hoosh counted only the candidates and under-billed.
-    var thoughts = _json_extract_int(body, blen, "thoughtsTokenCount", 18);
+    var thoughts = _oc_own_count(body, blen, u, "thoughtsTokenCount", 18);
+    if (comp < 0) { comp = 0; }
     if (thoughts > 0) { comp = comp + thoughts; }
-    return _pack_tokens(prompt, comp);
+    return _pack_tokens(_oc_own_count(body, blen, u, "promptTokenCount", 16), comp);
 }
 
 # A model's name in a URL's path (2.13.4). It is the client's: a `?` in it began a query, and a space ends the path in
@@ -1440,49 +1555,34 @@ fn _sb_add_path(sb, s) {
     return 0;
 }
 
-# base + "/v1beta/models/<model>:generateContent?key=<key>" -> fresh cstr, in the request arena (2.11.2, as the other
-# URLs and headers below: a remote request kept each on the heap through 2.11.1).
-# Gemini authenticates via the key query param (no Authorization header).
-fn _gemini_url(base, model, key) {
-    var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model) + _cstr_len0(key));
+# base + "/v1beta/models/<model>:generateContent" -> fresh cstr, in the request arena (2.11.2, as the other URLs and
+# headers below: a remote request kept each on the heap through 2.11.1). 2.15.5: the key is in no URL. It goes in a
+# header, as every other provider's (_provider_headers): a proxy writes URLs in its log, and an error may repeat one.
+fn _gemini_url(base, model) {
+    var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model));
     sb_add_bytes(sb, base, url_base_len(base, "/v1beta/models/"));
     str_builder_add_cstr(sb, "/v1beta/models/");
     _sb_add_path(sb, model);
     str_builder_add_cstr(sb, ":generateContent");
-    if (key != 0) {
-        str_builder_add_cstr(sb, "?key=");
-        str_builder_add_cstr(sb, key);
-    }
     return sb_cstr(sb);
 }
 
 # Streaming variant: :streamGenerateContent with `alt=sse` so the response is
-# an SSE stream of candidate deltas (key stays in the query string).
-fn _gemini_url_stream(base, model, key) {
-    var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model) + _cstr_len0(key));
+# an SSE stream of candidate deltas.
+fn _gemini_url_stream(base, model) {
+    var sb = sb_room_a(req_arena(), 96 + strlen(base) + strlen(model));
     sb_add_bytes(sb, base, url_base_len(base, "/v1beta/models/"));
     str_builder_add_cstr(sb, "/v1beta/models/");
     _sb_add_path(sb, model);
     str_builder_add_cstr(sb, ":streamGenerateContent?alt=sse");
-    if (key != 0) {
-        str_builder_add_cstr(sb, "&key=");
-        str_builder_add_cstr(sb, key);
-    }
     return sb_cstr(sb);
 }
 
-# The path a chat is asked on at an http server. 2.13.4: Gemini's too, which was sent its own body on OpenAI's path. Its
-# key is not in it: http_client.cyr adds a route's key to whatever it asks.
+# The path a chat is asked on at an http server. 2.13.4: Gemini's too, which was sent its own body on OpenAI's path.
 fn _local_path(route, model, gen, stream) {
     if (route_provider(route) != PROV_GOOGLE) { return _chat_path(route, model, gen); }
-    if (stream == 1) { return _gemini_url_stream("", model, 0); }
-    return _gemini_url("", model, 0);
-}
-
-# strlen, or 0 for a null pointer.
-fn _cstr_len0(s) {
-    if (s == 0) { return 0; }
-    return strlen(s);
+    if (stream == 1) { return _gemini_url_stream("", model); }
+    return _gemini_url("", model);
 }
 
 # base_url + path -> fresh cstr (e.g. "https://api.openai.com/v1/chat/completions"). 2.13.4: a "/v1" or '/' at the end
@@ -1520,8 +1620,8 @@ fn _anthropic_version_of(av) {
 }
 
 # sandhi header set: Content-Type + per-provider auth. Anthropic uses
-# x-api-key + anthropic-version; Google authenticates via the URL key query
-# param (no auth header); everything else uses Authorization: Bearer.
+# x-api-key + anthropic-version, Google x-goog-api-key (2.15.5; its key was in
+# the URL), and everything else Authorization: Bearer.
 # 2.11.2: the set and its copies are in the request arena; every caller sends it within its job.
 fn _provider_headers(route) {
     var a = req_arena();
@@ -1533,28 +1633,18 @@ fn _provider_headers(route) {
         if (route_provider(route) == PROV_ANTHROPIC) {
             sandhi_headers_add_a(a, h, "x-api-key", key);
             sandhi_headers_add_a(a, h, "anthropic-version", anthropic_api_version());
+        } elif (route_provider(route) == PROV_GOOGLE) {
+            sandhi_headers_add_a(a, h, "x-goog-api-key", key);
         } else {
-            if (route_provider(route) != PROV_GOOGLE) {
-                sandhi_headers_add_a(a, h, "Authorization", _bearer_value(key));
-            }
+            sandhi_headers_add_a(a, h, "Authorization", _bearer_value(key));
         }
     }
     return h;
 }
 
-# Forward request to provider and extract text + tokens
-# Result: text(8) latency_ms(8) prompt_tok(8) comp_tok(8) = 32 bytes, or 0 on failure
-
-# Span (ptr,len) of the array value after `"key":[`, or 0. Keeps searching past
-# a same-name match whose value is not an array.
-# 2.11.2: the record is in the request arena, as _json_obj_str_field's (jsonlite.cyr).
-fn _json_arr_span(p, len, key, keylen) {
-    var r = alloc_via(req_arena(), 16);
-    if (r == 0) { return 0; }
-    return _json_arr_span_in(p, len, key, keylen, r);
-}
-
-# _json_arr_span into the caller's 16-byte record `out`: returns out, or 0.
+# Span (ptr,len) of the array value after `"key":[` into the caller's 16-byte
+# record `out`: returns out, or 0. Keeps searching past a same-name match whose
+# value is not an array.
 fn _json_arr_span_in(p, len, key, keylen, out) {
     var i = 0;
     while (i + keylen + 2 < len) {
@@ -1636,23 +1726,19 @@ fn _anthropic_tool_calls(rb, rbl) {
         var ch = load8(cp + i);
         if (ch == 123) {
             var oe = _json_span_end(cp, cl, i);
-            var ol = oe - i;
-            var tf = _json_obj_str_field(cp + i, ol, "type", 4);
-            if (tf != 0) {
-                if (load64(tf + 8) == 8 && memeq(load64(tf), "tool_use", 8) == 1) {
-                    var idf = _json_obj_str_field(cp + i, ol, "id", 2);
-                    var nmf = _json_obj_str_field(cp + i, ol, "name", 4);
-                    var inf = _json_obj_obj_span(cp + i, ol, "input", 5);
-                    if (idf != 0 && nmf != 0) {
-                        if (first == 0) { str_builder_putc(sb, ','); }
-                        var ap = 0;
-                        var al = 0;
-                        if (inf != 0) { ap = load64(inf); al = load64(inf + 8); }
-                        _emit_tool_call(sb, 0 - 1, load64(idf), load64(idf + 8),
-                          load64(nmf), load64(nmf + 8), ap, al);
-                        first = 0;
-                    }
-                }
+            var own[16];
+            var idf[16];
+            var nmf[16];
+            # 2.15.5: the block's own, wherever its input stands and whatever is in that.
+            if (_oc_own_str(cp, cl, i, "type", 4, &own) == 1 && _span_is(&own, "tool_use") == 1
+              && _oc_own_str(cp, cl, i, "id", 2, &idf) == 1 && _oc_own_str(cp, cl, i, "name", 4, &nmf) == 1) {
+                if (first == 0) { str_builder_putc(sb, ','); }
+                var ap = 0;
+                var al = 0;
+                var inp = _json_own_value(cp, cl, i, "input", 5);
+                if (inp >= 0 && load8(cp + inp) == 123) { ap = cp + inp; al = _json_span_end(cp, cl, inp) - inp; }
+                _emit_tool_call(sb, 0 - 1, load64(&idf), load64(&idf + 8), load64(&nmf), load64(&nmf + 8), ap, al);
+                first = 0;
             }
             i = oe;
         } else {
@@ -1684,71 +1770,55 @@ fn _anthropic_tool_calls(rb, rbl) {
 # 2.14.2: `seq` is 0 for a reply, and for a stream the calls sent so far, as for _gemini_tool_calls. A streamed call had
 # no `index`, by which a client tells the calls of one message apart, and those that came each on its own line with no
 # id were all "call_0".
+#
+# 2.15.5: a call's id, name and arguments are its own (turns.cyr), and one with no id gets one that no other has, as
+# Gemini's do. The first "id" anywhere in the call was taken, so a tool with an argument of that name gave its value to
+# the call, and two calls about one thing had the same. The rest began again at "call_0" in each reply, and so meant
+# another call in every round of a conversation.
 fn _ollama_tool_calls(rb, rbl, seq) {
     var spb[16];
     var span = _json_arr_span_in(rb, rbl, "tool_calls", 10, &spb);
     if (span == 0) { return 0; }
-    var cp = load64(span);
-    var cl = load64(span + 8);
-    var sb = sb_room_a(req_arena(), cl * 2 + 64);     # 2.11.2: in the request arena, as _anthropic_tool_calls's
-    var idh[SB_HDR];
-    var idbuf[32];
+    var sb = sb_room_a(req_arena(), load64(span + 8) * 2 + 64);     # 2.11.2: in the request arena, as Anthropic's
+    var t[TURN_SIZE];                  # what call_next reads of a turn: the array of its calls
+    store64(&t + TURN_P, load64(span));
+    store64(&t + TURN_LEN, load64(span + 8));
+    var call[CALL_SIZE];
+    var idbuf[48];
+    var args[16];
     str_builder_putc(sb, '[');
     var first = 1;
     var idx = 0;
     if (seq != 0) { idx = load64(seq); }
-    var i = 1;
-    while (i < cl) {
-        var ch = load8(cp + i);
-        if (ch == 123) {
-            var oe = _json_span_end(cp, cl, i);
-            var ol = oe - i;
-            var fnspan = _json_obj_obj_span(cp + i, ol, "function", 8);
-            if (fnspan != 0) {
-                var fp = load64(fnspan);
-                var fl = load64(fnspan + 8);
-                var nmf = _json_obj_str_field(fp, fl, "name", 4);
-                if (nmf != 0) {
-                    # id: use the model's when present, else synthesise a stable one (mirrors the
-                    # Gemini converter, which has no upstream id either).
-                    var idf = _json_obj_str_field(cp + i, ol, "id", 2);
-                    var idp = 0;
-                    var idl = 0;
-                    if (idf != 0) {
-                        idp = load64(idf);
-                        idl = load64(idf + 8);
-                    } else {
-                        var idb = sb_on(&idh, &idbuf, 32);
-                        str_builder_add_cstr(idb, "call_");
-                        str_builder_add_int(idb, idx);
-                        idp = sb_cstr(idb);
-                        idl = sb_len(idb);
-                    }
-                    if (first == 0) { str_builder_putc(sb, ','); }
-                    var at = 0 - 1;
-                    if (seq != 0) { at = idx; }
-                    var argo = _json_obj_obj_span(fp, fl, "arguments", 9);
-                    if (argo != 0) {
-                        _emit_tool_call(sb, at, idp, idl, load64(nmf), load64(nmf + 8),
-                          load64(argo), load64(argo + 8));
-                    } else {
-                        var args = _json_obj_str_field(fp, fl, "arguments", 9);
-                        if (args != 0) {
-                            _emit_tool_call_encoded(sb, at, idp, idl, load64(nmf), load64(nmf + 8),
-                              load64(args), load64(args + 8));
-                        } else {
-                            _emit_tool_call(sb, at, idp, idl, load64(nmf), load64(nmf + 8), 0, 0);
-                        }
-                    }
-                    first = 0;
-                    idx = idx + 1;
-                    if (seq != 0) { store64(seq, idx); }
-                }
+    var i = call_next(&t, 1, &call);
+    while (i >= 0) {
+        var nmp = load64(&call + CALL_NAME);
+        var nml = load64(&call + CALL_NAME + 8);
+        if (nml > 0) {
+            var idp = load64(&call + CALL_ID);
+            var idl = load64(&call + CALL_ID + 8);
+            if (idl == 0) {
+                idp = &idbuf;
+                idl = gemini_call_id(&call + CALL_ID, &idbuf);
             }
-            i = oe;
-        } else {
-            i = i + 1;
+            if (first == 0) { str_builder_putc(sb, ','); }
+            var at = 0 - 1;
+            if (seq != 0) { at = idx; }
+            var fp = load64(&call + CALL_FN);
+            var fl = load64(&call + CALL_FN + 8);
+            var v = _json_own_value(fp, fl, 0, "arguments", 9);
+            if (v >= 0 && load8(fp + v) == 123) {
+                _emit_tool_call(sb, at, idp, idl, nmp, nml, fp + v, _json_span_end(fp, fl, v) - v);
+            } elif (v >= 0 && _oc_str_at(fp, fl, v, &args) == 1) {
+                _emit_tool_call_encoded(sb, at, idp, idl, nmp, nml, load64(&args), load64(&args + 8));
+            } else {
+                _emit_tool_call(sb, at, idp, idl, nmp, nml, 0, 0);
+            }
+            first = 0;
+            idx = idx + 1;
+            if (seq != 0) { store64(seq, idx); }
         }
+        i = call_next(&t, i, &call);
     }
     str_builder_putc(sb, ']');
     if (first == 1) { return 0; }
@@ -1759,42 +1829,15 @@ fn _ollama_tool_calls(rb, rbl, seq) {
 # as a NUL-terminated cstr, or 0 if absent. Balanced-bracket scan with string
 # handling.
 fn _extract_openai_tool_calls(rb, rbl) {
-    var i = 0;
-    while (i + 13 < rbl) {
-        if (memeq(rb + i, "\"tool_calls\":", 13) == 1) {
-            var j = i + 13;
-            while (j < rbl && load8(rb + j) == 32) { j = j + 1; }
-            if (j < rbl && load8(rb + j) == 91) {
-                var depth = 1;
-                var start = j;
-                j = j + 1;
-                while (j < rbl && depth > 0) {
-                    var ch = load8(rb + j);
-                    if (ch == 91) { depth = depth + 1; }
-                    if (ch == 93) { depth = depth - 1; }
-                    if (ch == 34) {
-                        j = j + 1;
-                        while (j < rbl) {
-                            if (load8(rb + j) == 34) { break; }
-                            if (load8(rb + j) == 92) { j = j + 1; }
-                            j = j + 1;
-                        }
-                    }
-                    j = j + 1;
-                }
-                var len = j - start;
-                # Empty array "[]" carries no calls.
-                if (len <= 2) { return 0; }
-                var out = alloc_via(req_arena(), len + 1);     # 2.11.2: in the request arena (ADR 013)
-                if (out == 0) { return 0; }
-                memcpy(out, rb + start, len);
-                store8(out + len, 0);
-                return out;
-            }
-        }
-        i = i + 1;
+    # 2.15.5: those of the first choice's own message, or of its delta. The key was looked for anywhere, with its colon
+    # right behind it.
+    var choice = _oc_first_choice(rb, rbl);
+    var at = _json_own_value(rb, rbl, _json_own_value(rb, rbl, choice, "message", 7), "tool_calls", 10);
+    if (at < 0 || _says_nothing(rb, rbl, at) == 1) {        # some write both, and null for the one that is not meant
+        at = _json_own_value(rb, rbl, _json_own_value(rb, rbl, choice, "delta", 5), "tool_calls", 10);
     }
-    return 0;
+    if (at < 0 || load8(rb + at) != 91 || _says_nothing(rb, rbl, at) == 1) { return 0; }
+    return _mem_keep_a(req_arena(), rb + at, _json_value_end(rb, rbl, at) - at);     # 2.11.2: in the request arena
 }
 
 # _provider_err_capture: pull the reason out of a provider's error body and hand it to provider_err.cyr.
@@ -1809,8 +1852,10 @@ fn _extract_openai_tool_calls(rb, rbl) {
 # with its backslashes doubled.
 #
 # 2.13.4: the reason is more than `message` at OpenRouter and MiMo (provider_err.cyr provider_err_text).
-fn _provider_err_capture(status, body, blen) {
+# 2.15.5: and `route`'s own key is in none of it. The body is written over where it has the key.
+fn _provider_err_capture(route, status, body, blen) {
     if (body == 0 || blen <= 0) { return provider_err_set(status, 0, 0); }
+    blen = key_hide(body, blen, route_api_key(route));
     var msg = provider_err_text(req_arena(), body, blen);
     if (strlen(msg) > 0) { return provider_err_set(status, msg, strlen(msg)); }
     return provider_err_set(status, body, blen);
@@ -1820,7 +1865,7 @@ fn _provider_err_capture(status, body, blen) {
 # the client (2.6.5). Returns what the forward answers: FWD_AGAIN when the options now have right what was refused
 # (2.12.5), FWD_PERMANENT for a 4xx that is not 408/429, which fails the same on every attempt (2.5.3), or 0.
 fn _forward_refused(route, model, gen, tools, st, body, len) {
-    _provider_err_capture(st, body, len);
+    _provider_err_capture(route, st, body, len);
     if (status_retryable(st) == 1) { return 0; }
     if (openai_refusal_fix(route, model, gen, tools) == 1) { return FWD_AGAIN; }
     hlog_warn(provider_err_log_line());
@@ -1836,6 +1881,29 @@ fn reply_end_unsaid(prov, model, finish) {
     return 1;
 }
 
+# A reply that is no answer took `tokens` all the same, prompt and reply as extract_*_tokens packs them: /metrics has
+# them as a request's, and so will the cost record and the pool (http_client.cyr FWST_*).
+fn _forward_wasted(route, model, tokens, rb, rbl, counts) {
+    if (tokens == 0) { return 0; }
+    var ptok = tokens / 0x100000000;
+    var ctok = tokens % 0x100000000;
+    var cc[24];
+    outcome_cache_counts(rb, rbl, counts, &cc);
+    outcome_cache_clamp(ptok, &cc);
+    var cread = load64(&cc);
+    var cwrite = load64(&cc + 8);
+    metrics_record(ptok, ctok);
+    metrics_record_cache(cread, cwrite);
+    return forward_waste_add(ptok, ctok, cread, cwrite, estimate_cost_on(model, route_provider(route),
+        route_base_url(route), ptok, cread, cwrite, load64(&cc + 16), ctok));
+}
+
+# 1 when a reply says that it is over and not why, as an Ollama from before `done_reason` does.
+fn _reply_done(rb, rbl) {
+    var d = _json_own_value(rb, rbl, _json_ws(rb, rbl, 0), "done", 4);
+    return d >= 0 && load8(rb + d) == 't';
+}
+
 fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw, tools_len, gen) {
     # 2.11.0: a tentib route is served in this process (tentib_local.cyr), with no body to build and no socket.
     if (route_provider(route) == PROV_TENTIB) {
@@ -1849,39 +1917,26 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     var is_anthropic = (route_provider(route) == PROV_ANTHROPIC);
     var is_google = (route_provider(route) == PROV_GOOGLE);
     var is_responses = on_responses(route, model, gen);            # 2.14.1 (responses.cyr)
+    if (messages_raw == 0) {                 # a bare prompt, which goes with no tools
+        messages_raw = _prompt_messages(a, prompt);
+        messages_len = strlen(messages_raw);
+        tools_raw = 0;
+        tools_len = 0;
+    }
     var body = 0;
     if (is_responses == 1) {
-        if (messages_raw != 0) {
-            body = _build_responses_body_a(a, route, model, messages_raw, messages_len, tools_raw, tools_len, gen, 0);
-        } else {
-            body = _build_responses_body_prompt(model, prompt);
-        }
+        body = _build_responses_body_a(a, route, model, messages_raw, messages_len, tools_raw, tools_len, gen, 0);
     } elif (is_anthropic == 1) {
-        if (messages_raw != 0) {
-            # 2.8.0: the model's live catalog entry on THIS route shapes the thinking fields (catalog.cyr).
-            body = _build_anthropic_body(model, messages_raw, messages_len,
-              tools_raw, tools_len, gen, catalog_find_on(PROV_ANTHROPIC, base, model),
-              _thinking_goes(route, model, gen));
-        } else {
-            body = _build_anthropic_body_prompt(model, prompt);
-        }
+        # 2.8.0: the model's live catalog entry on THIS route shapes the thinking fields (catalog.cyr).
+        body = _build_anthropic_body(model, messages_raw, messages_len,
+          tools_raw, tools_len, gen, catalog_find_on(PROV_ANTHROPIC, base, model),
+          _thinking_goes(route, model, gen));
+    } elif (is_google == 1) {
+        body = _build_gemini_body(model, messages_raw, messages_len, tools_raw, tools_len, gen);
     } else {
-        if (is_google == 1) {
-            if (messages_raw != 0) {
-                body = _build_gemini_body(model, messages_raw, messages_len,
-                  tools_raw, tools_len, gen);
-            } else {
-                body = _build_gemini_body_prompt(prompt);
-            }
-        } else {
-            if (messages_raw != 0) {
-                # Ollama's native /api/chat nests sampling under `options`.
-                body = _build_chat_body_raw_x(a, model, messages_raw, messages_len,
-                  tools_raw, tools_len, gen, (route_provider(route) == PROV_OLLAMA), route, 0);
-            } else {
-                body = _build_chat_body(model, prompt);
-            }
-        }
+        # Ollama's native /api/chat nests sampling under `options`.
+        body = _build_chat_body_raw_x(a, model, messages_raw, messages_len,
+          tools_raw, tools_len, gen, (route_provider(route) == PROV_OLLAMA), route, 0);
     }
     body = images_put_back(a, body, gen_images(gen));      # 2.13.2 (images.cyr)
     var blen = strlen(body);
@@ -1891,19 +1946,22 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     var rbl = 0;
     if (route_is_remote(route) == 1) {
         # Remote (TLS) path via sandhi: full URL + DNS + TLS + auth headers.
-        # Google builds a model-scoped :generateContent URL with the key as a
-        # query param; everyone else joins base + path.
+        # Google builds a model-scoped :generateContent URL; everyone else
+        # joins base + path.
         var url = 0;
         if (is_google == 1) {
-            url = _gemini_url(base, model, route_api_key(route));
+            url = _gemini_url(base, model);
         } else {
             url = _provider_url(base, _chat_path(route, model, gen));
         }
         var hdrs = _provider_headers(route);
         # 2.9.3: in this thread's scratch arena; the body is copied out below (rb).
-        var sresp = sandhi_http_post_opts_a(_remote_arena(), url, hdrs, body, blen, _remote_http_opts_for(route));
+        var sresp = _remote_post(route, url, hdrs, body, blen);
         if (sresp == 0) { return 0; }
-        if (sandhi_http_err_kind(sresp) != SANDHI_OK) { return 0; }
+        if (sandhi_http_err_kind(sresp) != SANDHI_OK) {
+            var rms = (clock_now_ns() - _fwd_t0) / 1000000;
+            return _forward_lost(_remote_lost(sandhi_http_err_kind(sresp), sandhi_http_err_message(sresp), rms), rms);
+        }
         var sst = sandhi_http_status(sresp);
         if (sst < 200 || sst >= 300) {
             # 2.6.5: KEEP THE PROVIDER'S ANSWER. This threw the response body away and logged one
@@ -1925,7 +1983,7 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
     } else {
         # Local path: raw socket to the URL's host:port, plaintext.
         var resp = http_req_route(route, "POST", _local_path(route, model, gen, 0), body, blen);
-        if (resp == 0) { return 0; }
+        if (resp == 0) { return _forward_lost(http_lost(), (clock_now_ns() - _fwd_t0) / 1000000); }
         var lst = http_status(resp);
         if (lst < 200 || lst >= 300) {
             return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), lst, http_body(resp),
@@ -1934,71 +1992,67 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
         rb = http_body(resp);
         rbl = http_body_len(resp);
     }
+    # What it took, by its own word, which is read first: a reply that is none has been counted by its provider too.
+    var shape = FW_OPENAI;
+    if (is_google == 1) { shape = FW_GEMINI; }
+    elif (route_provider(route) == PROV_OLLAMA) { shape = FW_OLLAMA; }
+    var tokens = 0;
+    var counts = is_anthropic + is_google * 2;               # as outcome_cache_counts has them
+    if (is_responses == 1) {
+        tokens = extract_responses_tokens(rb, rbl);
+    } elif (is_google == 1) {
+        tokens = extract_gemini_tokens(rb, rbl);
+    } elif (is_anthropic == 1) {
+        tokens = extract_anthropic_tokens(rb, rbl);
+    } elif (shape == FW_OLLAMA && _json_own_value(rb, rbl, _json_ws(rb, rbl, 0), "usage", 5) < 0) {
+        # Ollama exposes prompt_eval_count/eval_count; OpenAI-compat uses
+        # usage.prompt_tokens/completion_tokens. 2.15.5: only an Ollama
+        # is asked for the first, and only where it has no usage.
+        tokens = extract_ollama_tokens(rb, rbl);
+        counts = 3;
+    } else {
+        tokens = extract_openai_tokens(rb, rbl);
+    }
     # 2.13.4: a refusal that came as a 200. 2.14.2: its reason is looked for in the error alone, for the rest of the
     # body is the model's words, and those went to the client when the error had no `message`.
     var est = body_error_status(rb, rbl);
     if (est != 0) {
         var ea = _own_error(rb, rbl);
+        _forward_wasted(route, model, tokens, rb, rbl, counts);
         return _forward_refused(route, model, gen, tools_kind(tools_raw, tools_len, gen), est, rb + ea,
           _json_value_end(rb, rbl, ea) - ea);
     }
-    # 2.14.2: or a reply that ends with a word for one, and no more
+    # 2.14.2: or a reply that ends with a word for one, and no more. 2.15.5: Gemini's too.
     var finish = FIN_NONE;
-    var fw[64];
-    if (is_responses + is_anthropic + is_google == 0) {
-        var word = outcome_finish_word(rb, rbl, route_provider(route) == PROV_OLLAMA, &fw);
-        finish = outcome_finish_openai(word);
-        if (finish == FIN_ERROR) {
-            var broke = outcome_broke_text(a, word);
-            provider_err_set(502, broke, strlen(broke));
-            return 0;
-        }
-        reply_end_unsaid(route_provider(route), model, finish);
+    if (is_google == 1) {
+        finish = outcome_gemini_finish(rb, rbl);
+    } elif (is_responses + is_anthropic == 0) {
+        var fw[64];
+        finish = outcome_finish_openai(outcome_finish_word(rb, rbl, shape, &fw));
+    }
+    if (finish == FIN_ERROR) {
+        var broke = outcome_broke_said(a, rb, key_hide(rb, rbl, route_api_key(route)), shape);
+        provider_err_set(502, broke, strlen(broke));
+        _forward_wasted(route, model, tokens, rb, rbl, counts);
+        return 0;
     }
 
     # 2.11.2 (ADR 013): the reply text in the request arena, as the record that carries it; the completion body copies
     # it, and nothing else keeps it. Through 2.11.1 it was a heap copy per forward. 2.13.2: and the thinking, both from
     # the part of the reply that owns them (outcome.cyr reply_read), whole where they came in pieces.
-    var tokens = 0;
     var think_sp[16];
     var text_sp[16];
     if (is_responses == 1) {
         responses_read(a, rb, rbl, &think_sp, &text_sp);
-        tokens = extract_responses_tokens(rb, rbl);
     } elif (is_google == 1) {
         gemini_text(a, rb, rbl, &think_sp, &text_sp);
-        tokens = extract_gemini_tokens(rb, rbl);
     } else {
         reply_read(a, rb, rbl, is_anthropic, &think_sp, &text_sp);
-        if (is_anthropic == 1) {
-            tokens = extract_anthropic_tokens(rb, rbl);
-        } else {
-            # Ollama exposes prompt_eval_count/eval_count; OpenAI-compat uses
-            # usage.prompt_tokens/completion_tokens. Try Ollama first, fall back.
-            tokens = extract_ollama_tokens(rb, rbl);
-            if (tokens == 0) { tokens = extract_openai_tokens(rb, rbl); }
-        }
     }
     var text = _mem_keep_a(a, load64(&text_sp), load64(&text_sp + 8));
     if (text == 0) { return 0; }
     var think = 0;
     if (load64(&think_sp + 8) > 0) { think = _mem_keep_a(a, load64(&think_sp), load64(&think_sp + 8)); }
-    var ptok = tokens / 0x100000000;
-    var ctok = tokens % 0x100000000;
-    var _fwd_ms = (clock_now_ns() - _fwd_t0) / 1000000;
-    metrics_record(ptok, ctok);
-    var _cc[24];
-    outcome_cache_counts(rb, rbl, is_anthropic + is_google * 2, &_cc);
-    outcome_cache_clamp(ptok, &_cc);
-    metrics_record_cache(load64(&_cc), load64(&_cc + 8));
-    metrics_record_latency(route_provider(route), _fwd_ms);
-    event_inference_completed(provider_name(route_provider(route)), model, _fwd_ms, ptok + ctok);
-    # Feed the lowest-latency EMA (only when that strategy is active — avoids the
-    # _lat_lock per request otherwise). router_select reads this map.
-    if (load64(_router + ROUTER_STRATEGY) == STRAT_LOWEST_LATENCY) {
-        router_report_latency(_router, route_base_url(route), _fwd_ms);
-    }
-
     # Surface tool calls (slot 32; 0 = none), converting each provider's shape to
     # OpenAI tool_calls.
     var tool_calls = 0;
@@ -2017,19 +2071,43 @@ fn provider_forward(route, model, prompt, messages_raw, messages_len, tools_raw,
                 tool_calls = _ollama_tool_calls(rb, rbl, 0);
             } else {
                 tool_calls = _extract_openai_tool_calls(rb, rbl);
+                if (tool_calls != 0) { tool_calls = calls_openai(a, tool_calls, 0); }
             }
         }
     }
 
     # 2.8.0: how the provider says the reply ended (outcome.cyr) — a reply cut at max_tokens and a classifier
     # refusal no longer read as a clean stop. Ollama's native shape says done_reason, in OpenAI's words.
-    # 2.11.2: the word is read on the stack (ADR 013). 2.14.2: OpenAI's shape and Ollama's have been read by then.
+    # 2.14.2: OpenAI's shape and Ollama's have been read above, and Gemini's (2.15.5).
     if (is_responses == 1) {
         finish = responses_finish(rb, rbl, _json_ws(rb, rbl, 0));
     } elif (is_anthropic == 1) {
-        finish = outcome_finish_anthropic(_json_extract_str_in(rb, rbl, "stop_reason", 11, &fw, 64));
-    } elif (is_google == 1) {
-        finish = outcome_gemini_finish(rb, rbl);
+        finish = outcome_anthropic_finish(rb, rbl, _json_ws(rb, rbl, 0));
+    }
+    # 2.15.5: a reply with nothing in it that does not say it has ended either is none. Gemini gives one at times, with
+    # its counts alone, and it was a finished answer to the client, and the cached one for whoever asked again.
+    if (finish == FIN_NONE && load8(text) == 0 && think == 0 && tool_calls == 0 && _reply_done(rb, rbl) == 0) {
+        var none = "the provider answered with no text, no tool call and no reason";
+        provider_err_set(502, none, strlen(none));
+        _forward_wasted(route, model, tokens, rb, rbl, counts);
+        return 0;
+    }
+    reply_end_unsaid(route_provider(route), model, finish);
+
+    var ptok = tokens / 0x100000000;
+    var ctok = tokens % 0x100000000;
+    var _fwd_ms = (clock_now_ns() - _fwd_t0) / 1000000;
+    metrics_record(ptok, ctok);
+    var _cc[24];
+    outcome_cache_counts(rb, rbl, counts, &_cc);
+    outcome_cache_clamp(ptok, &_cc);
+    metrics_record_cache(load64(&_cc), load64(&_cc + 8));
+    metrics_record_latency(route_provider(route), _fwd_ms);
+    event_inference_completed(provider_name(route_provider(route)), model, _fwd_ms, ptok + ctok);
+    # Feed the lowest-latency EMA (only when that strategy is active — avoids the
+    # _lat_lock per request otherwise). router_select reads this map.
+    if (load64(_router + ROUTER_STRATEGY) == STRAT_LOWEST_LATENCY) {
+        router_report_latency(_router, route_base_url(route), _fwd_ms);
     }
 
     # Result: text(0) thinking(8, 0 for none; 2.13.2) ptok(16) ctok(24) tool_calls(32) finish(40) cache_read(48)
@@ -2093,6 +2171,7 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
     # (handle_chat_stream's remote branch) and never reach here.
     if (route_is_remote(route) == 1) { return 0 - 1; }
     var body = _stream_body(route, model, messages_raw, messages_len, tools_raw, tools_len, gen);
+    var t0 = clock_now_ms();
     var fd = http_stream_route(route, _local_path(route, model, gen, 1), body, strlen(body));
     if (fd < 0) { return 0 - 1; }
     # Read and CHECK the response head. stream_skip_headers already pulls the
@@ -2107,7 +2186,13 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
     if (hdr_buf == 0) { sys_close(fd); return 0 - 1; }
     hdr_buf = hdr_buf + SS_HDR;
     var skip = stream_skip_headers(fd, hdr_buf, 4096);
-    if (skip < 0) { sys_close(fd); return 0 - 1; }
+    if (skip < 0) {
+        sys_close(fd);
+        # 2.15.5: a server that took the request and said nothing is not asked again, as in provider_forward.
+        if (skip == 0 - EAGAIN && _forward_lost(HTTP_LOST_SILENT, clock_now_ms() - t0) != 0) { return FWD_PERMANENT; }
+        return 0 - 1;
+    }
+    stream_chunks_begin(hdr_buf - SS_HDR + SS_CHUNK, hdr_buf, skip);
     var sst = _stream_status(hdr_buf, skip);
     if (sst < 200 || sst >= 300) {
         # Capture a bounded prefix of the error body so the caller can report
@@ -2115,7 +2200,7 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
         var ebuf = alloc_via(req_arena(), REFUSAL_MAX + 1);   # 2.11.2: in the request arena, and copied out of it
         var elen = 0;
         if (ebuf != 0) { elen = stream_refusal_body(fd, hdr_buf, skip, ebuf, REFUSAL_MAX); }
-        _provider_err_capture(sst, ebuf, elen);
+        _provider_err_capture(route, sst, ebuf, elen);
         sys_close(fd);
         if (openai_refusal_fix(route, model, gen, tools_kind(tools_raw, tools_len, gen)) == 1) { return FWD_AGAIN; }
         hlog_warn(provider_err_log_line());

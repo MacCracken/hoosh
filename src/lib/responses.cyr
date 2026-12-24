@@ -106,7 +106,7 @@ fn responses_refusal(route, model, gen, tools, st, m) {
 # Why a request whose tools are not all functions cannot be served by a model that is only there.
 fn _responses_tools_msg(model) {
     var sb = sb_room_a(req_arena(), 256 + strlen(model));
-    str_builder_add_cstr(sb, _json_text(model));
+    str_builder_add_cstr(sb, _json_quoted_a(req_arena(), model));
     str_builder_add_cstr(sb, " is asked on /v1/responses, where hoosh can send function tools and no other kind, and ");
     str_builder_add_cstr(sb, "a tool_choice of none, auto, required or one function.");
     return sb_cstr(sb);
@@ -491,17 +491,6 @@ fn _build_responses_body_a(a, route, model, messages_raw, messages_len, tools_ra
         _sb_add_milli(sb, gen_top_p(gen));
     }
     str_builder_putc(sb, '}');
-    return sb_cstr(sb);
-}
-
-# The same for a bare prompt, in the request arena.
-fn _build_responses_body_prompt(model, prompt) {
-    var sb = sb_room_a(req_arena(), 64 + strlen(model) + strlen(prompt));
-    str_builder_add_cstr(sb, "{\"model\":\"");
-    str_builder_add_cstr(sb, model);
-    str_builder_add_cstr(sb, "\",\"store\":false,\"input\":\"");
-    str_builder_add_cstr(sb, prompt);
-    str_builder_add_cstr(sb, "\"}");
     return sb_cstr(sb);
 }
 

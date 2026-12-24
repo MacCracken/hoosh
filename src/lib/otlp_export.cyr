@@ -42,7 +42,11 @@ fn _otlp_content_type() {
 # buffer are on the exporter thread's stack; through 2.11.1 each POST kept them on the heap.
 fn _otlp_post(body, blen) { return _otlp_answered(_otlp_send(body, blen)); }
 
-const OTLP_WAIT_S = 10;       # for a local collector's answer; through 2.14.x for ever, and then no span went out again
+# How long the collector may take to accept a connection, to take some more of a batch, and to answer. A batch that
+# waits longer is lost, and the next one goes out. Through 2.14.x a local collector's answer was waited for without end,
+# and through 2.15.4 so were a local collector that had stopped reading and whatever an https one did, which held a
+# pool worker too. No span went out again after that, and the log did not say so.
+var OTLP_WAIT_S = 10;
 
 fn _otlp_send(body, blen) {
     var to = _otlp_to;
@@ -52,7 +56,13 @@ fn _otlp_send(body, blen) {
         sandhi_headers_add_a(a, h, "Content-Type", _otlp_content_type());
         # 2.9.3: in the worker's scratch arena (provider.cyr _remote_arena): through 2.9.2 each export kept its
         # connection, TLS state and receive buffer on the heap for good.
-        var r = sandhi_http_post_a(_remote_arena(), to, h, body, blen);
+        var o = sandhi_http_options_new_a(a);
+        if (o == 0) { return 0; }
+        sandhi_http_options_connect_ms(o, OTLP_WAIT_S * 1000);
+        sandhi_http_options_read_ms(o, OTLP_WAIT_S * 1000);
+        sandhi_http_options_write_ms(o, OTLP_WAIT_S * 1000);
+        sandhi_http_options_total_ms(o, OTLP_WAIT_S * 2000);
+        var r = sandhi_http_post_opts_a(_remote_arena(), to, h, body, blen, o);
         if (r == 0) { return 0; }
         if (sandhi_http_err_kind(r) != SANDHI_OK) { return 0; }
         return sandhi_http_status(r);
@@ -61,9 +71,12 @@ fn _otlp_send(body, blen) {
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0; }
     var fd = _sr_v;
+    sys_fcntl(fd, F_SETFD, FD_CLOEXEC);    # 2.15.5: as in _http_req (http_client.cyr)
     var hbuf[256];                         # 2.11.2: the host on the stack (ADR 013), not a heap copy per export
-    var _cr_t, _cr_v = sock_connect(fd, host_addr(url_host_in(to, &hbuf, 256)), url_port(to));
-    if (is_ok(_cr_t) == 0) { sock_close(fd); return 0; }
+    if (net_connect_nb(fd, host_addr(url_host_in(to, &hbuf, 256)), url_port(to), OTLP_WAIT_S * 1000) != 0) {
+        sock_close(fd);
+        return 0;
+    }
     var hh[SB_HDR];
     var hbuf2[512];
     var hdr = sb_on(&hh, &hbuf2, 512);
@@ -76,15 +89,23 @@ fn _otlp_send(body, blen) {
     str_builder_add_cstr(hdr, "\r\nConnection: close\r\n\r\n");
     var hl = sb_len(hdr);
     sock_set_recv_timeout(fd, OTLP_WAIT_S, 0);
+    sock_set_send_timeout(fd, OTLP_WAIT_S, 0);
     http_write_all(fd, sb_cstr(hdr), hl);
     http_write_all(fd, body, blen);
-    var rbuf[512];
-    var n = sys_read(fd, &rbuf, 512);
-    var status = 0;
-    if (n > 0) { status = _stream_status(&rbuf, n); }
-    while (n > 0) { n = sys_read(fd, &rbuf, 512); }
+    # 2.15.5: up to the end of the answer. A collector that left its connection open was waited for, OTLP_WAIT_S for
+    # each batch, and the spans that came meanwhile were more than the ring has room for.
+    var rbuf[4096];
+    var aw[AW_SIZE];
+    memset(&aw, 0, AW_SIZE);
+    var total = 0;
+    var n = 1;
+    var until = clock_now_ms() + OTLP_WAIT_S * 1000;
+    while (n > 0 && total < 4096 && _answer_whole(&rbuf, total, &aw) == 0 && clock_now_ms() < until) {
+        n = sys_read(fd, &rbuf + total, 4096 - total);
+        if (n > 0) { total = total + n; }
+    }
     sys_close(fd);
-    return status;
+    return _stream_status(&rbuf, total);
 }
 
 # 2.11.2: one https export at a time. The exporter builds every batch into one buffer, so it waits for a worker to

@@ -60,6 +60,22 @@ fn hlog_warn(msg) { sakshi_warn(msg, strlen(msg)); return 0; }
 fn hlog_error(msg) { sakshi_error(msg, strlen(msg)); return 0; }
 fn hlog_debug(msg) { sakshi_debug(msg, strlen(msg)); return 0; }
 
+# hlog_error for words that a provider wrote: a control byte in them, a line end above all, is a space in the log, so
+# that they stay one line and cannot look like others (2.15.5). A refusal's have been so since 2.6.5
+# (provider_err_set); a stream's error was logged as it came.
+fn hlog_error_text(msg) {
+    var line[257];
+    var i = 0;
+    while (i < 256 && load8(msg + i) != 0) {
+        var c = load8(msg + i) & 255;
+        if (c < 32 || c == 127) { c = 32; }
+        store8(&line + i, c);
+        i = i + 1;
+    }
+    sakshi_error(&line, i);
+    return 0;
+}
+
 # Map a hoosh.cyml log-level string to a sakshi LogLevel, or -1 if unknown.
 fn hlog_level_from_str(s) {
     if (streq(s, "fatal") == 1) { return SK_FATAL; }

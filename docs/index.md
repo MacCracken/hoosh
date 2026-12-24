@@ -43,6 +43,7 @@
 - [ADR-021: A client bundle, with the gateway's dependencies optional](decisions/021-a-client-bundle-behind-an-optional-gateway.md) — `dist/hoosh-client.cyr`, what it covers, how a consumer gets one file
 - [ADR-022: Tools beside reasoning go to OpenAI's Responses API](decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md) — which requests go to `/v1/responses`, the sealed reasoning through the client and in hoosh's memory, what is not carried
 - [ADR-023: A request is a tree of spans](decisions/023-a-request-is-a-tree-of-spans.md) — the request's span and its children, whose id a provider is sent, OTLP as JSON or protobuf
+- [ADR-024: A connection is kept for the next request](decisions/024-a-connection-is-kept-for-the-next-request.md) — which requests share connections, when one is sent twice and why, `TCP_NODELAY` everywhere, round trips measured
 
 ## Examples
 

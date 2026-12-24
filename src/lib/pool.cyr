@@ -14,8 +14,9 @@
 # thread-local block. Workers get theirs from CLONE_SETTLS, so they never call
 # thread_local_init.
 
-# Request read sizing. REQ_READ_CHUNK is the first (and, for almost every
-# request, only) recv; MAX_REQUEST_BODY (http_server.cyr) caps the declared
+# Request read sizing. REQ_READ_CHUNK is the room for the first recv, which for
+# almost every request is the only one, and the most a request's head may be (431
+# past it, 2.15.5). MAX_REQUEST_BODY (http_server.cyr) caps the declared
 # Content-Length. Bodies between the two are read into a right-sized buffer —
 # see _handle_conn.
 var REQ_READ_CHUNK = 65535;
@@ -42,18 +43,19 @@ var REQ_READ_CHUNK = 65535;
 #
 # One buffer per thread, allocated on that thread's first request and reused
 # forever. Reuse is safe because the buffer's contents do not outlive the call:
-# the sync-batch path blocks in its work-stealing barrier inside _handle_conn,
-# and the ASYNC batch path deep-copies every item in batch_submit (batch.cyr
-# :174-178) precisely so its slices own their bytes. Verify that copy still
-# exists before assuming this is safe.
+# no worker reads another connection inside _handle_conn (2.15.5: a sync batch
+# runs only items of its own while it waits), and a batch, whose items other
+# threads run, has a copy of each (batch_new, batchstate.cyr).
 #
 # Slot 2 — slot 1 is the traceparent (trace.cyr). Slots 0-15 are the fixed ones;
 # thread_local_alloc (sigil's lane slot, sandhi, patra) hands out 16 and up.
 var REQBUF_SLOT = 2;
 
-# Whole-phase deadline for an ACCEPTED client socket, in seconds. Mirrors the
-# outbound HTTP_IO_TIMEOUT_S bound on provider sockets. Generous enough for a
-# slow uploader, short enough that a silent connection cannot hold a worker.
+# How long one write to a client may take, in seconds: the socket's send timeout. An answer that needs more than one has
+# a limit for all of it as well (http_write_answer). A request is read under limits of its own, by the clock: 5 s for
+# its first byte, 30 s for its whole head, and 30 s and more by its size for its body (http_server.cyr, 2.15.5). Through
+# 2.15.4 this was the limit of each recv too, and called one for the whole request, but it began again with every byte
+# that came.
 var CLIENT_IO_TIMEOUT_S = 30;
 
 fn _req_buf() {
@@ -65,20 +67,47 @@ fn _req_buf() {
     return b;
 }
 
+# Refuse a request that has not been read to its end, and close. Up to `left` bytes of it may still come, which go into
+# buf, REQ_READ_CHUNK bytes of room.
+fn _conn_refuse(cfd, status, status_text, msg, left, buf) {
+    hlog_warn(msg);
+    http_refuse(cfd, status, status_text, msg);
+    http_refused_drain(cfd, left, buf, REQ_READ_CHUNK);
+    sock_close(cfd);
+    return 0;
+}
+
 fn _handle_conn(cfd) {
     # Bound every blocking phase on the ACCEPTED socket. Only outbound sockets
     # had deadlines; a client that connects and then goes silent parked a
     # worker in sock_recv forever, and this runs BEFORE auth_check, so seven
     # such connections wedged the gateway unauthenticated. The send timeout
     # covers the mirror case: an SSE client that stops reading.
-    sock_set_recv_timeout(cfd, CLIENT_IO_TIMEOUT_S, 0);
     sock_set_send_timeout(cfd, CLIENT_IO_TIMEOUT_S, 0);
+    # 2.15.5: what is written goes at once (TCP_NODELAY). An answer is a head and a body, a stream many small events.
+    # The kernel held each until the client had acknowledged the one before: the first words of a stream came a round
+    # trip late, and the rest in clumps.
+    sock_set_nodelay(cfd, 1);
     var req_buf = _req_buf();
-    var recv_r_t, recv_r_v = sock_recv(cfd, req_buf, REQ_READ_CHUNK);
-    if (is_err_result(recv_r_t) == 1) { sock_close(cfd); return 0; }
-    var req_len = recv_r_v;
+    var req_len = req_read_head(cfd, req_buf, REQ_READ_CHUNK);
     if (req_len > 0) {
         store8(req_buf + req_len, 0);
+        var method = http_parse_method(req_buf, req_len);
+        var path = http_parse_path_a(req_arena(), req_buf, req_len);   # 2.11.2: in the request arena
+
+        # 2.15.5: a head without its end. One that fills the buffer is refused. Where the client closed its side or
+        # stopped, a GET is answered from what there is, as it always was: a line typed into nc is one. A POST is not
+        # run on the half of it that came.
+        if (req_head_end(req_buf, 0, req_len) == 0) {
+            if (req_len >= REQ_READ_CHUNK) {
+                return _conn_refuse(cfd, "431", "Request Header Fields Too Large",
+                  "request head too large: the limit is 65535 bytes", MAX_REQUEST_BODY, req_buf);
+            }
+            if (streq(method, "POST") == 1) {
+                return _conn_refuse(cfd, "408", "Request Timeout",
+                  "the request's head did not come whole", MAX_REQUEST_BODY, req_buf);
+            }
+        }
 
         # Transfer-Encoding is not implemented. With no Content-Length the
         # drain below never runs, so the handler received chunk-size lines,
@@ -114,19 +143,32 @@ fn _handle_conn(cfd) {
         # Drain the rest of a body that arrived across several segments. Grow
         # only when the declared length genuinely exceeds the first chunk.
         var body = req_parse_body(req_buf, req_len);
+        var unread = 0;
+        # 2.15.5: what a client has sent behind its request is not of it. An embeddings request goes on to the provider
+        # as it came, and took the next request there with it, and the token in its head.
+        if (body != 0 && clen < req_len - (body - req_buf)
+          && _head_has(req_buf, body - req_buf, "content-length:", 15) == 1) {
+            req_len = (body - req_buf) + clen;
+            store8(req_buf + req_len, 0);
+        }
         if (body != 0 && clen > 0) {
             var want = (body - req_buf) + clen;
+            # 2.15.5: what is answered from its head does not wait for its body: anybody may announce one and send none.
+            if (want > req_len && (path == 0 || req_needs_token(method, path) == 0)) {
+                unread = want - req_len;
+                want = req_len;
+            }
             if (want > req_len) {
+                # 2.13.2: a caller with no token does not get its megabytes read, nor since 2.15.5 a body of any size:
+                # the head is here, and waiting is what costs. http_route asks again, and answers every other request.
+                if (auth_check(req_buf, req_len, _auth_tokens) == 0) {
+                    hlog_warn("auth: rejected request (invalid/missing bearer token)");
+                    http_error(cfd, "401", "Unauthorized", "invalid or missing bearer token");
+                    http_refused_drain(cfd, want - req_len, req_buf, REQ_READ_CHUNK);
+                    sock_close(cfd);
+                    return 0;
+                }
                 if (want > REQ_READ_CHUNK) {
-                    # 2.13.2: a caller with no token does not get its megabytes read. http_route asks again, and answers
-                    # every other request.
-                    if (auth_check(req_buf, req_len, _auth_tokens) == 0) {
-                        hlog_warn("auth: rejected request (invalid/missing bearer token)");
-                        http_error(cfd, "401", "Unauthorized", "invalid or missing bearer token");
-                        http_refused_drain(cfd, want - req_len, req_buf, REQ_READ_CHUNK);
-                        sock_close(cfd);
-                        return 0;
-                    }
                     # 2.13.2: in the request arena (reqmem.cyr), which the next large body has again. Through 2.13.1
                     # each was a block of its own on the heap that never frees: a megabyte gone for every long chat.
                     var big = alloc_via(req_arena(), want + 1);
@@ -141,34 +183,32 @@ fn _handle_conn(cfd) {
                 if (req_expects_continue(req_buf, req_len) == 1) {
                     sys_write(cfd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
                 }
-                while (req_len < want) {
-                    var more_t, more_v = sock_recv(cfd, req_buf + req_len, want - req_len);
-                    if (is_err_result(more_t) == 1) { break; }
-                    var n = more_v;
-                    if (n <= 0) { break; }
-                    req_len = req_len + n;
-                }
+                req_len = req_read_body(cfd, req_buf, req_len, want);
                 store8(req_buf + req_len, 0);
+                # 2.15.5: half a request is not run. Through 2.15.4 it was, and what it said was cut.
+                if (req_len < want) {
+                    return _conn_refuse(cfd, "408", "Request Timeout",
+                      "the request's body did not come whole", want - req_len, req_buf);
+                }
             }
         }
 
-        var method = http_parse_method(req_buf, req_len);
-        var path = http_parse_path_a(req_arena(), req_buf, req_len);   # 2.11.2: in the request arena
         if (path != 0) {
             http_route(cfd, method, path, req_buf, req_len);
         } else {
             http_bad_request(cfd, "malformed request");
         }
+        if (unread > 0) { http_refused_drain(cfd, unread, req_buf, REQ_READ_CHUNK); }
     }
     sock_close(cfd);
     return 0;
 }
 
-# Process one job (a connection, or a batch item). Used by the worker loop and by
-# the sync-batch work-stealing barrier.
+# Process one job (a connection, or a batch item). Used by the worker loop, and
+# by whoever runs the jobs where there are no workers (wq_serial_turn).
 fn job_process(job) {
     var keep[CW_SIZE];
-    client_watch_put_aside(&keep);       # 2.13.2: a stolen job works for its own client, not for the batch's
+    client_watch_put_aside(&keep);       # 2.13.2: a job looks after its own client, and nobody's until it says whose
     _job_run(job);
     client_watch_put_back(&keep);
     return 0;
@@ -192,8 +232,17 @@ fn _job_run(job) {
         catalog_refresh_all();
         return 0;
     }
-    # JOB_BATCH_ITEM — produce the response, store it, then bump the failure +
-    # completion counters (completion LAST so the slot is visible to the barrier).
+    if (load64(job) == JOB_BATCH_TICKET) {
+        batch_ticket_run(load64(job + 8));   # 2.15.5 (batch.cyr)
+        return 0;
+    }
+    return job_batch_item_run(job);
+}
+
+# JOB_BATCH_ITEM — produce the response, store it, then bump the failure +
+# completion counters (completion LAST so the slot is visible to whoever waits
+# for the batch). After job_begin: the item runs for whoever posted the batch.
+fn job_batch_item_run(job) {
     client_watch(load64(job + 56));      # 2.13.2: the batch's client, or nobody
     var d = batch_answer_keep(_chat_produce(load64(job + 8), load64(job + 16)));
     store64(load64(job + 24), d);
@@ -233,9 +282,9 @@ fn pool_serial_idle() {
 
 # Spawn the worker pool. Call after crypto_tls_main_init() (main's TLS block installed).
 fn pool_start() {
-    # Workers run the full request chain (was the 8 MB main stack; batch workers
-    # already proved the chat path fits the 64 KB default). Give solid headroom
-    # for deeper/other handlers: only the pages a thread touches are memory.
+    # Workers run the full request chain, each on a stack of 1 MiB: half of what
+    # lib/thread.cyr gives a thread unless it is told (2 MiB). Only the pages a
+    # thread touches are memory.
     # THREAD_STACK_SIZE is a Linux/posix knob (lib/thread.cyr) absent on agnos —
     # guard the set-out there (agnos thread_create uses its own stack model).
     #ifndef CYRIUS_TARGET_AGNOS

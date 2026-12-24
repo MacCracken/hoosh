@@ -64,6 +64,7 @@ include "src/lib/keep.cyr"          # 2.11.2: the size-class pool a bounded keep
 # metadata.cyr and provider.cyr consult it; it reaches no hoosh module, so tests include it for real.
 include "src/lib/catalog.cyr"
 include "src/lib/dlp.cyr"
+include "src/lib/turns.cyr"         # 2.13.2: a client's message, read once. Before those that read its constants
 include "src/lib/compression.cyr"
 include "src/lib/keyindex.cyr"      # 2.9.25: the exact + longest-prefix index for pricing.cyr and metadata.cyr
 include "src/lib/pricing.cyr"
@@ -92,7 +93,6 @@ include "src/lib/provider_err.cyr"
 include "src/lib/outcome.cyr"
 include "src/lib/tentib_local.cyr"  # 2.11.0: in-process ternary inference (ADR 014); provider.cyr dispatches to it
 include "src/lib/svara_local.cyr"   # 2.12.2: in-process speech (ADR 016); handlers.cyr's handle_audio_speech serves it
-include "src/lib/turns.cyr"         # 2.13.2: a client's message, read once, and in a provider's shape
 include "src/lib/images.cyr"        # 2.13.2: a request's images, set aside while it is read (ADR 019)
 include "src/lib/toolsig.cyr"       # 2.13.2: Gemini's signatures, for a client that does not return them (ADR 020)
 include "src/lib/gemini.cyr"        # 2.13.2: Google's shape, split from provider.cyr
@@ -131,8 +131,6 @@ include "src/lib/config.cyr"
 var _router = 0;
 var _budget = 0;
 var _cache = 0;
-var _health_map = 0;
-var _rate_map = 0;
 var _auth_tokens = 0;
 var _config_path = "hoosh.cyml";   # overridable with -c/--config (2.5.8)
 var _http_port = 8088;
@@ -171,29 +169,23 @@ fn http_route(cfd, method, path, buf, buf_len) {
     trace_begin(buf, buf_len);
     # CORS preflight
     if (streq(method, "OPTIONS") == 1) {
-        var cr = make_crlf();
-        var hdr = str_builder_new();
-        str_builder_add_cstr(hdr, "HTTP/1.1 204 No Content");
-        str_builder_add_cstr(hdr, cr);
-        str_builder_add_cstr(hdr, "Access-Control-Allow-Origin: *");
-        str_builder_add_cstr(hdr, cr);
-        str_builder_add_cstr(hdr, "Access-Control-Allow-Methods: GET, POST, OPTIONS");
-        str_builder_add_cstr(hdr, cr);
-        str_builder_add_cstr(hdr, "Access-Control-Allow-Headers: Content-Type, Authorization");
-        str_builder_add_cstr(hdr, cr);
-        str_builder_add_cstr(hdr, cr);
-        var h = str_builder_build(hdr);
-        sys_write(cfd, to_cstr(h), str_len(h));
+        # 2.15.5: on this stack. It was built and copied on the heap that never frees, 720 bytes for each preflight, and
+        # anybody may send one: it is answered before the token is looked at.
+        var ohdr[SB_HDR];
+        var obuf[256];
+        var o = sb_on(&ohdr, &obuf, 256);
+        str_builder_add_cstr(o, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n");
+        str_builder_add_cstr(o, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        str_builder_add_cstr(o, "Access-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n");
+        sys_write(cfd, sb_cstr(o), sb_len(o));
         return 0;
     }
 
-    # Auth check (skip health + metrics)
-    if (streq(path, "/v1/health") != 1) {
-        if (streq(path, "/metrics") != 1) {
-            if (auth_check(buf, buf_len, _auth_tokens) == 0) {
-                hlog_warn("auth: rejected request (invalid/missing bearer token)");
-                return http_error(cfd, "401", "Unauthorized", "invalid or missing bearer token");
-            }
+    # Auth check (skip health + metrics: req_needs_token, which pool.cyr asks too)
+    if (req_needs_token(method, path) == 1) {
+        if (auth_check(buf, buf_len, _auth_tokens) == 0) {
+            hlog_warn("auth: rejected request (invalid/missing bearer token)");
+            return http_error(cfd, "401", "Unauthorized", "invalid or missing bearer token");
         }
     }
 
@@ -250,13 +242,8 @@ fn http_route(cfd, method, path, buf, buf_len) {
         # 2.5.6: clearing spend history is an administrative act that destroys
         # billing evidence, so it lands in the audit chain at `warn` — rust-old
         # recorded the same `admin.costs_reset`. _chat_lock guards the record
-        # vec the pool workers append to.
-        # audit_record is a multi-step read-modify-write over the chain header
-        # and writes through to patra, which is single-threaded. Unlocking
-        # before it let a worker's append interleave — duplicate ids, a shared
-        # prev_hash, a relinked tail — and audit_verify then reports
-        # "valid":false, indistinguishable from tampering. Every other call
-        # site holds the lock.
+        # vec the pool workers append to. The chain needs no lock of ours:
+        # audit_record takes its own, over its links and its row in patra.
         mutex_lock(_chat_lock);
         metrics_reset();
         cost_reset();
@@ -270,22 +257,11 @@ fn http_route(cfd, method, path, buf, buf_len) {
         return http_ok(cfd, body, strlen(body));
     }
     if (streq(path, "/v1/admin/reload") == 1) {
-        # _chat_lock serializes the reload with budget/routing readers that also
-        # hold it (chat prep/assemble, token handlers). _router is rebuilt as a
-        # fresh pointer (atomic swap; lock-free forwarders read old-or-new, both
-        # valid — the bump allocator never frees). See [ADR 011].
-        mutex_lock(_chat_lock);
-        load_config(_config_path);
-        otlp_init();                    # 2.15.0: a reload can bring an otlp_endpoint
-        mutex_unlock(_chat_lock);
-        # 2.9.2: load_config re-applied [hardware] data_dir and dropped ai-hwaccel's
-        # cached pricing rows, so a replaced cloud_pricing.json is read on the next
-        # /v1/hardware/cost. Re-check that both data files are still there.
-        hw_check_data_files();
-        # 2.8.0: a reload can add a route or change a key, so the catalog is asked again (enqueued — the reload
-        # answers now, and the old snapshot keeps serving until the new one is published).
-        catalog_kick();
-        hlog_info("config reloaded from hoosh.cyml");
+        # 2.15.5: a file that is refused is a 500, and nothing of it is in force (config.cyr config_reload).
+        if (config_reload() == 0) {
+            return http_error(cfd, "500", "Internal Server Error",
+              "the config was not reloaded, and the running one is kept: the gateway's log says why");
+        }
         var body = "{\"status\":\"reloaded\"}";
         return http_ok(cfd, body, strlen(body));
     }
@@ -400,11 +376,48 @@ fn http_route(cfd, method, path, buf, buf_len) {
 # Server accept loop
 # ================================================================
 
+# The next client's connection, or a negative errno. 2.15.5: a program that a tool starts gets no copy of it
+# (close-on-exec, set as it is made: another worker may be starting one at this moment). With a copy open there, a
+# client that reads until the connection ends waited for somebody else's program to exit. 524288 is SOCK_CLOEXEC, which
+# the stdlib takes and does not name.
+fn accept_client(sfd) {
+    #ifdef CYRIUS_TARGET_LINUX
+    return sys_accept4(sfd, 0, 0, 524288);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    var ct, cv = sock_accept(sfd);
+    if (is_err_result(ct) == 1) { return 0 - cv; }
+    return cv;
+    #endif
+}
+
+# accept failed with `e`. When the process or the system has no descriptor left (EMFILE, ENFILE), or no memory for one
+# (ENOMEM 12, ENOBUFS 105), the next accept fails too, at once, until something is closed: wait a little before it.
+# Through 2.15.4 the loop asked again without a pause, and held a core. It is in the log once for as long as it goes on,
+# and again when it comes back after ACCEPT_DRY_MS without.
+const ACCEPT_DRY_MS = 10000;
+var _accept_dry_at = 0;
+fn accept_wait(e) {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (e != 0 - EMFILE && e != 0 - ENFILE && e != 0 - 12 && e != 0 - 105) { return 0; }
+    var now = clock_now_ms();
+    if (_accept_dry_at == 0 || now - _accept_dry_at > ACCEPT_DRY_MS) {
+        hlog_error("accept: no file descriptor for another client; new ones wait until one ends (ulimit -n)");
+    }
+    _accept_dry_at = now;
+    sleep_ms(10);
+    #endif
+    return 0;
+}
+
 fn cmd_serve(port) {
     _http_port = port;
     var sfd_r_t, sfd_r_v = tcp_socket();
     if (is_err_result(sfd_r_t) == 1) { println("error: failed to create socket"); return 1; }
     var sfd = sfd_r_v;
+    # 2.15.5: not for the programs that tools start. One that outlived a killed gateway held the port, and the gateway
+    # could not be started again before it exited.
+    sys_fcntl(sfd, F_SETFD, FD_CLOEXEC);
     sock_reuse(sfd);
 
     var br_t, br_v = sock_bind(sfd, _http_bind, _http_port);
@@ -530,12 +543,14 @@ fn cmd_serve(port) {
     # Unified worker pool (v2.4.0): WORKER_COUNT threads drain the work queue.
     # crypto_tls_main_init() above installed main's thread-local block; pool_start
     # spawns the workers. Batch items share this pool.
+    # 2.15.5: before them, the connections to providers that they keep for each other (provider.cyr _remote_post).
+    remote_pool_start(WORKER_COUNT);
     if (pool_start() != 0) { return 1; }
 
     # Background provider health probing (2.5.5) — one thread keeps the
     # per-route health records that router_select consults. Probes once inline
-    # first so the earliest requests route on measured state. No-op when
-    # [server] health_check_interval_secs = 0.
+    # first so the earliest requests route on measured state. With [server]
+    # health_check_interval_secs = 0 it probes nothing until a reload sets one.
     health_start();
 
     # The live model catalog (2.8.0) — enqueues the first refresh for a worker (startup never waits on a
@@ -543,15 +558,16 @@ fn cmd_serve(port) {
     # refresh is a pool job.
     catalog_start();
 
-    # Periodic hardware re-detection (2.5.7) — no-op unless
-    # [hardware] refresh_interval_secs is set.
+    # Periodic hardware re-detection (2.5.7) — nothing is detected again unless
+    # [hardware] refresh_interval_secs is set, here or by a reload.
     hw_refresh_start();
 
     # Accept loop: accept connections and hand each to the pool. All request
     # handling (recv/route/respond/close) runs on the workers, concurrently.
     while (shutdown_requested() == 0) {
-        var client_t, client_v = sock_accept(sfd);
-        if (is_err_result(client_t) == 1) {
+        var client_v = accept_client(sfd);
+        if (client_v < 0) {
+            accept_wait(client_v);
             # No workers (wq.cyr): this loop runs a queued job, or yields.
             if (wq_serial_turn(&job_process) == 0) { pool_serial_idle(); }
             continue;
@@ -723,20 +739,32 @@ fn cmd_bench_connect(url, n) {
     return 0;
 }
 
+# A reply's text on the terminal. It is as the provider wrote it, inside a JSON string: a line end was printed as `\n`
+# and a quote as `\"` through 2.15.4.
+fn _cli_reply(text) {
+    var t = str_json_unescape_cstr(text, strlen(text));
+    if (t != 0) { sys_write(1, t, strlen(t)); }
+    return 0;
+}
+
 fn cmd_infer(model, prompt) {
     var route = router_select(_router, model);
     if (route == 0) {
         println("error: no provider for model");
         return 1;
     }
-    var result = provider_forward(route, model, prompt, 0, 0, 0, 0, 0);   # 2.5.0: no thinking on CLI infer
+    # 2.15.5: a quote or a line end in the prompt went into the body as it was, which was then no JSON.
+    var ask = str_builder_new();
+    _json_emit_escaped(ask, prompt);
+    # 2.5.0: no thinking on CLI infer
+    var result = provider_forward(route, model, to_cstr(str_builder_build(ask)), 0, 0, 0, 0, 0);
     # <= 0 covers both the retryable (0) and permanent (FWD_PERMANENT) failures.
     if (result <= 0) {
         println("error: inference failed");
         return 1;
     }
-    var text = load64(result);
-    println(text);
+    _cli_reply(load64(result));
+    println("");
     return 0;
 }
 
@@ -819,8 +847,8 @@ fn cmd_infer_remote(url, model, prompt, stream) {
             println("");
             return 1;
         }
-        var text = ollama_extract_text(rb, rbl);
-        println(text);
+        _cli_reply(ollama_extract_text(rb, rbl));
+        println("");
         return 0;
     }
     # Streaming: read SSE frames and print each delta as it lands, so the CLI
@@ -831,12 +859,23 @@ fn cmd_infer_remote(url, model, prompt, stream) {
         return 1;
     }
     var hdr = alloc(4096);
-    if (stream_skip_headers(fd, hdr, 4096) < 0) {
+    var hlen = stream_skip_headers(fd, hdr, 4096);
+    if (hlen < 0) {
         sock_close(fd);
         println("error: malformed streaming response");
         return 1;
     }
     var buf = alloc(65536);
+    # 2.15.5: a refusal is said, and is no success, as without --stream. It was an empty line and an exit of 0.
+    var st = _stream_status(hdr, hlen);
+    if (st < 200 || st >= 300) {
+        sys_write(1, buf, stream_refusal_body(fd, hdr, hlen, buf, 65535));
+        println("");
+        sock_close(fd);
+        return 1;
+    }
+    var failed = 0;
+    var done = 0;
     var acc = 0;
     while (1 == 1) {
         var n = sys_read(fd, buf + acc, 65536 - acc - 1);
@@ -848,10 +887,10 @@ fn cmd_infer_remote(url, model, prompt, stream) {
         # This used to start the scan at the PRE-READ fill level, so a `data: `
         # marker delivered by an earlier read was never re-tested, and the
         # `acc > 60000` reset discarded a partial frame outright. That is not a
-        # rare split: http_sse_event issues THREE writes per event and nothing
-        # sets TCP_NODELAY, so a read returning exactly the 6-byte "data: " is
-        # the expected case — and `while (i + 6 < acc)` would not even run.
-        # Against a fast local gateway the CLI could print almost nothing.
+        # rare split: an event was three writes through 2.15.4, and a read that
+        # returned exactly the 6-byte "data: " was the expected case, on which
+        # `while (i + 6 < acc)` would not even run. Against a fast local
+        # gateway the CLI could print almost nothing.
         var consumed = 0;
         var i = 0;
         while (i + 6 <= acc) {
@@ -865,9 +904,16 @@ fn cmd_infer_remote(url, model, prompt, stream) {
                 }
                 else {
                     var flen = j - start;
-                    if (flen > 0 && memeq(buf + start, "[DONE]", 6) == 0) {
+                    if (flen >= 6 && memeq(buf + start, "[DONE]", 6) == 1) {
+                        done = 1;
+                    } elif (flen > 0) {
                         var piece = ollama_extract_text(buf + start, flen);
-                        if (strlen(piece) > 0) { sys_write(1, piece, strlen(piece)); }
+                        _cli_reply(piece);
+                        if (_own_error(buf + start, flen) >= 0) {
+                            println("");
+                            sys_write(1, buf + start, flen);
+                            failed = 1;
+                        }
                     }
                     i = j + 1;
                     consumed = i;
@@ -892,7 +938,12 @@ fn cmd_infer_remote(url, model, prompt, stream) {
     }
     sock_close(fd);
     println("");
-    return 0;
+    # 2.15.5: a gateway that went away in the middle left half an answer and an exit of 0.
+    if (done == 0 && failed == 0) {
+        println("error: the stream was cut before the answer ended");
+        failed = 1;
+    }
+    return failed;
 }
 
 fn cmd_help() {
@@ -971,16 +1022,7 @@ fn _sig_thread(arg) {
         var signo = load32(buf);
         if (signo == SIGHUP) {
             hlog_info("signal: SIGHUP — reloading config");
-            mutex_lock(_chat_lock);
-            var ok = load_config(_config_path);
-            otlp_init();                                # 2.15.0: as /v1/admin/reload does
-            mutex_unlock(_chat_lock);
-            if (ok == 1) {
-                hlog_info("signal: config reloaded");
-                hw_check_data_files();                  # 2.9.2: as /v1/admin/reload does
-            } else {
-                hlog_warn("signal: config reload failed, keeping the running config");
-            }
+            config_reload();
         } else {
             if (_shutdown == 1) {
                 # 2.9.13: a second SIGINT/SIGTERM while the first is draining stops the process at once. The
@@ -1019,7 +1061,7 @@ fn signals_init() {
         hlog_warn("signal: could not block signals; Ctrl-C will terminate abruptly");
         return 0;
     }
-    _sigfd = sys_signalfd(0 - 1, mask, 0);
+    _sigfd = sys_signalfd(0 - 1, mask, SFD_CLOEXEC);      # 2.15.5: as the listener
     if (_sigfd < 0) {
         # CRITICAL: the signals are blocked but nothing can read them, which
         # would make hoosh ignore SIGINT/SIGTERM entirely — unkillable short of
@@ -1091,8 +1133,6 @@ fn main() {
     _budget = budget_new();
     budget_add_pool(_budget, pool_new("default", 10000000));
     _cache = cache_new(10000, 1, 300);   # 300 s TTL default, matching hoosh.cyml
-    _health_map = map_new();
-    _rate_map = map_new();
     _auth_tokens = vec_new();
     _retry_cfg = retry_config_default();
     # _audit_chain is built AFTER load_config below, from [audit]. It used to be
@@ -1129,11 +1169,28 @@ fn main() {
     # Load config FIRST (2.5.7): [hardware] disabled_backends has to be known
     # before detection runs, or the backends it names get probed once anyway.
     #
-    # 2.5.8: a config that EXISTS but fails to parse is now fatal. Silently
-    # falling back to defaults meant a typo'd config started a gateway with no
-    # providers, no auth and no budgets — looking healthy while serving nothing
-    # the operator asked for. A missing file is still fine (defaults apply).
-    if (file_exists(_config_path) == 1) {
+    # 2.5.8: a config that is there but refused is fatal: its text cannot be read,
+    # or _config_check (cfgparse.cyr) finds something it does not take. Silently
+    # falling back to defaults meant a gateway with no providers, no auth and no
+    # budgets — looking healthy while serving nothing the operator asked for. A
+    # misspelt key or section is not found: bayan's reader reports no error, and
+    # hoosh passes over what it does not know. A file that is missing is still
+    # fine (defaults apply).
+    # 2.15.5: one that is there and may not be opened is not. Its [auth] was not in force, and every caller was let in.
+    var there = _config_there(_config_path);
+    if (there < 0) {
+        sys_write(2, "error: cannot open ", 19);
+        sys_write(2, _config_path, strlen(_config_path));
+        println("");
+        return 1;
+    }
+    if (there == 0 && cfgv != 0) {
+        var nsb = str_builder_new();
+        str_builder_add_cstr(nsb, "config: there is no such file, and the defaults are used: ");
+        str_builder_add_cstr(nsb, _config_path);
+        hlog_warn(to_cstr(str_builder_build(nsb)));
+    }
+    if (there == 1) {
         if (load_config(_config_path) != 1) {
             sys_write(2, "error: failed to parse ", 23);
             sys_write(2, _config_path, strlen(_config_path));
@@ -1177,6 +1234,9 @@ fn main() {
         # --port/-p, else a bare positional port (the pre-2.5.8 form, until 3.0.0), else config.
         var port = _http_port;
         if (load64(cli + CLI_PORT) != 0) { port = load64(cli + CLI_PORT); }
+        if (load64(cli + CLI_BARE_PORT) == 1) {
+            hlog_warn("serve: a port without -p goes in 3.0.0; write hoosh serve -p <port>");
+        }
         # --bind overrides [server] bind.
         var bv = load64(cli + CLI_BIND);
         if (bv != 0) { _http_bind = host_addr(bv); }

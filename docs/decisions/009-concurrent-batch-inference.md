@@ -195,3 +195,24 @@ lock-free reads of 2.3.2:
 - A submit drops as many ended batches as it takes to be back at 64. It dropped one, so a burst of batches left the registry above its
   bound.
 - A batch there is no memory for is refused with a 503.
+
+## Update (2.15.5): a batch that is waited for is shared out by tickets
+
+The worker that served a synchronous batch took whatever was next from the queue while it waited. That could be another client's chat of
+some minutes. It could also be another batch, which took the next, and so on, each inside the last: about 700 in the queue at once ran a
+worker's stack out and stopped the gateway. This replaces the barrier of section 4:
+
+- **A batch puts tickets in the queue, not items.** Whoever takes a ticket claims the batch's next item, runs it, and claims again until none
+  is left. The batch's own worker does the same. So a batch ends even when no other worker is free, and its worker runs nothing else.
+- **When the queue is full** the tickets are left out, and the batch's worker runs everything itself.
+- **The batch counts who refers to it.** A ticket can be taken after the batch was answered, and the last one gives the memory back.
+- **Every item runs as the token that posted the batch** ([ADR 004](004-auth-and-security.md)), and an async batch belongs to it: its id is 96
+  random bits, and another token is told there is none.
+- **An item that is no JSON object** has an error of its own at its place. It was left out, and every answer behind it had the index of another.
+- **When more than 64 are held, the oldest finished one goes: of the token that has more than half of them, if there is one, and else of all.** It
+  was always the oldest of all, so one token could push out what another had not read yet. Whoever has more than half is found in two walks
+  over the list. Counting for each token took 3.7 seconds under the lock after a burst of 700 batches, and this takes 1 ms.
+- **On a target with one thread** an async batch is run before its POST is answered. It never ran there, and the gateway waited for it.
+
+A worker whose items have all been claimed waits for the last of them and does nothing. With few workers a chat in the queue can start
+later than it did. Nothing limits how many async batches run at once.

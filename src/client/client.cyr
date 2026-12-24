@@ -476,7 +476,8 @@ fn _hc_usage(p, name: cstring): i64 {
 fn hooshc_prompt_tokens(p): i64 { return _hc_usage(p, "prompt_tokens"); }
 fn hooshc_completion_tokens(p): i64 { return _hc_usage(p, "completion_tokens"); }
 
-# In millionths of a dollar; -1 when hoosh does not know the model's price.
+# In millionths of a dollar; -1 when the reply has no usage or no such field. For a model whose price hoosh does not
+# know, it is a guess, at what its provider asks for others.
 fn hooshc_cost_micro_usd(p): i64 { return _hc_usage(p, "cost_micro_usd"); }
 
 # Who answered: "anthropic", "ollama", ...

@@ -1,6 +1,6 @@
 # catalog_fetch.cyr — the live model catalog's I/O half (2.8.0).
 # Requires: catalog.cyr (the pure half), route.cyr (route_is_remote), router.cyr (`_router`), provider.cyr
-#           (_provider_headers), logging.cyr, pool.cyr (wq_push), sandhi + alloc (lib).
+#           (_provider_headers), logging.cyr, wq.cyr (wq_try_push), sandhi + alloc (lib).
 #
 # Who asks, when, and with what:
 #
@@ -15,9 +15,12 @@
 #
 # Memory. hoosh's heap never frees, and a provider's list is parsed into a full JSON tree before the few fields
 # kept are copied out. So the fetch and the parse use one growable scratch ARENA, reset after every route: the
-# arena settles at the largest single answer and stops growing, and only the kept entries reach the heap.
+# arena settles at the largest single answer and stops growing. 2.15.5: the entries made of it are in another, reset
+# with it, and only a list that says something new reaches the heap (catalog_record_next). A URL, a builder or a set of
+# headers is in the request arena.
 
 var _cat_arena = 0;         # scratch allocator: one route's response body + its parsed tree, reset per route
+var _cat_lists = 0;         # and the entries read from it, which outlive an answer: Ollama is asked about each
 var _cat_opts = 0;          # sandhi options for a catalog GET with no TLS policy (shared, immutable)
 var _cat_timer_on = 0;
 
@@ -38,8 +41,8 @@ fn _cat_family(prov) {
     return CATFAM_OPENAI;
 }
 
-fn _cat_new_opts() {
-    var o = sandhi_http_options_new();
+fn _cat_new_opts(a) {
+    var o = sandhi_http_options_new_a(a);
     if (o == 0) { return 0; }
     sandhi_http_options_connect_ms(o, CAT_CONNECT_MS);
     sandhi_http_options_read_ms(o, CAT_READ_MS);
@@ -54,10 +57,10 @@ fn _cat_new_opts() {
 fn _cat_opts_for(route) {
     var pol = route_tls_policy(route);
     if (pol == 0) {
-        if (_cat_opts == 0) { _cat_opts = _cat_new_opts(); }
+        if (_cat_opts == 0) { _cat_opts = _cat_new_opts(default_alloc()); }
         return _cat_opts;
     }
-    var o = _cat_new_opts();
+    var o = _cat_new_opts(req_arena());
     if (o != 0) { sandhi_http_options_tls_policy(o, pol); }
     return o;
 }
@@ -87,67 +90,82 @@ fn _cat_base(route, path) {
 }
 
 fn _cat_url(route, path) {
-    var sb = str_builder_new();
+    var sb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(sb, _cat_base(route, path));
     str_builder_add_cstr(sb, path);
-    return to_cstr(str_builder_build(sb));
+    return sb_cstr(sb);
 }
 
 # Anthropic: GET /v1/models?limit=1000, following has_more / last_id.
 fn _cat_fetch_anthropic(route, es) {
     var base = _cat_base(route, "/v1/models");
-    var more = alloc(8);
-    var last = alloc(8);
-    var resp = alloc(8);
+    var more[8];
+    var last[8];
+    var resp[8];
     var after = 0;
     var page = 0;
-    while (page < CAT_MAX_PAGES) {
-        var sb = str_builder_new();
+    while (page < CAT_MAX_PAGES && vec_len(es) < CAT_MAX_ENTRIES) {
+        var sb = sb_room_a(req_arena(), 512);
         str_builder_add_cstr(sb, base);
         str_builder_add_cstr(sb, "/v1/models?limit=1000");
         if (after != 0) {
             str_builder_add_cstr(sb, "&after_id=");
             str_builder_add_cstr(sb, after);
         }
-        var st = _cat_get(route, to_cstr(str_builder_build(sb)), resp);
+        var st = _cat_get(route, sb_cstr(sb), &resp);
         if (st != 200) { return st; }
-        var r = load64(resp);
-        var n = catalog_parse_anthropic(_cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es, more, last);
+        var r = load64(&resp);
+        var n = catalog_parse_anthropic_a(_cat_lists, _cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es,
+          &more, &last);
         if (n < 0) { return 0 - 2; }
-        if (load64(more) == 0) { return 200; }
-        after = load64(last);
+        if (load64(&more) == 0) { return 200; }
+        after = load64(&last);
         page = page + 1;
     }
     return 200;
 }
 
-# Google: GET /v1beta/models?pageSize=1000&key=K, following nextPageToken. The key rides the query string, as on
-# every Gemini call hoosh makes — so this URL is never logged.
+# `s` as a value in a query (RFC 3986): a page's token is the provider's own text.
+fn _cat_query_add(sb, s) {
+    var hex = "0123456789ABCDEF";
+    var i = 0;
+    while (load8(s + i) != 0) {
+        var c = load8(s + i) & 255;
+        var plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if (plain == 1 || c == '-' || c == '.' || c == '_' || c == '~') {
+            str_builder_putc(sb, c);
+        } else {
+            str_builder_putc(sb, 37);
+            str_builder_putc(sb, load8(hex + c / 16));
+            str_builder_putc(sb, load8(hex + c % 16));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Google: GET /v1beta/models?pageSize=1000, following nextPageToken.
 fn _cat_fetch_google(route, es) {
     var base = _cat_base(route, "/v1beta/models");
-    var key = route_api_key(route);
-    var next = alloc(8);
-    var resp = alloc(8);
+    var next[8];
+    var resp[8];
     var tok = 0;
     var page = 0;
-    while (page < CAT_MAX_PAGES) {
-        var sb = str_builder_new();
+    while (page < CAT_MAX_PAGES && vec_len(es) < CAT_MAX_ENTRIES) {
+        var sb = sb_room_a(req_arena(), 512);
         str_builder_add_cstr(sb, base);
         str_builder_add_cstr(sb, "/v1beta/models?pageSize=1000");
-        if (key != 0) {
-            str_builder_add_cstr(sb, "&key=");
-            str_builder_add_cstr(sb, key);
-        }
         if (tok != 0) {
             str_builder_add_cstr(sb, "&pageToken=");
-            str_builder_add_cstr(sb, tok);
+            _cat_query_add(sb, tok);
         }
-        var st = _cat_get(route, to_cstr(str_builder_build(sb)), resp);
+        var st = _cat_get(route, sb_cstr(sb), &resp);
         if (st != 200) { return st; }
-        var r = load64(resp);
-        var n = catalog_parse_google(_cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es, next);
+        var r = load64(&resp);
+        var n = catalog_parse_google_a(_cat_lists, _cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es,
+          &next);
         if (n < 0) { return 0 - 2; }
-        tok = load64(next);
+        tok = load64(&next);
         if (tok == 0) { return 200; }
         page = page + 1;
     }
@@ -189,23 +207,38 @@ fn _cat_ollama_show(route, es) {
 fn _cat_fetch_simple(route, es, fam) {
     var path = "/v1/models";
     if (fam == CATFAM_OLLAMA) { path = "/api/tags"; }
-    var resp = alloc(8);
-    var st = _cat_get(route, _cat_url(route, path), resp);
+    var resp[8];
+    var st = _cat_get(route, _cat_url(route, path), &resp);
     if (st != 200) { return st; }
-    var r = load64(resp);
+    var r = load64(&resp);
     var n = 0;
     if (fam == CATFAM_OLLAMA) {
-        n = catalog_parse_ollama(_cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es);
+        n = catalog_parse_ollama_a(_cat_lists, _cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es);
     } else {
-        n = catalog_parse_openai(_cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es, 1);
+        n = catalog_parse_openai_a(_cat_lists, _cat_arena, sandhi_http_body(r), sandhi_http_body_len(r), es, 1);
     }
     if (n < 0) { return 0 - 2; }
     if (fam == CATFAM_OLLAMA) { _cat_ollama_show(route, es); }
     return 200;
 }
 
-# Ask one route. Fills `es` and returns the HTTP status of the answer (200 = a model list was read), -1 when
-# nothing answered, -2 when the answer was not a model list.
+# "catalog: openai at https://... lists 5000 models or more, and hoosh keeps the first 5000"
+fn _cat_say_full(prov, base) {
+    var sb = sb_room_a(req_arena(), 256);
+    str_builder_add_cstr(sb, "catalog: ");
+    str_builder_add_cstr(sb, provider_name(prov));
+    str_builder_add_cstr(sb, " at ");
+    str_builder_add_cstr(sb, base);
+    str_builder_add_cstr(sb, " lists ");
+    str_builder_add_int(sb, CAT_MAX_ENTRIES);
+    str_builder_add_cstr(sb, " models or more, and hoosh keeps the first ");
+    str_builder_add_int(sb, CAT_MAX_ENTRIES);
+    hlog_warn(sb_cstr(sb));
+    return 0;
+}
+
+# Ask one route. Fills `es`, a vec in _cat_lists as its entries are, and returns the HTTP status of the answer (200 = a
+# model list was read), -1 when nothing answered, -2 when the answer was not a model list.
 fn catalog_fetch_route(route, es) {
     var fam = _cat_family(route_provider(route));
     if (fam == CATFAM_ANTHROPIC) { return _cat_fetch_anthropic(route, es); }
@@ -214,14 +247,16 @@ fn catalog_fetch_route(route, es) {
 }
 
 # One refresh over the routes of the CURRENT router. Returns the number of models now listed live, or -1 when a
-# refresh was already running. Every record in the new snapshot is fresh, so a published snapshot is never
-# mutated under a reader; a route whose fetch failed carries its previous good entries forward.
+# refresh was already running. A route whose list says nothing new, or that did not answer, keeps its record, and a
+# refresh that changed no record publishes the snapshot there is (2.15.5, catalog.cyr). A list, once published, is never
+# changed under a reader.
 fn catalog_refresh_all() {
     if (catalog_refresh_begin() == 0) { return 0 - 1; }
     if (_cat_arena == 0) { _cat_arena = arena_allocator_growable(262144); }
+    if (_cat_lists == 0) { _cat_lists = arena_allocator_growable(65536); }
     var rt = _router;
     var old = catalog_snapshot();
-    var snap = vec_new();
+    var snap = vec_new_a(req_arena());
     var total = 0;
     var asked = 0;
     var failed = 0;
@@ -235,27 +270,34 @@ fn catalog_refresh_all() {
             var base = route_base_url(r);
             if (route_enabled(r) == 1 && base != 0) {
                 if (catalog_record_find(snap, prov, base) == 0) {
-                    var nr = catalog_record_new(prov, base);
-                    var prev = catalog_record_find(old, prov, base);
-                    if (prev != 0) { catalog_record_carry(nr, prev); }   # the last good list, its time and index
+                    var es = 0;
+                    var st = 0;
+                    var now = 0;
                     if (route_catalog_live(r) == 1) {
-                        var es = vec_new();
-                        var st = catalog_fetch_route(r, es);
-                        catalog_record_note(nr, st, es, clock_now_ms());
+                        es = vec_new_a(_cat_lists);
+                        st = catalog_fetch_route(r, es);
+                        now = clock_now_ms();
                         asked = asked + 1;
                         if (st != 200) { failed = failed + 1; }
-                        if (_cat_arena != 0) { reset_via(_cat_arena); }
+                        if (vec_len(es) >= CAT_MAX_ENTRIES) { _cat_say_full(prov, base); }
                     }
+                    var prev = catalog_record_find(old, prov, base);
+                    var nr = catalog_record_next(_cat_lists, prev, prov, base, st, es, now);
+                    if (_cat_arena != 0) { reset_via(_cat_arena); }
+                    if (_cat_lists != 0) { reset_via(_cat_lists); }
                     total = total + cat_r_count(nr);
-                    vec_push(snap, nr);
+                    vec_push_a(req_arena(), snap, nr);
                 }
             }
             i = i + 1;
         }
     }
+    snap = catalog_snapshot_next(old, snap);
     catalog_publish(snap);
     catalog_refresh_end(clock_now_ms());
-    var lsb = str_builder_new();
+    # 2.15.5: a reload came meanwhile, and its catalog_kick was dropped as this refresh ran. Its routes are asked now.
+    if (atomic_load(&_router) != rt) { catalog_kick(); }
+    var lsb = sb_room_a(req_arena(), 256);
     str_builder_add_cstr(lsb, "catalog: asked ");
     str_builder_add_int(lsb, asked);
     str_builder_add_cstr(lsb, " route(s), ");
@@ -265,38 +307,51 @@ fn catalog_refresh_all() {
         str_builder_add_cstr(lsb, ", ");
         str_builder_add_int(lsb, failed);
         str_builder_add_cstr(lsb, " route(s) did not answer with a model list (GET /v1/health/providers names which)");
-        hlog_warn(to_cstr(str_builder_build(lsb)));
+        hlog_warn(sb_cstr(lsb));
     } else {
-        hlog_info(to_cstr(str_builder_build(lsb)));
+        hlog_info(sb_cstr(lsb));
     }
     return total;
 }
 
-# Hand a refresh to a pool worker unless one is already running.
+var _cat_owed = 0;          # 1 while a refresh was asked for that the queue had no room for
+
+# Hand a refresh to a pool worker unless one is already running. (One that began before a reload asks for another when
+# it is done, above.)
 fn catalog_kick() {
     if (catalog_refresh_running() == 1) { return 0; }
     var j = alloc(8);
     store64(j, JOB_CATALOG_REFRESH);
-    wq_push(j);
-    return 1;
+    # 2.15.5: not wq_push, which waits while the queue is full: a refresh is also asked for by a worker, and all of them
+    # waiting there would leave none to empty it. The timer asks again, a minute on.
+    var ok = wq_try_push(j);
+    atomic_store(&_cat_owed, ok == 0);
+    return ok;
+}
+
+# Whether the timer is to ask for a refresh: one is owed, or the interval is over.
+fn _cat_timer_due(now) {
+    if (atomic_load(&_cat_owed) == 1) { return 1; }
+    return catalog_due(now, catalog_last_ms(), catalog_refresh_secs());
 }
 
 # The timer thread: every minute, enqueue a refresh when one is due. It never does the TLS itself.
 fn _cat_timer_thread(arg) {
     while (1 == 1) {
         sleep_ms(60000);
-        if (catalog_due(clock_now_ms(), catalog_last_ms(), catalog_refresh_secs()) == 1) { catalog_kick(); }
+        if (_cat_timer_due(clock_now_ms()) == 1) { catalog_kick(); }
     }
     return 0;
 }
 
-# Startup: the first refresh is enqueued (startup does not wait on a provider), and the timer starts when a
-# refresh interval is set. Call after pool_start (the job needs workers) and after signals_init (thread rule).
+# Startup: the first refresh is enqueued (startup does not wait on a provider), and the timer starts, whatever the
+# interval is: a reload may set one (2.15.5), or ask for a refresh that has to wait. Call after pool_start (the job
+# needs workers) and after signals_init (thread rule).
 fn catalog_start() {
     catalog_kick();
     if (_cat_timer_on == 0) {
         # wq.cyr: on a serial backend a timer thread would never return.
-        if ((catalog_refresh_secs() > 0) && (THREADS_CONCURRENT != 0)) {
+        if (THREADS_CONCURRENT != 0) {
             _cat_timer_on = 1;
             thread_create(&_cat_timer_thread, 0);
         }

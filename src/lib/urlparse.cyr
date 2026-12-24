@@ -131,3 +131,45 @@ fn url_host_in(url, buf, cap) {
     store8(buf + len, 0);
     return buf;
 }
+
+# 1 when the url's host is this machine, or an address of a private or link-local network written as one: 127/8, 10/8,
+# 172.16/12, 192.168/16, 169.254/16, ::1, fc00::/7 or fe80::/10, or 0.0.0.0, where a connection goes to this machine
+# (2.15.5, route.cyr route_keeps_local). A name other than localhost is not: where it leads is for DNS to say. A url
+# with no host is localhost, as url_host has it.
+fn url_host_near(url) {
+    var start = _url_host_start(url);
+    var n = _url_host_len(url, start);
+    if (n <= 0) { return 1; }
+    var h[64];
+    if (load8(url + start) == 91) {                         # [an IPv6 address], whose colons are its own
+        start = start + 1;
+        n = 0;
+        while (load8(url + start + n) != 0 && load8(url + start + n) != 93) { n = n + 1; }
+        if (n > 63 || load8(url + start + n) == 0) { return 0; }
+        memcpy(&h, url + start, n);
+        store8(&h + n, 0);
+        var six[16];
+        if (net_parse_ipv6(&h, &six) != 0) { return 0; }
+        var b0 = load8(&six);
+        if ((b0 & 0xFE) == 0xFC) { return 1; }
+        if (b0 == 0xFE && (load8(&six + 1) & 0xC0) == 0x80) { return 1; }
+        var i = 0;
+        while (i < 15) {
+            if (load8(&six + i) != 0) { return 0; }
+            i = i + 1;
+        }
+        return load8(&six + 15) == 1;
+    }
+    if (n > 63) { return 0; }
+    memcpy(&h, url + start, n);
+    store8(&h + n, 0);
+    if (net_is_localhost(&h) == true) { return 1; }
+    var v = net_parse_ipv4(&h);
+    if (v < 0) { return 0; }
+    var a = v & 0xFF;                                       # the first of the four is the lowest byte
+    var b = (v >> 8) & 0xFF;
+    if (v == 0 || a == 127 || a == 10) { return 1; }
+    if (a == 172 && (b & 0xF0) == 16) { return 1; }
+    if (a == 192 && b == 168) { return 1; }
+    return a == 169 && b == 254;
+}

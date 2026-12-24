@@ -12,7 +12,8 @@
 # that silently missed `"role": "system"` and dropped system prompts), the
 # message-boundary scan, and the string-value extractor used to read content.
 #
-# Self-contained mirror. Exits non-zero only on a logic violation; a segfault or
+# Self-contained mirror, of what read them through 2.15.4. turns.cyr reads them now, and messages.fcyr hammers that
+# itself. Exits non-zero only on a logic violation; a segfault or
 # hang is caught by CI's build+run under `timeout`.
 
 include "lib/syscalls.cyr"
@@ -22,7 +23,7 @@ include "lib/vec.cyr"
 include "lib/str.cyr"
 include "lib/fmt.cyr"
 
-# Mirror of src/lib/compact.cyr _cmp_ws.
+# Mirror of _cmp_ws, compact.cyr's through 2.15.4.
 fn _cmp_ws(p, len, j) {
     while (j < len) {
         var c = load8(p + j);
@@ -32,7 +33,7 @@ fn _cmp_ws(p, len, j) {
     return j;
 }
 
-# Mirror of src/lib/compact.cyr _msg_role_is.
+# Mirror of _msg_role_is, compact.cyr's through 2.15.4.
 fn _msg_role_is(p, len, i, want, want_len) {
     if (i + 6 > len) { return 0; }
     if (memeq(p + i, "\"role\"", 6) == 0) { return 0; }
@@ -49,7 +50,7 @@ fn _msg_role_is(p, len, i, want, want_len) {
     return 1;
 }
 
-# Mirror of the message-boundary scan in compact_messages: a `{` whose first
+# Mirror of the message-boundary scan compact_messages had: a `{` whose first
 # key (past whitespace) is "role" starts a message.
 fn _count_messages(p, len) {
     var n = 0;

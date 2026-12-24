@@ -452,9 +452,6 @@ fn _dlp_has_email(t, len) {
     return 0;
 }
 
-# Scan a byte buffer, returning the highest classification level found.
-# Returns _dlp_default_level when scanning is disabled, the text is empty, or
-# nothing matches. Restricted matches short-circuit (nothing outranks them).
 # ── JSON-escape-aware scanning (2.6.9) ─────────────────────
 #
 # dlp_scan_level was handed the UNDECODED request body while the chat path
@@ -462,14 +459,19 @@ fn _dlp_has_email(t, len) {
 # hoosh scanned one string and shipped a different one. Every built-in pattern
 # was defeated by writing the payload with JSON escapes:
 #
-#   "ssn 123-45-6789"   scored CLASS_PUBLIC
-#   "sk-<key>"     hid an API key from the api_key matcher
+#   "ssn 123\u002d45\u002d6789"   scored CLASS_PUBLIC
+#   "sk\u002d<key>"               hid an API key from the api_key matcher
 #
 # This is not only an evasion. Python's json.dumps defaults to
 # ensure_ascii=True, so a DEFAULT Python client escapes every non-ASCII byte —
 # which meant a non-ASCII [[dlp_pattern]] literal never matched real traffic.
 # rust-old scanned msg.content.text(), i.e. the decoded value; the port lost
 # that.
+#
+# 2.15.5: and decoded again while something is escaped in what came out. A tool call's arguments are JSON inside a JSON
+# string, and so is a result that is JSON text or quotes some, so a line break in them is `\\n` in the body. Decoded
+# once it is a backslash and the letter n, and with a letter before it a number or a key at the start of a line was
+# none: it went to a remote provider in the arguments of a call, where the same text in a message was refused.
 
 # One hex digit, or -1.
 fn _dlp_hex_val(c) {
@@ -495,7 +497,8 @@ fn _dlp_hex4(p) {
 
 # Write code point cp at buf+pos as UTF-8; returns the new pos. A lone
 # surrogate becomes U+FFFD so the output stays well-formed. Never writes more
-# than 3 bytes, which is why the decode buffer can be the input's size.
+# than 3 bytes for an escape of 6, or 4 for a pair of 12 (2.15.5), which is why
+# the decode buffer can be the input's size.
 fn _dlp_utf8_put(buf, pos, cp) {
     var c = cp;
     if (c >= 0xD800 && c <= 0xDFFF) { c = 0xFFFD; }
@@ -504,6 +507,13 @@ fn _dlp_utf8_put(buf, pos, cp) {
         store8(buf + pos, 0xC0 + c / 64);
         store8(buf + pos + 1, 0x80 + (c - (c / 64) * 64));
         return pos + 2;
+    }
+    if (c > 0xFFFF) {
+        store8(buf + pos, 0xF0 + (c >> 18));
+        store8(buf + pos + 1, 0x80 + ((c >> 12) & 63));
+        store8(buf + pos + 2, 0x80 + ((c >> 6) & 63));
+        store8(buf + pos + 3, 0x80 + (c & 63));
+        return pos + 4;
     }
     var mid = c / 64;
     store8(buf + pos, 0xE0 + c / 4096);
@@ -515,27 +525,36 @@ fn _dlp_utf8_put(buf, pos, cp) {
 # Decode JSON backslash escapes in t[0..len) into a fresh buffer. Returns the
 # buffer; the decoded length is written to out_len.
 #
-# Escapes are decoded wherever they appear rather than only inside strings: a
-# backslash outside a string is not valid JSON anyway, and decoding more can
-# only REVEAL a pattern, never hide one. Output is never longer than the input
-# (the shortest one is 6 bytes in and at most 3 out).
-#
 # 2.15.3: in the request arena. Through 2.15.2 it was on the heap, which nothing is given back to: with [dlp] on, every
 # request scanned left as many bytes there as its body had.
 fn dlp_json_decode(t, len, out_len) {
     var buf = alloc_via(req_arena(), len + 1);
     if (buf == 0) { store64(out_len, 0); return 0; }
+    var left[8];
+    store64(out_len, _dlp_unescape(buf, t, len, &left));
+    return buf;
+}
+
+# The decoding itself, into buf, which has room for len + 1 bytes and may be t. Returns the decoded length, which is
+# len when nothing was escaped; *left is 1 when a backslash is in what came out.
+#
+# Escapes are decoded wherever they appear rather than only inside strings: a
+# backslash outside a string is not valid JSON anyway, and decoding more can
+# only REVEAL a pattern, never hide one. Output is never longer than the input
+# (_dlp_utf8_put), nor ahead of what is read, so a text can be decoded where it is.
+fn _dlp_unescape(buf, t, len, left) {
+    var some = 0;
     var i = 0;
     var o = 0;
     while (i < len) {
         var c = load8(t + i) & 255;
         if (c != 92) { store8(buf + o, c); o = o + 1; i = i + 1; }
         else {
-            if (i + 1 >= len) { store8(buf + o, c); o = o + 1; i = i + 1; }
+            if (i + 1 >= len) { store8(buf + o, c); o = o + 1; i = i + 1; some = 1; }
             else {
                 var e = load8(t + i + 1) & 255;
                 if (e == 34)      { store8(buf + o, 34); o = o + 1; i = i + 2; }
-                elif (e == 92)    { store8(buf + o, 92); o = o + 1; i = i + 2; }
+                elif (e == 92)    { store8(buf + o, 92); o = o + 1; i = i + 2; some = 1; }
                 elif (e == 47)    { store8(buf + o, 47); o = o + 1; i = i + 2; }
                 elif (e == 98)    { store8(buf + o, 8);  o = o + 1; i = i + 2; }
                 elif (e == 116)   { store8(buf + o, 9);  o = o + 1; i = i + 2; }
@@ -544,16 +563,30 @@ fn dlp_json_decode(t, len, out_len) {
                 elif (e == 114)   { store8(buf + o, 13); o = o + 1; i = i + 2; }
                 elif (e == 117 && i + 5 < len) {
                     var cp = _dlp_hex4(t + i + 2);
-                    if (cp < 0) { store8(buf + o, c); o = o + 1; i = i + 1; }
-                    else { o = _dlp_utf8_put(buf, o, cp); i = i + 6; }
+                    if (cp < 0) { store8(buf + o, c); o = o + 1; i = i + 1; some = 1; }
+                    else {
+                        i = i + 6;
+                        if (cp >= 0xD800 && cp < 0xDC00 && i + 5 < len) {
+                            # 2.15.5: the halves of a pair are one character, an emoji. Each was U+FFFD, so a pattern
+                            # with one in it never matched a client that escapes what is not ASCII.
+                            var lo = 0 - 1;
+                            if (load8(t + i) == 92 && load8(t + i + 1) == 117) { lo = _dlp_hex4(t + i + 2); }
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (cp - 0xD800) * 1024 + lo - 0xDC00;
+                                i = i + 6;
+                            }
+                        }
+                        o = _dlp_utf8_put(buf, o, cp);
+                        if (cp == 92) { some = 1; }
+                    }
                 }
-                else { store8(buf + o, c); o = o + 1; i = i + 1; }
+                else { store8(buf + o, c); o = o + 1; i = i + 1; some = 1; }
             }
         }
     }
     store8(buf + o, 0);
-    store64(out_len, o);
-    return buf;
+    store64(left, some);
+    return o;
 }
 
 # ── what a provider sealed (2.14.1) ──
@@ -610,11 +643,18 @@ fn dlp_unsealed(t, len, out_len) {
     return buf;
 }
 
+const DLP_DEEPER = 4;
+
 # Classify a JSON request body. Scans the raw bytes AND the escape-decoded
 # form, taking the higher classification, so a payload written with JSON
 # escapes classifies the same as the plain text the provider will actually see.
 # The raw pass is kept because it is cheap and because a pattern could span
 # structural bytes that decoding does not change.
+#
+# 2.15.5: what is escaped in the decoded form is decoded and scanned in its turn, up to DLP_DEEPER times more, so JSON
+# that is a string of the body's (a tool call's arguments, a result that is JSON or quotes some) classifies as its text
+# too. Text escaped more often than that is read as it stands after the last of them. A body with nothing escaped twice
+# is scanned as often as before.
 #must_use
 fn dlp_scan_level_json(t, len) { return _dlp_level_json(_dlp_rules, t, len); }
 
@@ -631,21 +671,30 @@ fn _dlp_level_json(r, t, len) {
     var ul[8];
     t = dlp_unsealed(t, len, &ul);           # 2.14.1
     len = load64(&ul);
-    var raw = _dlp_level(r, t, len);
-    if (raw >= CLASS_RESTRICTED) { return raw; }
-    var dl[8];
-    store64(&dl, 0);
-    var dec = dlp_json_decode(t, len, &dl);
-    var dlen = load64(&dl);
-    if (dec == 0 || dlen == 0) { return raw; }
-    # Nothing was escaped — the decoded copy is byte-identical, so skip the
-    # second scan entirely.
-    if (dlen == len) { return raw; }
-    var decoded = _dlp_level(r, dec, dlen);
-    if (decoded > raw) { return decoded; }
-    return raw;
+    var level = _dlp_level(r, t, len);
+    if (level >= CLASS_RESTRICTED) { return level; }
+    var buf = alloc_via(req_arena(), len + 1);
+    if (buf == 0) { return level; }
+    var left[8];
+    var pass = 0;
+    while (pass <= DLP_DEEPER) {
+        var n = _dlp_unescape(buf, t, len, &left);       # the body, and then what the last pass left, where it is
+        # Nothing was escaped — the decoded copy is byte-identical, so skip the
+        # scan entirely.
+        if (n == len) { return level; }
+        var decoded = _dlp_level(r, buf, n);
+        if (decoded > level) { level = decoded; }
+        if (level >= CLASS_RESTRICTED || load64(&left) == 0) { return level; }
+        t = buf;
+        len = n;
+        pass = pass + 1;
+    }
+    return level;
 }
 
+# Scan a byte buffer, returning the highest classification level found.
+# Returns the rules' default level when scanning is disabled, the text is empty,
+# or nothing matches. Restricted matches short-circuit (nothing outranks them).
 fn dlp_scan_level(t, len) { return _dlp_level(_dlp_rules, t, len); }
 
 fn _dlp_level(r, t, len) {
@@ -653,6 +702,13 @@ fn _dlp_level(r, t, len) {
     if (_dlp_rule(r, DLP_R_ENABLED) == 0 || len == 0) { return level; }
     var i = 0;
     while (i < len) {
+        # 2.15.5: each of these patterns begins with a digit, or with an s, p, a, A or g. The rest is passed over, which
+        # makes up for the scans that JSON in a string takes.
+        var c = load8(t + i);
+        if (_dlp_is_digit(c) == 0 && c != 's' && c != 'p' && c != 'a' && c != 'A' && c != 'g') {
+            i = i + 1;
+            continue;
+        }
         if (_dlp_bound_before(t, i) == 1) {
             if (_dlp_match_ssn_at(t, i, len) == 1) { return CLASS_RESTRICTED; }
             if (_dlp_match_cc_at(t, i, len) == 1) { return CLASS_RESTRICTED; }

@@ -8,9 +8,9 @@
 #
 # Requires: lib/tentib.cyr (with lib/rosnet.cyr and lib/tyche.cyr) included first; types.cyr (PROV_TENTIB, GEN_UNSET,
 # gen_max_tokens, gen_temp, gen_top_p); reqmem.cyr (req_arena, sb_room_a, sb_on, sb_cstr, sb_len); jsonlite.cyr
-# (_json_escape_into, _json_obj_end, _json_str_span); outcome.cyr (FIN_*, OC_*); provider_err.cyr (sse_content_send,
-# upstream_error_sse_body, provider_err_*); http_server.cyr (http_sse_event); logging.cyr; lib/io.cyr
-# (file_read_whole_max); lib/str.cyr (_str_json_unesc_into); lib/sync (mutex_*).
+# (_json_escape_into); turns.cyr (the messages); clientwatch.cyr (client_gone, CW_LOOK_MS); outcome.cyr (FIN_*, OC_*);
+# provider_err.cyr (sse_content_send, upstream_error_sse_body, provider_err_*); http_server.cyr (http_sse_event);
+# logging.cyr; lib/io.cyr (file_read_whole_max); lib/str.cyr (_str_json_unesc_into); lib/sync (mutex_*).
 #
 # THE CONTRACT WITH TENTIB
 # - One model per process. tentib keeps its model in module globals, so every call into it holds _tnt_lock, and a
@@ -231,8 +231,12 @@ fn tnt_status_text(rc) {
 
 # ---- prompt ----------------------------------------------------------------------------------------------------
 
-# The prompt a request gives a byte model: every message's content, decoded, joined by "\n"; or `prompt` (a cstr) when
+# The prompt a request gives a byte model: every message's text, decoded, joined by "\n"; or `prompt` (a cstr) when
 # there are no messages. In `a`; its length goes to *lenp.
+#
+# 2.15.5: a message's text is its content, or that of the content's text parts with a "\n" between two (turn_text). A
+# list of parts, which many clients always send, was left out, so the model went on from an empty prompt; and the
+# first "content" anywhere in a message was taken for its own.
 fn tnt_prompt_a(a, messages_raw, messages_len, prompt, lenp) {
     if (messages_raw == 0 || messages_len <= 0) {
         var pl = 0;
@@ -240,34 +244,23 @@ fn tnt_prompt_a(a, messages_raw, messages_len, prompt, lenp) {
         store64(lenp, pl);
         return prompt;
     }
-    var out = alloc_via(a, messages_len + 1);   # a decoded string is never longer than its escaped form
-    if (out == 0) { store64(lenp, 0); return 0; }
-    var o = 0;
-    var i = 0;
-    while (i < messages_len) {
-        if (load8(messages_raw + i) == 91) { break; }
-        i = i + 1;
+    store64(lenp, 0);
+    var sb = sb_room_a(a, messages_len + 1);
+    var t[TURN_SIZE];
+    var i = turn_next(messages_raw, messages_len, turns_open(messages_raw, messages_len), &t);
+    while (i >= 0) {
+        var had = sb_len(sb);
+        if (had > 0) { str_builder_add_cstr(sb, "\\n"); }
+        var c = load64(&t + TURN_CONTENT);
+        # A content of "" has its line break too, as it always did; one that is null, or has no text in it, has none.
+        if (turn_text(sb, &t) == 0 && (c < 0 || load8(load64(&t) + c) != 34)) { store64(sb + 8, had); }
+        i = turn_next(messages_raw, messages_len, i, &t);
     }
-    i = i + 1;
-    var sp[16];
-    while (i < messages_len) {
-        var ch = load8(messages_raw + i);
-        if (ch == 32 || ch == 44 || ch == 10 || ch == 13 || ch == 9) { i = i + 1; continue; }
-        if (ch != 123) { break; }
-        var e = _json_obj_end(messages_raw, messages_len, i);
-        if (e <= i) { break; }
-        # _json_str_span writes a NUL at body[len] (the object's closing brace's position + 1 is a comma, a space or
-        # the array's `]`); restore it after reading.
-        var keep = load8(messages_raw + e);
-        if (_json_str_span(messages_raw + i, e - i, "content", 7, &sp) == 1) {
-            if (o > 0) { store8(out + o, 10); o = o + 1; }
-            o = o + _str_json_unesc_into(out + o, load64(&sp), load64(&sp + 8));
-        }
-        store8(messages_raw + e, keep);
-        i = e;
-    }
-    store8(out + o, 0);
-    store64(lenp, o);
+    var out = alloc_via(a, sb_len(sb) + 1);     # a decoded string is never longer than its escaped form
+    if (out == 0) { return 0; }
+    var n = _str_json_unesc_into(out, load64(sb), sb_len(sb));
+    store8(out + n, 0);
+    store64(lenp, n);
     return out;
 }
 
@@ -561,7 +554,8 @@ fn tnt_utf8_finish(u, sb) {
 
 # A buffered reply, as provider_forward's result record: text(0, JSON-escaped) 0(8) ptok(16) ctok(24) tool_calls(32)
 # finish(40) and no cached tokens (48, 56, 64), in the request arena. 0 when no model is loaded or it was reloaded
-# mid-reply (retryable: the retry serves the new model); provider_err holds why.
+# mid-reply (retryable: the retry serves the new model); provider_err holds why. 0 too when the client has left, which
+# is looked at each CW_LOOK_MS (2.15.5): a reply went on to its last token for nobody, and held a worker.
 fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     var t0 = clock_now_ns();
     var a = req_arena();
@@ -580,7 +574,12 @@ fn tnt_forward(route, model, prompt, messages_raw, messages_len, gen) {
     if (raw == 0) { return 0; }
     var n = 0;
     var finish = FIN_LENGTH;
+    var looked = hoosh_now_ms();
     while (n < maxn) {
+        if (hoosh_now_ms() - looked >= CW_LOOK_MS) {
+            if (client_gone() == 1) { return 0; }
+            looked = hoosh_now_ms();
+        }
         var b = tnt_gen_step(g);
         if (b < 0) {
             provider_err_set(503, "tentib: the model was reloaded during the reply", 47);

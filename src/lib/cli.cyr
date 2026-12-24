@@ -49,7 +49,8 @@ enum CliField {
     CLI_MSG = 96;         # a usage error hoosh found itself (cmdit has no API to set one): its sentence, or 0
     CLI_MSGV = 104;       # ... and the argv text it names, written escaped, or 0
     CLI_USAGE = 112;      # the line printed after a usage error: the verb's usage, or a pointer to --help
-    CLI_SIZE = 120;
+    CLI_BARE_PORT = 120;  # 1 when serve was given a port without -p (2.15.5), which main warns of
+    CLI_SIZE = 128;
 }
 
 # The connections `hoosh bench` makes when the command line gives no count.
@@ -114,7 +115,7 @@ fn _cli_bare(h, name, act, usage, out) {
 }
 
 # serve [port] [-p/--port <n>] [--bind <addr>]. The bare positional port is the pre-2.5.8 form, kept until 3.0.0; a
-# given -p wins over it.
+# given -p wins over it. 2.15.5: the gateway warns of it when it starts.
 fn _cli_serve(h, out) {
     store64(out + CLI_USAGE, "usage: hoosh serve [-p <n>] [--bind <addr>] [port]");
     var vh = cmdit_new("hoosh serve");
@@ -126,6 +127,7 @@ fn _cli_serve(h, out) {
     var r = _cli_verb_parse(vh, h, out);
     if (r != CLI_RUN) { return r; }
     if (cmdit_require_positionals_max(vh, 1) == CMDIT_RESULT_ERR) { return _cli_act(out, CLI_ERROR); }
+    store64(out + CLI_BARE_PORT, cmdit_positional_count(vh) == 1);
     if (cmdit_seen(vh, f_port) == 1) {
         store64(out + CLI_PORT, cmdit_get_int(vh, f_port));
     } else {

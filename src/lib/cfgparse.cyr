@@ -3,11 +3,14 @@
 # config.cyr's load_config reaches nearly every module, so the test suite could not include it and kept copies
 # of these. They need only bayan's TOML getters, the environment, the file system and sandhi's TLS policy
 # constructors (which record paths and parse nothing until a connection):
-#   - strategy_from_str, _config_expand_env ("$NAME" / "${NAME}"), _config_str_array, bind_addr_str;
+#   - strategy_from_str, _config_expand_env ("$NAME" / "${NAME}"), _config_int, _config_str_array, bind_addr_str;
 #   - _config_tls_policy, a provider block's TLS policy (or 0, or -1 to refuse the config);
 #   - _config_rate_limit_str, a provider block's rate limit text;
-#   - _config_responses, what a provider block says of OpenAI's Responses API (2.14.1).
-# Requires: types.cyr (STRAT_*, PROV_*), logging.cyr, http_server.cyr (to_cstr), bayan (TOML), sandhi (TLS policy).
+#   - _config_responses, what a provider block says of OpenAI's Responses API (2.14.1);
+#   - _config_read and _config_check, which look a whole file over before load_config puts any of it in force (2.15.5);
+#   - _config_dlp_far, a local route that may be elsewhere (2.15.5).
+# Requires: types.cyr (STRAT_*, PROV_*), route.cyr, urlparse.cyr, logging.cyr, http_server.cyr (to_cstr), bayan (TOML),
+# sandhi (TLS policy).
 
 # Routing strategy from [server] strategy (default priority). Maps the four
 # implemented strategies; an unknown value falls back to priority.
@@ -21,6 +24,8 @@ fn strategy_from_str(s) {
 # Expand a config value: "$NAME" -> getenv("NAME"), so secrets (API keys)
 # live in the environment, not in hoosh.cyml. Returns 0 if the env var is
 # unset; passes non-"$" values through unchanged.
+# 2.15.5: or empty, as a compose file leaves one whose own variable is missing: the audit chain was signed with an empty
+# key, which anybody has.
 fn _config_expand_env(value) {
     if (value == 0) { return 0; }
     if (load8(value) != 36) { return value; }
@@ -37,18 +42,81 @@ fn _config_expand_env(value) {
         name = inner;
     }
     var got = getenv(name);
+    if (got != 0 && _config_line_len(got) == 0) { got = 0; }
     if (got == 0) {
         # An unset variable used to be dropped silently: the route kept
         # ROUTE_API_KEY = 0, _provider_headers skipped the auth block, and the
         # request went upstream with NO credential — surfacing as a provider
         # 401 the operator naturally blamed on the provider.
         var sb = str_builder_new();
-        str_builder_add_cstr(sb, "config: environment variable is not set: ");
+        str_builder_add_cstr(sb, "config: environment variable is not set, or empty: ");
         str_builder_add_cstr(sb, name);
         var msg = to_cstr(str_builder_build(sb));
         hlog_warn(msg);
     }
     return got;
+}
+
+# How long `s` is without the line end behind it, which `echo` puts after a secret in a file.
+fn _config_line_len(s) {
+    var n = strlen(s);
+    while (n > 0 && (load8(s + n - 1) == 10 || load8(s + n - 1) == 13)) { n = n - 1; }
+    return n;
+}
+
+# A route's key from the config or the environment, without that line end (2.15.5): a key that has one is not sent. Not
+# for [audit] signing_key: a chain that was signed with one in it is checked with it.
+fn _config_api_key(value) {
+    var key = _config_expand_env(value);
+    if (key == 0) { return 0; }
+    var n = _config_line_len(key);
+    if (load8(key + n) == 0) { return key; }
+    var one = alloc(n + 1);
+    if (one == 0) { return 0; }
+    memcpy(one, key, n);
+    store8(one + n, 0);
+    return one;
+}
+
+# A whole number of the config's. 2.15.5: with a point or an exponent it is what it says: 1e6 was 16, and 100000.0 a
+# million, for str_to_int takes the digits and leaves out the rest. That is still what 1_000 is read by, and what text
+# that is no number gives, now with a line in the log.
+fn _config_int(s) {
+    var n = str_len(s);
+    var p = str_data(s);
+    var b[64];
+    var k = 0;
+    var i = 0;
+    var kind = 0;                   # 1 when there is a point or an exponent, 2 when there is something else
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        i = i + 1;
+        if (c == '_') { continue; }
+        if (c == '.' || c == 'e' || c == 'E') { kind = kind | 1; }
+        elif (_hw_num_byte(c) == 0 && _hw_blank(c) == 0) { kind = kind | 2; }
+        if (k < 64) { store8(&b + k, c); }
+        k = k + 1;
+    }
+    if (kind == 0) { return str_to_int(s); }
+    if (kind == 1 && k <= 64) {
+        var j = _json_ws(&b, k, 0);
+        if (j < k && load8(&b + j) == '+') { j = j + 1; }
+        var v = _req_num_milli(&b, k, j);
+        if (v != GEN_UNSET && v % 1000 == 0) { return v / 1000; }
+        if (v > 0) { v = v / 1000 + 1; }                # half a second is not 0, which would mean something else
+        else { v = str_to_int(s); }
+        _config_int_said(s);
+        return v;
+    }
+    _config_int_said(s);
+    return str_to_int(s);
+}
+
+fn _config_int_said(s) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "config: this is no whole number: ");
+    str_builder_add(sb, s);
+    return hlog_warn(to_cstr(str_builder_build(sb)));
 }
 
 # Bounds for the TOML string arrays below. The old inline `models` parser
@@ -70,6 +138,7 @@ var MAX_DISABLED_BACKENDS = 32;
 # `we\` and `ird`; a `# comment` inside a multi-line array, and the line breaks between its elements, became
 # elements; literal strings kept their quotes; escapes were never decoded. It reads `[auth] tokens`, model
 # patterns, `tls_pinned_certs` and `[hardware] disabled_backends`.
+# 2.15.5: an element past `max` is left out as before, and the log says so.
 fn _config_str_array(pairs, key, out, max) {
     var pr = bayan_toml_get_pair_by_cstr(pairs, key);
     if (pr == 0) { return 0; }
@@ -85,7 +154,7 @@ fn _config_str_array(pairs, key, out, max) {
     }
     var count = 0;
     var i = 0;
-    while (i < vec_len(els) && count < max) {
+    while (i < vec_len(els)) {
         var e = vec_get(els, i);
         var n = str_len(e);
         var p = str_data(e);
@@ -97,6 +166,15 @@ fn _config_str_array(pairs, key, out, max) {
             str_builder_add_cstr(sb, key);
             str_builder_add_cstr(sb, "` holds a NUL byte; skipped");
             hlog_warn(to_cstr(str_builder_build(sb)));
+        } elif (n > 0 && count >= max) {
+            var msb = str_builder_new();
+            str_builder_add_cstr(msb, "config: `");
+            str_builder_add_cstr(msb, key);
+            str_builder_add_cstr(msb, "` takes ");
+            str_builder_add_int(msb, max);
+            str_builder_add_cstr(msb, " at most; the rest are ignored");
+            hlog_warn(to_cstr(str_builder_build(msb)));
+            return count;
         } elif (n > 0) {
             var c = alloc(n + 1);
             memcpy(c, p, n);
@@ -200,4 +278,257 @@ fn _config_responses(pp, prov) {
     if (str_eq_cstr(v, "false") == 1) { return 0; }
     hlog_warn("config: [[providers]] responses must be true or false (ignored)");
     return 0 - 1;
+}
+
+# A provider block's type (Ollama when it names none, -1 for a name hoosh does not know), and the address of a block of
+# that type: its own, or the type's.
+fn _config_provider_type(pp) {
+    var v = bayan_toml_get_by_cstr(pp, "type");
+    if (v == 0) { return PROV_OLLAMA; }
+    return provider_parse(to_cstr(v));
+}
+fn _config_provider_url(pp, prov) {
+    var v = bayan_toml_get_by_cstr(pp, "base_url");
+    if (v == 0) { return provider_default_url(prov); }
+    return to_cstr(v);
+}
+
+# 1 for a route that [dlp] takes for local by its type, over http, at a host that is neither this machine nor an address
+# of a private network, and says so in the log: hoosh cannot tell where it is. A model served in this process has none.
+fn _config_dlp_far(route) {
+    var prov = route_provider(route);
+    if (route_enabled(route) == 0 || provider_is_local(prov) == 0) { return 0; }
+    if (prov == PROV_TENTIB || prov == PROV_SVARA) { return 0; }
+    if (route_is_remote(route) == 1 || url_host_near(route_base_url(route)) == 1) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "config: [dlp] takes the ");
+    str_builder_add_cstr(sb, provider_name(prov));
+    str_builder_add_cstr(sb, " route for local, and confidential content may go to it, unencrypted: ");
+    str_builder_add_cstr(sb, route_base_url(route));
+    hlog_warn(to_cstr(str_builder_build(sb)));
+    return 1;
+}
+
+# ── A file looked over before any of it is in force (2.15.5) ──
+#
+# load_config stores as it reads, so whatever refuses a file has to be found first. Through 2.15.4 a bad TLS policy was
+# found half way: a refused reload had changed the DLP rules and emptied the cache, and left the routes and a token that
+# the file no longer had.
+
+# The section hoosh puts after the last line of every file. bayan's reader reports no error: an array, or a string in
+# three quotes, that is never closed takes everything after it as its own, [auth] too. Then this section is not the
+# last.
+fn CFG_END() { return "hoosh-end-of-file"; }
+
+# 1 when there is a file at `path` that can be read, 0 when there is none (ENOENT, or ENOTDIR), and -1 when it cannot be
+# opened. AGNOS says -1 for whatever the reason is, which is 0 here.
+fn _config_there(path) {
+    var fd = file_open(path, 0, 0);
+    if (fd >= 0) {
+        file_close(fd);
+        return 1;
+    }
+    if (fd == 0 - 1 || fd == 0 - 2 || fd == 0 - 20) { return 0; }
+    return 0 - 1;
+}
+
+# The sections of the file at `path`, with that one after them; none when the file cannot be read.
+fn _config_read(path) {
+    var text = _toml_slurp(path);
+    if (text == 0) { return vec_new(); }
+    return _config_sections(text);
+}
+# 0, and an error in the log, when a value in `text` has no closing quote.
+fn _config_sections(text) {
+    var bad = _config_open_quote(str_data(text), str_len(text));
+    if (bad != 0) {
+        var esb = str_builder_new();
+        str_builder_add_cstr(esb, "config: line ");
+        str_builder_add_int(esb, bad);
+        str_builder_add_cstr(esb, " has a value with a quote missing");
+        hlog_error(to_cstr(str_builder_build(esb)));
+        return 0;
+    }
+    var sb = str_builder_new();
+    # A byte order mark, as Windows editors write one, hid the first line: an [auth] there was no section.
+    var skip = 0;
+    if (str_len(text) >= 3 && memeq(str_data(text), "\xEF\xBB\xBF", 3) == 1) { skip = 3; }
+    sb_add_raw(sb, str_data(text) + skip, str_len(text) - skip);     # all of it: a zero byte is no end of the file
+    str_builder_add_cstr(sb, "\n[");
+    str_builder_add_cstr(sb, CFG_END());
+    str_builder_add_cstr(sb, "]\n");
+    var sections = toml_parse(str_builder_build(sb));
+    if (sections == 0) { return vec_new(); }
+    return sections;
+}
+
+# What _config_check found, for load_config to put in force.
+enum CfgSeen {
+    CFG_POLICIES  = 0;    # the TLS policy of each [[providers]] block (_config_tls_policy), in the file's order
+    CFG_TOKENS    = 8;    # the tokens of the first [auth] section, or 0 when there is no such section
+    CFG_TOKENS_N  = 16;
+    CFG_SEEN_SIZE = 24;
+}
+
+# An error about `key` of the section `sec`. Returns 0, for a refusal.
+fn _config_refuse(sec, key, why) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "config: `");
+    str_builder_add(sb, key);
+    str_builder_add_cstr(sb, "` in [");
+    str_builder_add(sb, bayan_toml_section_name(sec));
+    str_builder_add_cstr(sb, "] ");
+    str_builder_add_cstr(sb, why);
+    hlog_error(to_cstr(str_builder_build(sb)));
+    return 0;
+}
+
+# Whether everything the file opens is closed. An array is, when its text ends with its `]`; what else ran to the end of
+# the file is the last value there is. (_config_sections has looked for the quotes.)
+fn _config_closed(sections) {
+    var sn = vec_len(sections);
+    var i = 0;
+    while (i < sn) {
+        var sec = vec_get(sections, i);
+        var pairs = toml_section_pairs(sec);
+        var j = 0;
+        while (j < vec_len(pairs)) {
+            var pr = vec_get(pairs, j);
+            if (bayan_toml_pair_is_array(pr) == true) {
+                var v = bayan_toml_pair_value(pr);
+                if (load8(str_data(v) + str_len(v) - 1) != 93) {
+                    return _config_refuse(sec, bayan_toml_pair_key(pr), "is a list with no ] at its end");
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var last = vec_get(sections, sn - 1);
+    if (str_eq_cstr(bayan_toml_section_name(last), CFG_END()) == 1) { return 1; }
+    var lp = toml_section_pairs(last);
+    if (vec_len(lp) == 0) { return 1; }
+    return _config_refuse(last, bayan_toml_pair_key(vec_get(lp, vec_len(lp) - 1)),
+      "is not closed: it takes in the rest of the file");
+}
+
+# The line of p[0..n) where a value has a quote and not the one that closes it, or 0. bayan reads such a text as empty:
+# a base_url was the vendor's own address, a signing_key was none, and in a list the token behind it was another.
+# A value that has no quotes may have an apostrophe in it.
+fn _config_open_quote(p, n) {
+    var line = 1;
+    var i = 0;
+    var at = 0;                     # 0 before the line's `=`, 1 where the value is to begin, 2 in what is behind that
+    var depth = 0;                  # in how many lists and inline tables
+    var closed[8];
+    while (i < n) {
+        var c = load8(p + i);
+        var to = i + 1;
+        if (c == '#') {
+            while (to < n && load8(p + to) != 10) { to = to + 1; }
+        }
+        elif ((c == 34 || c == 39) && (at == 1 || depth > 0)) {
+            to = _toml_string_end(p, i, n, &closed);
+            if (load64(&closed) == 0) { return line; }
+            at = 2;
+        }
+        elif ((c == 34 || c == 39) && at == 0) {        # a key's, which may have a `=` in it
+            to = _toml_string_end(p, i, n, &closed);
+            if (load64(&closed) == 0) { to = i + 1; }
+        }
+        elif ((c == '[' || c == '{') && (at == 1 || depth > 0)) { depth = depth + 1; }
+        elif ((c == ']' || c == '}') && depth > 0) {
+            depth = depth - 1;
+            at = 2;
+        }
+        elif (c == '=' && at == 0) { at = 1; }
+        elif (c == 10 && depth == 0) { at = 0; }
+        elif (c != 32 && c != 9 && c != 10 && at == 1 && depth == 0) { at = 2; }
+        while (i < to) {
+            if (load8(p + i) == 10) { line = line + 1; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# A line in the log for each section whose name means nothing to hoosh (2.15.5). bayan reports no error, and names are
+# matched as they are written: [Auth] for [auth] let every caller in, without a word.
+fn _config_known(name) {
+    var some = "audit auth budgets cache catalog compression context dlp dlp_pattern hardware";
+    var rest = "logging mcp models providers retry semantic_cache server storage telemetry warming";
+    return _config_word(name, some) + _config_word(name, rest);
+}
+
+# 1 when `name` is one of the words of `all`.
+fn _config_word(name, all) {
+    var n = str_len(name);
+    var i = 0;
+    while (load8(all + i) != 0) {
+        var w = i;
+        while (load8(all + i) != 0 && load8(all + i) != 32) { i = i + 1; }
+        if (i - w == n && memeq(all + w, str_data(name), n) == 1) { return 1; }
+        if (load8(all + i) == 32) { i = i + 1; }
+    }
+    return 0;
+}
+
+fn _config_names(sections) {
+    var i = 0;
+    while (i < vec_len(sections)) {
+        var name = bayan_toml_section_name(vec_get(sections, i));
+        i = i + 1;
+        if (str_len(name) == 0 || str_eq_cstr(name, CFG_END()) == 1 || _config_known(name) == 1) { continue; }
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "config: hoosh knows no section [");
+        str_builder_add(sb, name);
+        str_builder_add_cstr(sb, "], and leaves it out");
+        hlog_warn(to_cstr(str_builder_build(sb)));
+    }
+    return 0;
+}
+
+# Whether load_config may take the file: everything it opens is closed, every [[providers]] block's TLS policy stands,
+# and an [auth] section has a token. If not, the log says what is wrong. Changes nothing; `seen` gets what it made, so
+# that no file a block names is looked at twice with room for a change between.
+# `tokens = []` is a plain way to say none, and stands with a warning. A section with no `tokens`, a misspelt one or
+# empty ones was meant to have some, and through 2.15.4 it let every request in without a word.
+fn _config_check(sections, seen) {
+    memset(seen, 0, CFG_SEEN_SIZE);
+    if (sections == 0 || _config_closed(sections) == 0) { return 0; }
+    _config_names(sections);
+    var provs = bayan_toml_get_sections_by_cstr(sections, "providers");
+    var pn = vec_len(provs);
+    var pols = alloc((pn + 1) * 8);
+    var i = 0;
+    while (i < pn) {
+        var pp = toml_section_pairs(vec_get(provs, i));
+        var pol = _config_tls_policy(pp, _config_provider_url(pp, _config_provider_type(pp)));
+        if (pol < 0) { return 0; }
+        store64(pols + i * 8, pol);
+        i = i + 1;
+    }
+    store64(seen + CFG_POLICIES, pols);
+    var auths = bayan_toml_get_sections_by_cstr(sections, "auth");
+    if (vec_len(auths) == 0) { return 1; }
+    var ap = toml_section_pairs(vec_get(auths, 0));
+    var toks = alloc(MAX_AUTH_TOKENS * 8);
+    var tn = _config_str_array(ap, "tokens", toks, MAX_AUTH_TOKENS);
+    if (tn == 0) {
+        var pr = bayan_toml_get_pair_by_cstr(ap, "tokens");
+        var none = 0;
+        if (pr != 0) {
+            if (bayan_toml_pair_is_array(pr) == true) {
+                none = vec_len(bayan_toml_array_parse(bayan_toml_pair_value(pr))) == 0;
+            }
+        }
+        if (none == 0) {
+            hlog_error("config: [auth] gives no token: write tokens = [\"...\"], or tokens = [] to let anyone in");
+            return 0;
+        }
+        hlog_warn("SECURITY: [auth] has tokens = []: every caller is allowed");
+    }
+    store64(seen + CFG_TOKENS, toks);
+    store64(seen + CFG_TOKENS_N, tn);
+    return 1;
 }

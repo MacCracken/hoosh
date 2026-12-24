@@ -6,15 +6,15 @@
 # (+ POST /v1/batch/{id}/cancel). Each item is a normal /v1/chat/completions
 # body, always non-streaming (a batch is one aggregate document).
 #
-# Concurrency model (v2.4.0): each item is enqueued as a JOB_BATCH_ITEM into the
-# unified worker pool (pool.cyr); the pool's workers run them via
-# _chat_produce, which holds _chat_lock around the shared-state phases
-# (cache/budget/audit) and releases it for the network forward — forwards overlap
-# (the throughput win), bookkeeping stays serialized. Sync mode's submitting
-# worker WORK-STEALS the queue while waiting on its per-batch counter, so a sync
-# batch can't stall the pool. Async mode spawns a coordinator thread that
-# enqueues + waits on BS_COMPLETED. No separate pool — items run on the shared
-# workers. See ADR-009 + ADR-011.
+# Concurrency model (v2.4.0): the items run on the unified worker pool
+# (pool.cyr), via _chat_produce, which holds _chat_lock around the shared-state
+# phases (cache/budget/audit) and releases it for the network forward — forwards
+# overlap (the throughput win), bookkeeping stays serialized. Sync mode shares
+# its items out: the submitting worker runs them one after another, and so does
+# every worker that is free, by a ticket in the queue (2.15.5). Async mode spawns
+# a coordinator thread that enqueues each item as a JOB_BATCH_ITEM + waits on
+# BS_COMPLETED. No separate pool — items run on the shared workers. See ADR-009 +
+# ADR-011.
 #
 # Bounds: at most BATCH_MAX_ITEMS items per request, and as many at once as the
 # pool has workers. Ports rust-old/src/inference/batch.rs.
@@ -22,8 +22,8 @@
 # What a batch holds, and the registry of the async ones, is batchstate.cyr's (2.15.2).
 
 # Atomic add — bumps a batch's completion/failure counters from the pool workers
-# (job_process in pool.cyr) and the runner. Each batch's completion counter is
-# its own (BS_COMPLETED), so concurrent batches never share a barrier. See [ADR 011].
+# (job_batch_item_run in pool.cyr). Each batch's completion counter is its own
+# (BS_COMPLETED), so no batch waits on another's. See [ADR 011].
 fn _batch_atomic_add(ptr, delta) {
     var old = load64(ptr);
     while (atomic_cas(ptr, old, old + delta) == 0) { old = load64(ptr); }
@@ -43,8 +43,11 @@ fn _async_batch_run(bs) {
         launched = launched + 1;
     }
     # This coordinator thread just waits — the pool workers
-    # process the enqueued items. Sleep, don't busy-spin.
-    while (load64(bs + BS_COMPLETED) < launched) { sleep_ms(1); }
+    # process the enqueued items. Sleep, don't busy-spin. 2.15.5: a serial backend has no workers and runs this inline
+    # (wq.cyr), so there the items are run here; it waited for them for ever.
+    while (load64(bs + BS_COMPLETED) < launched) {
+        if (wq_serial_turn(&job_process) == 0) { sleep_ms(1); }
+    }
     batch_text_free(bs);
     # The status is the last thing written here: a batch that has ended may be dropped, and its memory used again.
     if (load64(bs + BS_CANCEL) == 1) {
@@ -73,12 +76,12 @@ fn batch_submit(items) {
     return bs;
 }
 
-# GET /v1/batch/{id} — progress snapshot. 2.15.2: read under the registry's lock, since a batch that has ended is
-# dropped by a later submit and its memory used again.
+# GET /v1/batch/{id} — progress snapshot, for whoever posted the batch. 2.15.2: read under the registry's lock,
+# since a batch that has ended is dropped by a later submit and its memory used again.
 fn handle_batch_get(cfd, id) {
     var sb = sb_room_a(req_arena(), 4096);
     mutex_lock(_batch_reg_lock);
-    var bs = batch_find(id);
+    var bs = batch_find_own(id);
     if (bs != 0) { batch_progress_json(sb, bs); }
     mutex_unlock(_batch_reg_lock);
     if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
@@ -86,10 +89,10 @@ fn handle_batch_get(cfd, id) {
 }
 
 # POST /v1/batch/{id}/cancel — request cancellation (in-flight items finish; no
-# further waves launch).
+# further waves launch). As above, only for whoever posted it.
 fn handle_batch_cancel(cfd, id) {
     mutex_lock(_batch_reg_lock);
-    var bs = batch_find(id);
+    var bs = batch_find_own(id);
     if (bs != 0) { store64(bs + BS_CANCEL, 1); }
     mutex_unlock(_batch_reg_lock);
     if (bs == 0) { return http_error(cfd, "404", "Not Found", "no such batch"); }
@@ -98,6 +101,22 @@ fn handle_batch_cancel(cfd, id) {
     str_builder_add_cstr(sb, id);
     str_builder_add_cstr(sb, "\",\"status\":\"cancelling\"}");
     return http_json_sb(cfd, sb);
+}
+
+# Run a sync batch's next item that nobody has begun, on this thread. 0 when all are begun.
+fn _batch_run_next(bs) {
+    var item = batch_claim(bs);
+    if (item == 0) { return 0; }
+    job_begin(item);
+    job_batch_item_run(item);
+    return 1;
+}
+
+# A worker's JOB_BATCH_TICKET: one item, if one is left. One and not all, so that a batch's items and the requests
+# behind it in the queue take turns.
+fn batch_ticket_run(bs) {
+    _batch_run_next(bs);
+    return batch_let_go(bs);
 }
 
 # POST /v1/batch — run a batch of chat requests concurrently.
@@ -128,50 +147,36 @@ fn handle_batch(cfd, body_ptr, body_len) {
         return http_json_sb(cfd, asb);
     }
 
-    # Synchronous mode (default): enqueue each item as a job into the unified
-    # worker pool and return all results. The submitting worker WORK-STEALS from
-    # the queue while waiting, so a sync batch can't stall the pool even with many
-    # concurrent sync batches (each per-batch `completed` counter is local, so
-    # concurrent sync batches don't share a barrier). See [ADR 011].
-    # Admission control (2.6.8). wq_push waits for room on a full ring, and this
-    # loop pushes n items FROM a pool worker before reaching the barrier below.
-    # Worst-case demand is WORKER_COUNT * BATCH_MAX_ITEMS against WQ_MAX with no
-    # reserve, so under sustained mixed load workers ratchet into that wait;
-    # once all of them are there nothing takes a job and the state is terminal
-    # — restart required, /v1/health included. Refusing up front means wq_push
-    # is never entered without room, which is what makes the wait unreachable.
+    # Synchronous mode (default): the items are shared out to the workers that are free (batch_share), and this one runs
+    # them too, one after another, until all are begun; then it waits for those that others are running.
+    #
+    # It cannot stall, though every worker be in a batch. An item is begun only by a thread that runs it there and then,
+    # and an item is a chat: it waits for its provider, which has a deadline, and never for a batch or for the queue. So
+    # what is waited for here is always under way, and what is not under way is run here. Through 2.15.4 this worker ran
+    # whatever was queued while it waited: other clients' chats, which its own client then waited for too, and other
+    # batches, each inside the last, until the stack ran out.
+    #
+    # A queue this full is a gateway with more to do than it can: say so (2.6.8), and do not hold this worker for the
+    # whole of a batch that nobody else has time for. It is not needed for safety: batch_share never waits for room, and
+    # two batches that find the last of it at once both go on.
     if (WQ_MAX - wq_outstanding() < n) {
         hlog_warn("batch: work queue saturated, refusing sync batch");
         return http_error(cfd, "503", "Service Unavailable",
           "work queue saturated, retry shortly");
     }
-    # The batch has copies of the items: these are slices of the thread-local request buffer, and the work-stealing
-    # barrier below re-enters _handle_conn on THIS thread, whose sock_recv overwrites that buffer with the next
-    # client's request. The request arena goes the same way, so nothing from above is read past the barrier.
+    # The batch has copies of the items: these are slices of the thread's request buffer or of its request arena, which
+    # each item run here releases (job_begin). So nothing from above is read past this.
     var bs = batch_new(items);
     if (bs == 0) { return http_error(cfd, "503", "Service Unavailable", "no memory for the batch"); }
-    var k = 0;
-    while (k < n) {
-        wq_push(batch_job(bs, k, cfd));
-        k = k + 1;
-    }
-    # Barrier with work-stealing — process queued jobs until this batch is done.
-    # wq_done() is required: wq_pop counts the job as in-flight, and the
-    # shutdown drain (2.5.8) waits on that count. Stealing without clearing it
-    # would leak the counter upward and make every later drain hit its timeout.
-    while (load64(bs + BS_COMPLETED) < n) {
-        var job = wq_pop();
-        if (job == 0) {
-            sleep_ms(1);
-        } else {
-            job_process(job);
-            wq_done();
-        }
-    }
+    batch_share(bs, cfd);
+    while (_batch_run_next(bs) == 1) { continue; }
+    while (atomic_load_acquire(bs + BS_COMPLETED) < n) { sleep_ms(1); }
 
     var sb = sb_room_a(req_arena(), 1024 * n);
     batch_results_json(sb, bs);
-    http_json_sb(cfd, sb);
-    batch_free(bs);
-    return 0;
+    # Given back before the answer is written, which takes as long as the client does. A ticket still in the queue holds
+    # the block, and finds nothing left to run.
+    batch_empty(bs);
+    batch_let_go(bs);
+    return http_json_sb(cfd, sb);
 }

@@ -10,12 +10,16 @@ Hoosh is a single-binary **Cyrius** project. Build/CI use the toolchain pinned i
 ```
 src/
 ├── main.cyr            CLI (serve/models/health/infer/info/version) + HTTP route dispatch + accept loop
-├── lib/*.cyr           29 modules — see docs/architecture/overview.md for the table
-└── vendor/             committed distlib bundles (bote-core.cyr, majra.cyr)
+├── lib/*.cyr           the gateway's modules — see docs/architecture/overview.md for the table
+├── client/client.cyr   the client library, which becomes dist/hoosh-client.cyr
+└── vendor/             committed distlib bundles (bote-core.cyr, majra.cyr, szal-mcp.cyr)
 tests/
-├── hoosh.tcyr          self-contained test suite (cyrius test)
+├── hoosh.tcyr          the unit suite, over the real src/ modules (cyrius test)
+├── client.tcyr         the client library's suite
 └── hoosh.bcyr          microbenchmark suite (cyrius bench)
-scripts/                bench-history.sh, version-bump.sh, sync-bote.sh
+fuzz/*.fcyr             fuzz targets, which CI builds and runs
+scripts/                wire-smoke.py (a real gateway against stub providers), memory-growth.py, distance.py,
+                        shutdown-smoke.sh, bench-history.sh, version-bump.sh, sync-bote.sh, sync-szal.sh
 docs/                   architecture, decisions (ADRs), development
 ```
 
@@ -41,6 +45,7 @@ $CYR deny src/main.cyr           # no policy violations
 
 # Tests + benchmarks (benchmarks are a mandatory release gate)
 $CYR test tests/hoosh.tcyr
+$CYR build src/main.cyr build/hoosh && python3 scripts/wire-smoke.py build/hoosh   # or only some groups: ... build/hoosh retry reload
 ./scripts/bench-history.sh bench-history.csv benchmarks.md
 ```
 
@@ -72,8 +77,10 @@ Match the surrounding code. Key idioms (full list in CLAUDE.md → Key Principle
 - Vec arena over HashMap when indices are known.
 - **Do not panic in library code** — return error codes / `Result`; fatal exits
   only in `main`.
-- The self-contained `tests/hoosh.tcyr` may only call stdlib + vendored symbols
-  (a call to an undefined `src` fn compiles but SIGILLs at runtime).
+- `tests/hoosh.tcyr` includes the modules it tests from `src/`; it holds no copies of their code. A call to a function
+  that is in no included module compiles, and traps at run time: grep the build for `undefined function`.
+- A new module goes in four include lists: `src/main.cyr`, `tests/hoosh.tcyr`, `tests/hoosh.bcyr` and `fuzz/messages.fcyr`.
+  `handlers.cyr` and `config.cyr` read globals of `main.cyr` and cannot be in the tests: `scripts/wire-smoke.py` tests what they do.
 
 ## Commit Messages
 

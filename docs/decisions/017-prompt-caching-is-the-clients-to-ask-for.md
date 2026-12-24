@@ -38,7 +38,8 @@ since GPT-5.6; the others write for nothing. A read is a tenth of the input rate
    `prompt_tokens_details.cached_tokens` and `cache_write_tokens`. Only when something was cached: an answer without is
    byte for byte what it was.
 5. **Costs use each provider's published cached rate**, and the full rate where none is published. A cost hoosh reports
-   may be too high, and never too low. The rates are thousandths of the input rate, so one pair serves a model's
+   for a chat may be too high, and never too low. (An embedding model without a price of its own is counted at 0 since
+   2.15.5: the chat models' fallback would be a hundred times too much.) The rates are thousandths of the input rate, so one pair serves a model's
    long-context tier too.
 
 ## Consequences

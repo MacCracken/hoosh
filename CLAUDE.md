@@ -7,10 +7,10 @@
 - **Type**: Single-binary Cyrius project (server, port 8088)
 - **License**: GPL-3.0-only
 - **Toolchain**: Cyrius (pinned in `cyrius.cyml`, currently 6.7.24)
-- **Version**: SemVer 2.15.4 stable
+- **Version**: SemVer 2.15.5 stable
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
-- **Standards**: [First-Party Standards](https://github.com/MacCracken/agnosticos/blob/main/docs/development/applications/first-party-standards.md)
+- **Standards**: First-Party Standards — `docs/development/first-party/first-party-standards.md` in the agnosticos checkout (`../agnosticos`); it is not on GitHub
 
 ## Consumers
 
@@ -100,10 +100,11 @@ Root files (required):
 
 docs/ (required):
   architecture/overview.md — module map, data flow, consumers
-  development/roadmap.md — completed, backlog, future, v1.0 criteria
+  development/roadmap.md — forward-looking only: an item that ships leaves it for the CHANGELOG
 
 docs/ (when earned):
-  adr/ — architectural decision records
+  decisions/ — architectural decision records
+  audit/ — what each P(-1) audit found, and what became of it
   guides/ — usage guides, integration patterns
   examples/ — worked examples
   standards/ — external spec conformance

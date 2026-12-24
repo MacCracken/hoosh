@@ -51,7 +51,8 @@ models = ["tentib-hello"]
 6. **tentib's `guard()` exits the process** on a precondition it refuses. Every value hoosh passes is in range by
    construction: tokens are bytes and V is 256, the window never exceeds the model's T, and nothing runs before a
    load succeeds.
-7. **Decoding.** The prompt is every message's content, JSON-decoded, joined by `"\n"`. Decoding is greedy over a
+7. **Decoding.** The prompt is every message's text, JSON-decoded, joined by `"\n"`: its content, or the text parts of a content
+   that is a list (2.15.5; such a message was empty). Decoding is greedy over a
    sliding window of the model's last T positions, to `max_tokens` (128 when unset, never more than 4096) or a 0
    byte. Output bytes become valid UTF-8, each invalid or unfinished sequence turning into U+FFFD, and are
    JSON-escaped. A stream sends each character once it is complete.
@@ -169,5 +170,10 @@ The "Greedy only" consequence above no longer holds. tentib leaves a step's logi
   step of a small model takes, and other replies would wait for them.
 - **Each reply has its own generator,** splitmix64 from eight random bytes of the system's. tyche's has one state for the process, which
   replies on several threads would write at once.
-- **A reply cannot be asked for again by a seed.** OpenAI's `seed` is not carried to any provider; when it is, this generator is
-  where it goes.
+- **A reply cannot be asked for again by a seed.** OpenAI's `seed` is not carried to any provider (2.15.5 says so in the log);
+  when it is, this generator is where it goes.
+
+## Update (2.15.5): a client that leaves
+
+A buffered reply was decoded to its last token after its client had gone. It looks at the client every second now
+([ADR 018](018-a-client-is-watched-while-a-provider-is-silent.md)), as a request to a provider does, and stops.

@@ -1,4 +1,4 @@
-# ratelimit.cyr — per-provider sliding window rate limiter
+# ratelimit.cyr — per-provider rate limiter, a token bucket
 #
 # NOTE: named hoosh_ratelimit_* deliberately. The vendored majra distlib
 # (src/vendor/majra.cyr) exports its own ratelimit_new/ratelimit_check with

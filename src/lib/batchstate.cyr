@@ -6,15 +6,14 @@
 # soon as every item has run, and so is each answer. Through 2.15.1 all of it came from the heap that never frees: 5.3
 # KB for a batch of two short chats, and an async batch dropped from the registry kept its requests and answers.
 #
-# WHO MAY READ A BATCH. A sync batch belongs to the worker that serves it, which gives it back once the answer is
-# written. An async batch is the registry's: it is dropped only when it has ended (BS_STATUS, the runner's last write)
+# WHO MAY READ A BATCH. A sync batch belongs to the worker that serves it and to whoever has a ticket for it, and the
+# last of them to let go gives it back (BS_REFS, 2.15.5): a ticket may lie in the queue long after the batch is
+# answered. An async batch is the registry's: it is dropped only when it has ended (BS_STATUS, the runner's last write)
 # and its submitter is done with it (BS_PIN), and under _batch_reg_lock, which every other reader holds while it reads.
-# A pool worker's last touch of a batch is the count of its item (BS_COMPLETED).
+# A pool worker's last touch of a batch is the count of its item (BS_COMPLETED), or, for a ticket, letting go.
 #
-# Requires: keep.cyr, reqmem.cyr, http_server.cyr (_resp_keep), trace.cyr (trace_inbound), reqparse.cyr (BATCH_*).
-
-# Max items per request.
-var BATCH_MAX_ITEMS = 64;
+# Requires: keep.cyr, reqmem.cyr, http_server.cyr (_resp_keep), trace.cyr (trace_inbound), reqparse.cyr (BATCH_*),
+# auth.cyr (auth_identity), wq.cyr, provider_err.cyr (rand_96).
 
 const BS_ID        = 0;    # cstr, in the block
 const BS_TOTAL     = 8;    # items
@@ -28,9 +27,13 @@ const BS_TRACE     = 64;   # the submitter's inbound traceparent, in the block, 
 const BS_JOBS      = 72;   # a job record (wq.cyr) per item
 const BS_TEXT      = 80;   # the items' text, or 0 once given back
 const BS_PIN       = 88;   # 1 while the submitter still reads it
-const BS_IDBUF     = 96;   # the id's bytes: "batch-" and up to 19 digits
+const BS_IDBUF     = 96;   # the id's bytes: "batch-", 24 hex digits and a NUL (31)
 const BS_TRACEBUF  = 128;  # the traceparent's (TRACE_LEN + 1 = 56)
-const BS_SIZE      = 184;
+const BS_IDENT     = 184;  # who posted it (auth_identity), 0 = nobody known (2.15.5)
+const BS_NEXT      = 192;  # atomic: the next item of a sync batch that nobody has begun (2.15.5)
+const BS_REFS      = 200;  # atomic: who may still read a sync batch: its worker, and each ticket (2.15.5)
+const BS_TICKET    = 208;  # the ticket's record (JOB_BATCH_TICKET, 16 bytes), the same for all of them
+const BS_SIZE      = 224;
 
 # The pool the blocks are from, under _batch_mem_lock: the pool's workers store answers while others are given back.
 var _batch_pool = 0;
@@ -39,7 +42,6 @@ var _batch_mem_lock = 0;
 # id → batch, and the ids in the order they came, for dropping the oldest that has ended once more than
 # BATCH_MAX_TRACKED are held. A dropped id is a 404.
 var _batch_registry = 0;
-var _batch_id_counter = 0;
 var _batch_ids = 0;
 var BATCH_MAX_TRACKED = 64;
 var _batch_reg_lock = 0;
@@ -83,6 +85,8 @@ fn batch_new(items) {
     store64(bs + BS_REQS, reqs);
     store64(bs + BS_JOBS, reqs + total * 16);
     store64(bs + BS_TEXT, text);
+    store64(bs + BS_IDENT, auth_identity());
+    store64(bs + BS_REFS, 1);
     # 2.10.3: each item is a span of its own under the caller's. A copy: this thread's context moves on.
     var tin = trace_inbound();
     if (tin != 0) {
@@ -107,7 +111,47 @@ fn batch_new(items) {
 fn batch_job(bs, i, client) {
     var req = load64(bs + BS_REQS) + i * 16;
     return job_batch_item_at(load64(bs + BS_JOBS) + i * JOB_BATCH_SIZE, load64(req), load64(req + 8),
-      load64(bs + BS_RESULTS) + i * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE), client);
+      load64(bs + BS_RESULTS) + i * 8, bs + BS_COMPLETED, bs + BS_FAILED, load64(bs + BS_TRACE), client,
+      load64(bs + BS_IDENT));
+}
+
+# Share a sync batch's items out for the client at `client`: a ticket in the queue for each but one, which is left for
+# the caller. Whoever has a ticket, and the caller, takes the next item that nobody has begun (batch_claim), so an item
+# is not bound to a ticket: when the queue has no room for more, or no other thread takes jobs (a serial backend), there
+# are fewer tickets, and the caller runs what they do not. Never waits. Returns how many tickets there are.
+fn batch_share(bs, client) {
+    var n = load64(bs + BS_TOTAL);
+    var i = 0;
+    while (i < n) {
+        batch_job(bs, i, client);
+        i = i + 1;
+    }
+    if (THREADS_CONCURRENT == 0) { return 0; }
+    store64(bs + BS_TICKET, JOB_BATCH_TICKET);
+    store64(bs + BS_TICKET + 8, bs);
+    i = 1;
+    while (i < n) {
+        atomic_fetch_add(bs + BS_REFS, 1);          # first: a worker may have let go of it before the push returns
+        if (wq_try_push(bs + BS_TICKET) == 0) {
+            atomic_fetch_add(bs + BS_REFS, 0 - 1);  # never the last: the caller's is held
+            return i - 1;
+        }
+        i = i + 1;
+    }
+    return n - 1;
+}
+
+# The next item of a sync batch that nobody has begun, as its job, and now the caller's to run; or 0 when all are begun.
+fn batch_claim(bs) {
+    var i = atomic_fetch_add(bs + BS_NEXT, 1);
+    if (i >= load64(bs + BS_TOTAL)) { return 0; }
+    return load64(bs + BS_JOBS) + i * JOB_BATCH_SIZE;
+}
+
+# Done with a sync batch. The last to say so gives its memory back; the caller reads nothing of it after.
+fn batch_let_go(bs) {
+    if (atomic_fetch_add(bs + BS_REFS, 0 - 1) == 1) { batch_free(bs); }
+    return 0;
 }
 
 # An item's answer in memory of the batch's own, for its slot: the worker's request arena goes with its next job.
@@ -127,30 +171,48 @@ fn batch_text_free(bs) {
     return 0;
 }
 
-# Give a batch back, its answers with it. Nothing may read it after.
-fn batch_free(bs) {
+# Every item has run and the answers have been read: they and the requests are given back. What is left is the block,
+# which a ticket still in the queue may read.
+fn batch_empty(bs) {
     var total = load64(bs + BS_TOTAL);
     var results = load64(bs + BS_RESULTS);
     mutex_lock(_batch_mem_lock);
     var i = 0;
     while (i < total) {
         keep_free(_batch_pool, load64(results + i * 8));
+        store64(results + i * 8, 0);
         i = i + 1;
     }
     keep_free(_batch_pool, load64(bs + BS_TEXT));
+    store64(bs + BS_TEXT, 0);
+    mutex_unlock(_batch_mem_lock);
+    return 0;
+}
+
+# Give a batch back, its answers with it. Nothing may read it after.
+fn batch_free(bs) {
+    batch_empty(bs);
+    mutex_lock(_batch_mem_lock);
     keep_free(_batch_pool, bs);
     mutex_unlock(_batch_mem_lock);
     return 0;
 }
 
-# The next id ("batch-<n>") into the batch's block. Under _batch_reg_lock: two workers must not take the same number.
+# A new id into the batch's block: "batch-" and 96 random bits in hex. 2.15.5: it was a count, so whoever had one id
+# could tell the next.
 fn _batch_id_give(bs) {
-    _batch_id_counter = _batch_id_counter + 1;
-    var hdr[SB_HDR];
-    var sb = sb_on(&hdr, bs + BS_IDBUF, BS_TRACEBUF - BS_IDBUF);
-    str_builder_add_cstr(sb, "batch-");
-    str_builder_add_int(sb, _batch_id_counter);
-    sb_cstr(sb);
+    var r[16];
+    rand_96(&r);
+    var id = bs + BS_IDBUF;
+    memcpy(id, "batch-", 6);
+    var i = 0;
+    while (i < 12) {
+        var b = load8(&r + i) & 255;
+        store8(id + 6 + i * 2, _chat_hex(b >> 4));
+        store8(id + 7 + i * 2, _chat_hex(b & 15));
+        i = i + 1;
+    }
+    store8(id + 30, 0);
     return 0;
 }
 
@@ -176,20 +238,61 @@ fn batch_unpin(bs) {
 # The batch of an id, or 0. Under _batch_reg_lock, held for as long as the batch is read.
 fn batch_find(id) { return map_get(_batch_registry, id); }
 
-# Drop the oldest batches that have ended while more than BATCH_MAX_TRACKED are held. One that is queued or running
-# stays. Under _batch_reg_lock.
+# The same, if it is the caller's own (2.15.5). Another's is a 404 like an id that nobody has: through 2.15.4 any token
+# could read or cancel any batch.
+fn batch_find_own(id) {
+    var bs = batch_find(id);
+    if (bs == 0) { return 0; }
+    if (load64(bs + BS_IDENT) != auth_identity()) { return 0; }
+    return bs;
+}
+
+# Whether a batch has ended and nobody is about to answer with its id: one that is queued or running stays.
+fn _batch_over(bs) {
+    if (load64(bs + BS_PIN) != 0) { return 0; }
+    var st = load64(bs + BS_STATUS);
+    return st == BATCH_COMPLETED || st == BATCH_CANCELLED || st == BATCH_FAILED;
+}
+
+# Drop batches that have ended while more than BATCH_MAX_TRACKED are held. Under _batch_reg_lock. 2.15.5: the oldest of
+# whoever has more than half of them, while there is one who has, so that one token's sixty-four do not push out what
+# another has not read; then the oldest of all, as ever.
 fn _batch_drop_ended() {
-    var i = 0;
-    while (i < vec_len(_batch_ids) && vec_len(_batch_ids) > BATCH_MAX_TRACKED) {
-        var bs = map_get(_batch_registry, vec_get(_batch_ids, i));
-        var st = load64(bs + BS_STATUS);
-        if (load64(bs + BS_PIN) == 0 && (st == BATCH_COMPLETED || st == BATCH_CANCELLED || st == BATCH_FAILED)) {
-            map_delete(_batch_registry, load64(bs + BS_ID));
-            vec_remove(_batch_ids, i);
-            batch_free(bs);              # its id is in the block, so after the two that hold it
-        } else {
+    if (vec_len(_batch_ids) <= BATCH_MAX_TRACKED) { return 0; }
+    # The first time round is a vote, in which each of one poster's is set against one of another's: who has more than
+    # half is left. The second counts by how many of `who`'s those of all others are outnumbered.
+    var who = 0;
+    var more = 0;
+    var counting = 0;
+    while (counting < 2) {
+        more = 0;
+        var i = 0;
+        while (i < vec_len(_batch_ids)) {
+            var bs = map_get(_batch_registry, vec_get(_batch_ids, i));
             i = i + 1;
+            if (_batch_over(bs) == 0) { continue; }
+            if (more == 0 && counting == 0) { who = load64(bs + BS_IDENT); }
+            if (load64(bs + BS_IDENT) == who) { more = more + 1; } else { more = more - 1; }
         }
+        counting = counting + 1;
+    }
+    _batch_drop_of(who, more);
+    return _batch_drop_of(0 - 1, vec_len(_batch_ids));
+}
+
+# The oldest that have ended, of those that `ident` posted (-1: of all), `most` at the most.
+fn _batch_drop_of(ident, most) {
+    var i = 0;
+    while (most > 0 && i < vec_len(_batch_ids) && vec_len(_batch_ids) > BATCH_MAX_TRACKED) {
+        var bs = map_get(_batch_registry, vec_get(_batch_ids, i));
+        if (_batch_over(bs) == 0 || (ident != 0 - 1 && load64(bs + BS_IDENT) != ident)) {
+            i = i + 1;
+            continue;
+        }
+        map_delete(_batch_registry, load64(bs + BS_ID));
+        vec_remove(_batch_ids, i);
+        batch_free(bs);              # its id is in the block, so after the two that hold it
+        most = most - 1;
     }
     return 0;
 }

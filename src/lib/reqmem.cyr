@@ -13,8 +13,9 @@
 # - Anything not converted stays on the global heap: a missed conversion leaks, as before, and cannot corrupt.
 #
 # THE BOUNDARY. A pointer into the request arena must never be stored where it outlives the job. A keeper copies
-# what it keeps into process memory (mem_keep): the response cache its key and value (cache_insert), a batch item
-# its answer (_chat_produce), since the barrier and GET /v1/batch/{id} read it after this thread's next job.
+# what it keeps into process memory (mem_keep): the response cache its key and value (cache_insert_kept), a batch
+# item its answer (batch_answer_keep), which the batch's worker and GET /v1/batch/{id} read after this thread's next
+# job.
 # ADR 013 lists the keepers. In the tests a reset poisons what it releases (REQ_ARENA_POISON), so a pointer that
 # crossed reads 0xA5 bytes and fails an assertion, instead of passing on stale bytes.
 #

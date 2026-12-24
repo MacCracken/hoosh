@@ -226,6 +226,25 @@ releases:
 escapes decoded, was on the heap: every request scanned kept as many bytes as its body had. It is in the request arena, and the sweep runs
 with `[dlp]` and `[compression]` on.
 
+## Done in 2.15.5: what no sweep had asked for
+
+The closeout audit read for what is kept, and found it in requests that the sweep did not send. Each keeps nothing now:
+
+| | kept through 2.15.4 |
+|---|---:|
+| a CORS preflight (`OPTIONS`), which needs no token | 720 bytes |
+| a request refused for an unknown model or pool | the name, up to the size of the request |
+| a request to an `https` provider | 96 bytes |
+| a token budget written to disk | 352 bytes |
+| a refresh of the catalog, for 300 models | 400 KB, also when nothing had changed |
+
+- **A refusal quotes a name from the request arena,** cut at 255 bytes.
+- **A refresh parses into scratch memory** and compares the parsed lists. Only a list that changed is copied and builds a new catalog
+  ([ADR 012](012-live-model-catalog.md)).
+- **A synchronous batch** gives its requests and answers back when its answer has been built, and its block with its last ticket
+  ([ADR 009](009-concurrent-batch-inference.md)).
+- A reload still keeps what it reads, about 80 KB.
+
 ## Decision
 
 Treat the two kinds separately.
@@ -295,5 +314,6 @@ made. It stays an option for later, behind an audit of every lazy initialization
 ## References
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
-  recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.15.5 (the closeout
+  audit), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
 - ADR 011 (the worker pool and its jobs).

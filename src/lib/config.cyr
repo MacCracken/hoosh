@@ -1,7 +1,8 @@
 # config.cyr — TOML configuration loader for hoosh.cyml
 # Requires: types.cyr, route.cyr, router.cyr, budget.cyr, cache.cyr, metrics.cyr, cfgparse.cyr (its
 #           self-contained helpers since 2.9.18)
-# Reads: [[server]], [[providers]], [[cache]], [[budgets]], [[auth]]
+# Reads every section hoosh.cyml describes: load_config, in the order it takes them, and config_reload, which a running
+# gateway takes them again with.
 
 var _route_strategy = 0;   # STRAT_PRIORITY
 
@@ -47,9 +48,9 @@ fn _config_model(mp) {
         hlog_warn("config: a [[models]] block sets only one of input_per_mtok / output_per_mtok: unpriced");
     }
     var cx = bayan_toml_get_by_cstr(mp, "context");
-    if (cx != 0) { store64(e + CAT_E_CTX, str_to_int(cx)); }
+    if (cx != 0) { store64(e + CAT_E_CTX, _config_int(cx)); }
     var mo = bayan_toml_get_by_cstr(mp, "max_output");
-    if (mo != 0) { store64(e + CAT_E_MAXOUT, str_to_int(mo)); }
+    if (mo != 0) { store64(e + CAT_E_MAXOUT, _config_int(mo)); }
     var vi = bayan_toml_get_by_cstr(mp, "vision");
     if (vi != 0) {
         if (str_eq_cstr(vi, "true") == 1) { store64(e + CAT_E_VISION, 1); }
@@ -98,9 +99,18 @@ fn _config_models(msecs) {
     return 0;
 }
 
+# Put the file at `path` in force. Returns 1, or 0 when it cannot be read or is refused, and the log says why: then
+# nothing of it is in force (2.15.5, cfgparse.cyr _config_check). Everything below only stores: what could refuse a file
+# belongs in _config_check. On a reload, under _chat_lock (config_reload).
 fn load_config(path) {
-    var sections = toml_parse_file(path);
-    if (vec_len(sections) == 0) { return 0; }
+    var sections = _config_read(path);
+    if (sections == 0) { return 0; }
+    if (vec_len(sections) == 0) {
+        hlog_error("config: the file cannot be read");
+        return 0;
+    }
+    var seen[CFG_SEEN_SIZE];
+    if (_config_check(sections, &seen) == 0) { return 0; }
 
     # Parse [[server]] section
     var srv_secs = bayan_toml_get_sections_by_cstr(sections, "server");
@@ -109,7 +119,7 @@ fn load_config(path) {
         # bind and port apply at startup only: a reload cannot move the listener. 2.9.13: a reload used to rewrite
         # them anyway, which aimed SIGTERM's wake-up connection at the wrong port (see main.cyr _listen_fd).
         var port_str = bayan_toml_get_by_cstr(srv, "port");
-        if (port_str != 0 && _listen_fd < 0) { _http_port = str_to_int(port_str); }
+        if (port_str != 0 && _listen_fd < 0) { _http_port = _config_int(port_str); }
         var strat_str = bayan_toml_get_by_cstr(srv, "strategy");
         if (strat_str != 0) { _route_strategy = strategy_from_str(to_cstr(strat_str)); }
         # Listen address. Was parsed by NO ONE before 2.5.1 — hoosh.cyml shipped
@@ -121,11 +131,11 @@ fn load_config(path) {
         # 2.5.5: background health-probe cadence. 0 disables probing, which
         # leaves every route optimistically healthy (pre-2.5.5 behavior).
         var hci_str = bayan_toml_get_by_cstr(srv, "health_check_interval_secs");
-        if (hci_str != 0) { health_configure(str_to_int(hci_str)); }
+        if (hci_str != 0) { health_configure(_config_int(hci_str)); }
         # 2.13.2: the largest request body, in bytes (http_server.cyr). A reload changes it.
         var mbb_str = bayan_toml_get_by_cstr(srv, "max_body_bytes");
         if (mbb_str != 0) {
-            var mbb = str_to_int(mbb_str);
+            var mbb = _config_int(mbb_str);
             if (request_body_limit_set(mbb) != mbb) {
                 hlog_warn("config: [server] max_body_bytes is held to between 65536 and 67108864");
             }
@@ -134,7 +144,7 @@ fn load_config(path) {
         # another number says that it changes nothing.
         var wk_str = bayan_toml_get_by_cstr(srv, "workers");
         if (wk_str != 0) {
-            var wk = str_to_int(wk_str);
+            var wk = _config_int(wk_str);
             if (_listen_fd < 0) {
                 WORKER_COUNT = workers_held(wk);
                 if (WORKER_COUNT != wk) { hlog_warn("config: [server] workers is held to between 1 and 64"); }
@@ -252,7 +262,7 @@ fn load_config(path) {
         if (smodel_str != 0) { smodel = to_cstr(smodel_str); }
         var smax = 0;
         var smax_str = bayan_toml_get_by_cstr(sp, "max_search");
-        if (smax_str != 0) { smax = str_to_int(smax_str); }
+        if (smax_str != 0) { smax = _config_int(smax_str); }
         semantic_configure(sen, sthr, smodel, smax);
     }
 
@@ -289,7 +299,7 @@ fn load_config(path) {
         var enabled_str = bayan_toml_get_by_cstr(cache_p, "enabled");
         var max_e = 10000;
         var enabled = 1;
-        if (max_str != 0) { max_e = str_to_int(max_str); }
+        if (max_str != 0) { max_e = _config_int(max_str); }
         if (enabled_str != 0) {
             if (str_eq_cstr(enabled_str, "false") == 1) { enabled = 0; }
         }
@@ -298,8 +308,9 @@ fn load_config(path) {
         # expired. 0 (or a negative) disables expiry explicitly.
         var ttl_secs = 300;
         var ttl_str = bayan_toml_get_by_cstr(cache_p, "ttl_secs");
-        if (ttl_str != 0) { ttl_secs = str_to_int(ttl_str); }
-        # 2.15.1: a reload empties the cache it has; through 2.15.0 it made another and left the old one's memory.
+        if (ttl_str != 0) { ttl_secs = _config_int(ttl_str); }
+        # 2.15.1: a reload whose file has this section empties the cache there is; through 2.15.0 it made another and
+        # left the old one's memory.
         if (_cache == 0) { _cache = cache_new(max_e, enabled, ttl_secs); }
         else { cache_reconfigure(_cache, max_e, enabled, ttl_secs); }
     }
@@ -308,21 +319,25 @@ fn load_config(path) {
     var prov_secs = bayan_toml_get_sections_by_cstr(sections, "providers");
     var route_count = vec_len(prov_secs);
     var tentib_loaded = 0;      # 2.11.0: tentib holds one model per process: the first route whose model loads serves
+    var old_rpm = 0;            # 2.15.5: whether a block has rate_limit_rpm
     if (route_count > 0) {
         var routes = alloc(route_count * 8);
         var ri = 0;
         while (ri < route_count) {
             var pp = toml_section_pairs(vec_get(prov_secs, ri));
-            var ptype_str = bayan_toml_get_by_cstr(pp, "type");
-            var purl_str = bayan_toml_get_by_cstr(pp, "base_url");
             var ppri_str = bayan_toml_get_by_cstr(pp, "priority");
 
-            var ptype = PROV_OLLAMA;
-            if (ptype_str != 0) { ptype = provider_parse(to_cstr(ptype_str)); }
-            var purl = provider_default_url(ptype);
-            if (purl_str != 0) { purl = to_cstr(purl_str); }
+            var ptype = _config_provider_type(pp);
+            if (ptype < 0) {                # 2.15.5: it was, and is, a route all the same; now the log says so
+                var usb = str_builder_new();
+                str_builder_add_cstr(usb, "config: no provider type is named \"");
+                str_builder_add(usb, bayan_toml_get_by_cstr(pp, "type"));
+                str_builder_add_cstr(usb, "\": its route is an OpenAI-compatible one, called unknown");
+                hlog_warn(to_cstr(str_builder_build(usb)));
+            }
+            var purl = _config_provider_url(pp, ptype);
             var ppri = 1;
-            if (ppri_str != 0) { ppri = str_to_int(ppri_str); }
+            if (ppri_str != 0) { ppri = _config_int(ppri_str); }
 
             var route = route_new(ptype, ppri, purl);
 
@@ -338,27 +353,33 @@ fn load_config(path) {
             # secret stays out of hoosh.cyml.
             var apikey_str = bayan_toml_get_by_cstr(pp, "api_key");
             if (apikey_str != 0) {
-                var apikey = _config_expand_env(to_cstr(apikey_str));
+                var apikey = _config_api_key(to_cstr(apikey_str));
                 if (apikey != 0) {
                     store64(route + ROUTE_API_KEY, apikey);
+                    if (_key_writes(apikey) == 0) {        # 2.15.5: the provider's 401 was all that was seen of it
+                        var ksb = str_builder_new();
+                        str_builder_add_cstr(ksb, "config: an api_key is empty, or has a control byte in it, and");
+                        str_builder_add_cstr(ksb, " is not sent: ");
+                        str_builder_add_cstr(ksb, purl);
+                        hlog_warn(to_cstr(str_builder_build(ksb)));
+                    }
                 }
             }
 
             # Parse rate limit (RPM): cfgparse.cyr's _config_rate_limit_str (2.9.18).
             var rpm_str = _config_rate_limit_str(pp);
+            if (bayan_toml_get_by_cstr(pp, "rate_limit_rpm") != 0) { old_rpm = 1; }
             if (rpm_str != 0) {
-                route_set_rate_limit(route, str_to_int(rpm_str));
+                route_set_rate_limit(route, _config_int(rpm_str));
             }
 
-            var tpol = _config_tls_policy(pp, purl);
-            if (tpol < 0) { return 0; }
-            store64(route + ROUTE_TLS_POLICY, tpol);
+            store64(route + ROUTE_TLS_POLICY, load64(load64(&seen + CFG_POLICIES) + ri * 8));
 
             # Per-provider output cap (2.5.2) — a request asking for more
             # max_tokens than this is clamped down to it, with a warn log.
             var mtl_str = bayan_toml_get_by_cstr(pp, "max_tokens_limit");
             if (mtl_str != 0) {
-                route_set_max_tokens_limit(route, str_to_int(mtl_str));
+                route_set_max_tokens_limit(route, _config_int(mtl_str));
             }
 
             # 2.8.0: catalog = "live" (ask the provider for its models) | "static" (offer the compiled table's).
@@ -460,11 +481,17 @@ fn load_config(path) {
                 }
             }
 
+            if (dlp_is_enabled() == 1) { _config_dlp_far(route); }      # 2.15.5
+
+            router_limit_kept(_router, route, routes, ri);
             store64(routes + ri * 8, route);
             ri = ri + 1;
         }
         _router = router_new(routes, route_count, _route_strategy);
         _met_providers = route_count;
+    }
+    if (old_rpm == 1) {
+        hlog_warn("config: [[providers]] rate_limit_rpm is rust-old's name and goes in 3.0.0; write rate_limit");
     }
 
     # Parse [catalog] (2.8.0) — how often the live model catalog asks the providers again. 0 = only at startup,
@@ -473,7 +500,7 @@ fn load_config(path) {
     if (vec_len(cats_secs) > 0) {
         var catp = toml_section_pairs(vec_get(cats_secs, 0));
         var crs_str = bayan_toml_get_by_cstr(catp, "refresh_secs");
-        if (crs_str != 0) { catalog_configure(str_to_int(crs_str)); }
+        if (crs_str != 0) { catalog_configure(_config_int(crs_str)); }
     }
 
     # Parse [[models]] (2.8.0) — the operator's own word on a model: its price, context window and tier, and
@@ -489,7 +516,7 @@ fn load_config(path) {
         var bcap_str = bayan_toml_get_by_cstr(bp, "capacity");
         if (bname != 0) {
             if (bcap_str != 0) {
-                budget_add_pool(_budget, pool_new(to_cstr(bname), str_to_int(bcap_str)));
+                budget_set_pool(_budget, to_cstr(bname), _config_int(bcap_str));
             }
         }
         bi = bi + 1;
@@ -505,9 +532,13 @@ fn load_config(path) {
         var mr = 3;
         var bd = 500;
         var md = 30000;
-        if (mr_str != 0) { mr = str_to_int(mr_str); }
-        if (bd_str != 0) { bd = str_to_int(bd_str); }
-        if (md_str != 0) { md = str_to_int(md_str); }
+        if (mr_str != 0) { mr = _config_int(mr_str); }
+        if (mr < 0) {           # 2.15.5: not even a first try was made, so every request was a 502
+            hlog_warn("config: [retry] max_retries is below 0, and is taken as 0");
+            mr = 0;
+        }
+        if (bd_str != 0) { bd = _config_int(bd_str); }
+        if (md_str != 0) { md = _config_int(md_str); }
         # 2.5.7: jitter_factor, written as a fraction ("0.5") and carried x100.
         var jf = 50;
         var jf_str = bayan_toml_get_by_cstr(rp, "jitter_factor");
@@ -540,13 +571,13 @@ fn load_config(path) {
         var hp = toml_section_pairs(vec_get(hw_secs, 0));
         var vr = 0 - 1;
         var vr_str = bayan_toml_get_by_cstr(hp, "vram_reserve_bytes");
-        if (vr_str != 0) { vr = str_to_int(vr_str); }
+        if (vr_str != 0) { vr = _config_int(vr_str); }
         var ri = 0 - 1;
         var ri_str = bayan_toml_get_by_cstr(hp, "refresh_interval_secs");
-        if (ri_str != 0) { ri = str_to_int(ri_str); }
+        if (ri_str != 0) { ri = _config_int(ri_str); }
         var ct = 0 - 1;
         var ct_str = bayan_toml_get_by_cstr(hp, "cache_ttl_secs");
-        if (ct_str != 0) { ct = str_to_int(ct_str); }
+        if (ct_str != 0) { ct = _config_int(ct_str); }
         hardware_configure(vr, ri, ct);
         var db_str = bayan_toml_get_by_cstr(hp, "disabled_backends");
         if (db_str != 0) {
@@ -574,7 +605,7 @@ fn load_config(path) {
         }
         var ckeep = 10;
         var ckeep_str = bayan_toml_get_by_cstr(cp, "keep_last_messages");
-        if (ckeep_str != 0) { ckeep = str_to_int(ckeep_str); }
+        if (ckeep_str != 0) { ckeep = _config_int(ckeep_str); }
         context_configure(cen, cthr, ckeep);
     }
 
@@ -591,10 +622,13 @@ fn load_config(path) {
         }
         var amax = 10000;
         var amax_str = bayan_toml_get_by_cstr(ap, "max_entries");
-        if (amax_str != 0) { amax = str_to_int(amax_str); }
+        if (amax_str != 0) { amax = _config_int(amax_str); }
         var akey = 0;
         var akey_str = bayan_toml_get_by_cstr(ap, "signing_key");
         if (akey_str != 0) { akey = _config_expand_env(to_cstr(akey_str)); }
+        if (akey != 0) {
+            if (load8(akey) == 0) { akey = 0; }        # 2.15.5: an empty key signs nothing: anybody has it
+        }
         audit_configure(aen, akey, amax);
     }
 
@@ -617,8 +651,9 @@ fn load_config(path) {
             # 2.15.3: the list is made whole and then put in force by one store. Through 2.15.2 the empty one was, and
             # was filled while requests were being checked against it: for that moment of every reload a request with
             # no token was let in.
-            var toks = alloc(MAX_AUTH_TOKENS * 8);
-            var tcount = _config_str_array(auth_p, "tokens", toks, MAX_AUTH_TOKENS);
+            # 2.15.5: _config_check read them, and has refused a section that gives none.
+            var toks = load64(&seen + CFG_TOKENS);
+            var tcount = load64(&seen + CFG_TOKENS_N);
             atomic_store(&_auth_tokens, auth_tokens_new(toks, tcount));
         }
     }
@@ -636,6 +671,40 @@ fn load_config(path) {
     var mmask = mcp_configure(mgroups, mcount, vec_len(_auth_tokens) > 0);
     if (mmask != 0) { _config_log_mcp(mmask); }
 
+    return 1;
+}
+
+# Read the config again: POST /v1/admin/reload and SIGHUP (main.cyr). Returns 1 when it is in force, or 0 when the file
+# was refused and what ran before runs on, whole.
+# _chat_lock serializes the reload with budget/routing readers that also hold it (chat prep/assemble, token handlers).
+# _router is rebuilt as a fresh pointer (atomic swap; lock-free forwarders read old-or-new, both valid — the bump
+# allocator never frees). See [ADR 011].
+# 2.15.5: one function for both. Through 2.15.4 the endpoint answered "reloaded" whatever load_config said, and SIGHUP
+# did not ask the providers for their models.
+fn config_reload() {
+    mutex_lock(_chat_lock);
+    var ok = load_config(_config_path);
+    if (ok == 1) { otlp_init(); }       # 2.15.0: a reload can bring an otlp_endpoint
+    mutex_unlock(_chat_lock);
+    var sb = str_builder_new();
+    if (ok == 0) {
+        str_builder_add_cstr(sb, "config reload failed, keeping the running config: ");
+        str_builder_add_cstr(sb, _config_path);
+        hlog_error(to_cstr(str_builder_build(sb)));
+        return 0;
+    }
+    # 2.9.2: load_config re-applied [hardware] data_dir and dropped ai-hwaccel's cached pricing rows, so a replaced
+    # cloud_pricing.json is read on the next /v1/hardware/cost. Re-check that both data files are still there.
+    hw_check_data_files();
+    # 2.8.0: a reload can add a route or change a key, so the catalog is asked again (enqueued: the reload answers now,
+    # and the old snapshot keeps serving until the new one is published). The fence is catalog_refresh_end's other half:
+    # a refresh under way sees the new router when it ends, or this sees that it has ended. A SIGHUP can come before
+    # there is a queue; the catalog then starts with the new router.
+    atomic_fence();
+    if (_wq != 0) { catalog_kick(); }
+    str_builder_add_cstr(sb, "config reloaded from ");
+    str_builder_add_cstr(sb, _config_path);
+    hlog_info(to_cstr(str_builder_build(sb)));
     return 1;
 }
 

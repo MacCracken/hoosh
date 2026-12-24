@@ -28,6 +28,8 @@
 # and router_select behaves exactly as it did pre-2.5.5).
 var _health_interval_s = 30;
 var _health_started = 0;
+var _health_swept = 0;          # 1 once every route was asked for the first time
+var HEALTH_FIRST_MS = 2000;     # how long the start waits for that
 
 # Guards the multi-field health-record writes below. Readers of the single
 # `healthy` flag go unlocked — see route_healthy().
@@ -61,6 +63,7 @@ fn health_probe(route) {
         var _sr_t, _sr_v = tcp_socket();
         if (is_ok(_sr_t) == 0) { return 0; }
         var fd = _sr_v;
+        sys_fcntl(fd, F_SETFD, FD_CLOEXEC);     # 2.15.5: as in _http_req (http_client.cyr)
         var ok = 0;
         var hbuf[256];                     # 2.11.2: the host on the stack (ADR 013), not a heap copy per probe
         if (net_connect_nb(fd, host_addr(url_host_in(base, &hbuf, 256)), url_port(base),
@@ -72,8 +75,9 @@ fn health_probe(route) {
     }
     # Local: a real GET. 2xx-3xx counts as serving; anything else (or no
     # response at all) is a failure.
-    var resp = http_req_route(route, "GET", _health_probe_path(route), 0, 0);
-    if (resp == 0) { return 0; }
+    # 2.15.5: a list of models longer than is read here is an answer too.
+    var resp = http_probe_route(route, _health_probe_path(route));
+    if (resp == 0) { return http_lost() == HTTP_LOST_LONG; }
     var st = http_status(resp);
     if (st >= 200 && st < 400) { return 1; }
     return 0;
@@ -132,32 +136,50 @@ fn health_sweep() {
     return 0;
 }
 
+# How long the prober sleeps, in ms: its interval, or a second when it is 0 or less. 2.15.5: a reload to 0, which turns
+# the probing off, had it sleep for no time at all, and it took a whole core until the gateway was started again.
+fn _health_sleep_ms() {
+    if (_health_interval_s <= 0) { return 1000; }
+    return _health_interval_s * 1000;
+}
+
 # Background prober. The remote probe is a bare connect rather than a TLS
 # request — see the header.
 fn _health_thread(arg) {
+    if (_health_interval_s > 0) { health_sweep(); }
+    atomic_store(&_health_swept, 1);
     while (1 == 1) {
-        sleep_ms(_health_interval_s * 1000);
+        sleep_ms(_health_sleep_ms());
         # Re-read the interval each pass so a reload can change it, and re-read
         # _router so a reload's fresh route set is probed (the swap is atomic
         # and the bump allocator never frees, so an old pointer stays valid).
         if (_health_interval_s > 0) { health_sweep(); }
+        remote_pool_rest();         # 2.15.5: provider.cyr
     }
     return 0;
 }
 
+# 2.15.5: the thread runs with probing off too, for a reload may turn it on, and the connections that wait for the next
+# request are closed by it. And it asks for the first time as well: a server that takes a connection and says nothing
+# kept the gateway from serving at all, for up to 300 s.
 fn health_start() {
     if (_health_started == 1) { return 0; }
     if (_health_lock == 0) { _health_lock = mutex_new(); }
-    if (_health_interval_s <= 0) {
-        hlog_info("health: background probing disabled (health_check_interval_secs = 0)");
-        return 0;
-    }
     _health_started = 1;
     # Probe once up front so the first requests route on measured state rather
     # than the optimistic default.
-    health_sweep();
-    # wq.cyr: on a serial backend, the sweep above is the only one.
-    if (THREADS_CONCURRENT != 0) { thread_create(&_health_thread, 0); }
+    if (_health_interval_s <= 0) { hlog_info("health: background probing disabled (health_check_interval_secs = 0)"); }
+    # wq.cyr: on a serial backend, this sweep is the only one.
+    if (THREADS_CONCURRENT == 0) {
+        if (_health_interval_s > 0) { health_sweep(); }
+        return 0;
+    }
+    if (thread_create(&_health_thread, 0) == 0) {
+        if (_health_interval_s > 0) { health_sweep(); }
+        return 0;
+    }
+    var until = clock_now_ms() + HEALTH_FIRST_MS;
+    while (atomic_load(&_health_swept) == 0 && clock_now_ms() < until) { sleep_ms(1); }
     return 0;
 }
 

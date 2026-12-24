@@ -176,3 +176,16 @@ since Ollama 0.35, has `thinking.values`.
   that sends one effort to every model it uses would lose the ones that do not think. `none` goes to any model.
 - **A client that names no effort is not spoken for.** Ollama lets a model think unasked, and hoosh leaves that to it.
 - **A name without a tag is `:latest`,** in this lookup only: Ollama lists `qwen3:latest` and is asked for `qwen3`.
+
+## Addendum (2.15.5): whose price, how many models, and what a refresh keeps
+
+- **A request costs what its own route asks.** Prices were looked up by model and provider type, so of two servers of one type that list a
+  model at different prices, both were billed at the first one's. The order is now: a `[[models]]` price, the serving route's own list, the
+  table, another route's list, and last the provider's fallback. `/v1/cost/recommend` and the catalog a picker reads still go by provider.
+- **A `[[models]]` block without a price** leaves the table's higher rate for long prompts in force.
+- **A route is asked for 5,000 models at most.** The rest are left out, and the log says so. Merging the lists took time with the square of
+  their length.
+- **A refresh that finds the same lists keeps nothing.** The parsed lists are compared. A hash of the answers would not do: vLLM and llama.cpp
+  put the time, or new ids, into each.
+- **A SIGHUP refreshes too,** and a reload that comes in the middle of a refresh is followed by another. When the queue is full a refresh is
+  put off to the timer's next minute. The timer's thread runs with `refresh_secs = 0` as well, for that and for a reload that turns it on.

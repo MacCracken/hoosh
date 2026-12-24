@@ -70,57 +70,28 @@ fn context_token_limit(ctx_window) {
     return ctx_window * _ctx_threshold_x100 / 100;
 }
 
-# Skip JSON whitespace from `j`, returning the first non-space index.
-fn _cmp_ws(p, len, j) {
-    while (j < len) {
-        var c = load8(p + j);
-        if (c != 32 && c != 9 && c != 10 && c != 13) { return j; }
-        j = j + 1;
-    }
-    return j;
-}
-
-# Match `"role"` <ws> `:` <ws> `"<want>"` starting at `i`.
-#
-# 2.5.7: whitespace-tolerant, and it has to be. The old needle was the compact
-# literal `"role":"system"`, but virtually every JSON encoder emits
-# `"role": "system"` with a space (Python's json.dumps does by default), so the
-# system message was NOT DETECTED for ordinary clients — compaction then dropped
-# the system prompt like any other message instead of preserving it. Same class
-# of bug the response extractors fixed in 2.2.0; it survived here because
-# nothing exercised compaction with realistically-encoded input.
-fn _msg_role_is(p, len, i, want, want_len) {
-    if (i + 6 > len) { return 0; }
-    if (memeq(p + i, "\"role\"", 6) == 0) { return 0; }
-    var j = _cmp_ws(p, len, i + 6);
-    if (j >= len) { return 0; }
-    if (load8(p + j) != 58) { return 0; }
-    j = _cmp_ws(p, len, j + 1);
-    if (j >= len) { return 0; }
-    if (load8(p + j) != 34) { return 0; }
-    j = j + 1;
-    if (j + want_len >= len) { return 0; }
-    if (memeq(p + j, want, want_len) == 0) { return 0; }
-    if (load8(p + j + want_len) != 34) { return 0; }
-    return 1;
-}
-
-# 1 when the message at `start` is a tool's result. Its role is its first key: that is what the boundary scan looks for.
-fn _msg_is_result(p, len, start) {
-    return _msg_role_is(p, len, _cmp_ws(p, len, start + 1), "tool", 4);
-}
-
 # Compact a messages array to fit within max_tokens.
 # Returns new (ptr, len) packed in a 16-byte struct,
 # or the original if already fits.
 # Strategy: find system message (keep it), then keep
 # as many recent messages as fit in the budget — but never fewer than
-# keep_last_messages, and never zero (see the clamp below).
-# Capacity of the message-offset table. Must be >= handlers.cyr's MAX_MESSAGES
-# (256), which is the cap enforced on an inbound request; the scan below can
-# never legitimately find more boundaries than that, and the store is bounded
-# by this value regardless.
+# keep_last_messages, and never zero (see the clamp below). Fewer only when the
+# user's task would have no room beside that many (2.15.5).
+#
+# 2.15.5: a message is what turns.cyr reads as one, whatever its keys and their order. Through 2.15.4 it was an object
+# whose first key is "role", so a client that sorts its keys, or sends back the SDK's own object for an assistant's
+# turn, lost those messages whole. A "developer" message is the system's, by its newer name, and went as an old one.
+# The system's message is written first when it is older than what is kept, and stays where it is among that. And what
+# is kept begins with the user's word: _cmp_ask.
+
+# The messages the table below has room for, which is handlers.cyr's MAX_MESSAGES, the most a request may have. A
+# longer list goes on as it came.
 var MAX_MSG_OFFSETS = 256;
+# A message in the table: where it begins and ends in the array, and its role (TR_*).
+const CMP_AT   = 0;
+const CMP_END  = 8;
+const CMP_ROLE = 16;
+const CMP_SIZE = 24;
 
 fn compact_messages(msg_ptr, msg_len, max_tokens, cpt_x10) {
     return compact_messages_a(default_alloc(), msg_ptr, msg_len, max_tokens, cpt_x10);
@@ -134,142 +105,60 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     var ratio = cpt_x10;
     if (ratio < 1) { ratio = CHARS_PER_TOKEN_X10; }
     var est = estimate_tokens(msg_ptr, msg_len, ratio);
-    if (est <= max_tokens) {
-        # Already fits
-        var r = alloc_via(a, 16);
-        if (r == 0) { return 0; }
-        store64(r, msg_ptr);
-        store64(r + 8, msg_len);
-        return r;
-    }
+    if (est <= max_tokens) { return _cmp_span(a, msg_ptr, msg_len); }       # already fits
 
-    # Find the system message (first message with "system" role)
-    var sys_start = 0;
-    var sys_end = 0;
-    var has_system = 0;
-    var i = 0;
-    while (i < msg_len - 8) {
-        # 2.15.4: from one "role" to the next, where every byte was asked about
-        var at = _cmp_substr(msg_ptr + i, msg_len - i, "\"role\"", 6);
-        if (at < 0) { break; }
-        i = i + at;
-        if (i < msg_len - 8 && _msg_role_is(msg_ptr, msg_len, i, "system", 6) == 1) {
-            # Walk backwards to find the { for this message
-            var j = i;
-            while (j > 0) {
-                if (load8(msg_ptr + j) == 123) { sys_start = j; break; }
-                j = j - 1;
-            }
-            # Walk forward to find the } for this message
-            j = i + 6;
-            var depth = 0;
-            while (j < msg_len) {
-                if (load8(msg_ptr + j) == 123) { depth = depth + 1; }
-                if (load8(msg_ptr + j) == 125) {
-                    if (depth == 0) { sys_end = j + 1; break; }
-                    depth = depth - 1;
-                }
-                if (load8(msg_ptr + j) == 34) { j = _json_quote_at(msg_ptr, msg_len, j); }
-                j = j + 1;
-            }
-            has_system = 1;
-            break;
-        }
-        i = i + 1;
+    var table = alloc_via(a, MAX_MSG_OFFSETS * CMP_SIZE);
+    if (table == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+    var count = 0;
+    var sys = 0 - 1;                  # the system's message: the first of that role
+    var t[TURN_SIZE];
+    var i = turns_open(msg_ptr, msg_len);
+    while (count < MAX_MSG_OFFSETS) {
+        var e = turn_next(msg_ptr, msg_len, i, &t);
+        if (e < 0) { break; }
+        var m = table + count * CMP_SIZE;
+        store64(m + CMP_AT, load64(&t + TURN_P) - msg_ptr);
+        store64(m + CMP_END, e);
+        store64(m + CMP_ROLE, load64(&t + TURN_ROLE));
+        if (sys < 0 && load64(&t + TURN_ROLE) == TR_SYSTEM) { sys = count; }
+        count = count + 1;
+        i = e;
     }
+    # What did not get to the list's end has something in it that is no message: it goes on as it came, and whole.
+    i = _json_ws(msg_ptr, msg_len, i);
+    if (i >= msg_len || load8(msg_ptr + i) != 93) { return _cmp_span(a, msg_ptr, msg_len); }
 
     # Budget: max chars = max_tokens * chars/token (ratio is scaled by 10)
     var budget = max_tokens * ratio / 10;
     var sys_chars = 0;
-    if (has_system == 1) { sys_chars = sys_end - sys_start; }
+    if (sys >= 0) { sys_chars = _cmp_chars(table, sys); }
     var remaining = budget - sys_chars - 10;
     if (remaining < 100) { remaining = 100; }
 
-    # Find message boundaries (scan for {"role": patterns)
-    # Collect start offsets of each message
-    var offsets = alloc_via(a, MAX_MSG_OFFSETS * 8);
-    if (offsets == 0) {
-        var oom = alloc_via(a, 16);
-        if (oom == 0) { return 0; }
-        store64(oom, msg_ptr);
-        store64(oom + 8, msg_len);
-        return oom;
-    }
-    var msg_count = 0;
-    # Depth- and string-aware boundary scan.
-    #
-    # The previous version tested every byte for `{` + optional whitespace +
-    # `"role"` with no notion of nesting or string context, so it counted
-    # `{"role":...}` objects NESTED inside a message (a structured `content`
-    # array, a tool schema) as top-level messages. handlers.cyr guards the
-    # request with MAX_MESSAGES by req_index's count (reqparse.cyr), which is of
-    # depth-1 elements only — so the two disagreed, and one valid message could
-    # drive msg_count into the thousands while passing the cap. The table was
-    # a fixed alloc(1024) (128 slots) written without a bound check, so that
-    # overflowed the heap; slots past the end were then read back after
-    # str_builder_new() had reallocated over them.
-    #
-    # Counting only `{` at depth 1, and skipping string contents (honouring
-    # backslash escapes), makes this agree with that count exactly.
-    var depth = 0;
-    i = 0;
-    while (i < msg_len) {
-        var c = load8(msg_ptr + i);
-        if (c == 34) { i = _json_quote_at(msg_ptr, msg_len, i) + 1; continue; }
-        if (c == 91) { depth = depth + 1; i = i + 1; continue; }
-        if (c == 93) { depth = depth - 1; i = i + 1; continue; }
-        if (c == 125) { depth = depth - 1; i = i + 1; continue; }
-        if (c == 123) {
-            if (depth == 1) {
-                # Whitespace-tolerant for the same reason as _msg_role_is above:
-                # an indented `{\n  "role"` is a message boundary too.
-                var bj = _cmp_ws(msg_ptr, msg_len, i + 1);
-                if (bj + 6 <= msg_len && memeq(msg_ptr + bj, "\"role\"", 6) == 1) {
-                    if (msg_count < MAX_MSG_OFFSETS) {
-                        store64(offsets + msg_count * 8, i);
-                        msg_count = msg_count + 1;
-                    }
-                }
-            }
-            depth = depth + 1;
-            i = i + 1;
-            continue;
-        }
-        i = i + 1;
-    }
-
-    # Take messages from the end until budget fills
-    var keep_from = msg_count;
+    # Take messages from the end until budget fills. One takes what lies between its start and the next one's.
+    var keep_from = count;
     var chars_used = 0;
+    var next = msg_len - 1;
     while (keep_from > 0) {
         var idx = keep_from - 1;
-        var start = load64(offsets + idx * 8);
-        # Skip system message
-        if (has_system == 1) {
-            if (start == sys_start) {
-                keep_from = keep_from - 1;
-                continue;
-            }
+        var start = load64(table + idx * CMP_SIZE + CMP_AT);
+        if (idx != sys) {
+            if (chars_used + next - start > remaining) { break; }
+            chars_used = chars_used + next - start;
         }
-        var end = msg_len - 1;
-        if (idx + 1 < msg_count) {
-            end = load64(offsets + (idx + 1) * 8);
-        }
-        var mchars = end - start;
-        if (chars_used + mchars > remaining) { break; }
-        chars_used = chars_used + mchars;
-        keep_from = keep_from - 1;
+        next = start;
+        keep_from = idx;
     }
 
     # 2.5.7: floor the retained tail. The budget loop above can stop at
-    # keep_from == msg_count when even a single recent message exceeds the
+    # keep_from == count when even a single recent message exceeds the
     # remaining chars, which would forward the system prompt alone (or an empty
     # array) — a request the provider rejects, or worse, answers without any of
     # the conversation. Keep at least keep_last_messages, and unconditionally at
     # least one non-system message. Overshooting the char budget slightly beats
     # sending a turn with no content.
-    var floor_from = msg_count - _ctx_keep_last;
-    if (_ctx_keep_last <= 0) { floor_from = msg_count - 1; }
+    var floor_from = count - _ctx_keep_last;
+    if (_ctx_keep_last <= 0) { floor_from = count - 1; }
     if (floor_from < 0) { floor_from = 0; }
     if (keep_from > floor_from) { keep_from = floor_from; }
 
@@ -278,54 +167,87 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     # request nobody sent (seen on both, 2026-12-21). The results that lost their call go too; when they are all there
     # is, the call is kept with them.
     var kt = keep_from;
-    while (kt < msg_count && _msg_is_result(msg_ptr, msg_len, load64(offsets + kt * 8)) == 1) { kt = kt + 1; }
-    if (kt == msg_count) {
+    while (kt < count && load64(table + kt * CMP_SIZE + CMP_ROLE) == TR_TOOL) { kt = kt + 1; }
+    if (kt == count) {
         kt = keep_from;
-        while (kt > 0 && _msg_is_result(msg_ptr, msg_len, load64(offsets + kt * 8)) == 1) { kt = kt - 1; }
+        while (kt > 0 && load64(table + kt * CMP_SIZE + CMP_ROLE) == TR_TOOL) { kt = kt - 1; }
     }
     keep_from = kt;
 
-    # Build compacted array: [system_msg, ...recent_msgs]. It is never longer than the array it compacts, so a
-    # builder with that much room in `a` never grows (sb_room_a), and each message is appended in place.
+    # What the kept turns answer goes with them, and takes its room from the oldest of them. The last keep_last_messages
+    # keep theirs when the user says something among them, and what they answer is left out. When the user does not, it
+    # is the task of all of them, and fewer are kept. One that has no room beside the last turn alone is left out: a
+    # provider refuses what is over the model's window, and would each time the client goes on.
+    var ask = _cmp_ask(table, count, keep_from);
+    if (ask >= 0 && _cmp_from(table, count, sys, keep_from, msg_len) + _cmp_chars(table, ask) > remaining) {
+        var most = floor_from;
+        kt = keep_from;
+        while (kt < count && load64(table + kt * CMP_SIZE + CMP_ROLE) != TR_USER) { kt = kt + 1; }
+        if (kt == count) {
+            most = count - 1;                   # the last round, and not what the system says behind it
+            while (most > keep_from && load64(table + most * CMP_SIZE + CMP_ROLE) != TR_ASSISTANT) { most = most - 1; }
+        }
+        kt = keep_from + 1;
+        while (kt <= most) {
+            if (load64(table + kt * CMP_SIZE + CMP_ROLE) != TR_TOOL) {
+                var other = _cmp_ask(table, count, kt);
+                var more = 0;
+                if (other >= 0) { more = _cmp_chars(table, other); }
+                if (_cmp_from(table, count, sys, kt, msg_len) + more <= remaining) { break; }
+            }
+            kt = kt + 1;
+        }
+        if (kt <= most) {
+            keep_from = kt;
+            ask = _cmp_ask(table, count, kt);
+        } else {
+            ask = 0 - 1;
+        }
+    }
+
+    # Build compacted array: [system_msg, the_question, ...recent_msgs]. It is never longer than the array it compacts,
+    # so a builder with that much room in `a` never grows (sb_room_a), and each message is appended in place.
     var sb = sb_room_a(a, msg_len + 16);
     str_builder_add_cstr(sb, "[");
-    var first = 1;
-    if (has_system == 1) {
-        sb_add_bytes(sb, msg_ptr + sys_start, sys_chars);
-        first = 0;
-    }
+    if (sys >= 0 && sys < keep_from) { _cmp_add(sb, msg_ptr, table, sys); }
+    if (ask >= 0) { _cmp_add(sb, msg_ptr, table, ask); }
     i = keep_from;
-    while (i < msg_count) {
-        var start = load64(offsets + i * 8);
-        if (has_system == 1) {
-            if (start == sys_start) { i = i + 1; continue; }
-        }
-        var end = msg_len - 1;
-        if (i + 1 < msg_count) {
-            end = load64(offsets + (i + 1) * 8);
-        }
-        # Find actual end of this message object
-        var j = start;
-        var depth = 0;
-        while (j < msg_len) {
-            if (load8(msg_ptr + j) == 123) { depth = depth + 1; }
-            if (load8(msg_ptr + j) == 125) {
-                depth = depth - 1;
-                if (depth == 0) { end = j + 1; break; }
-            }
-            if (load8(msg_ptr + j) == 34) { j = _json_quote_at(msg_ptr, msg_len, j); }
-            j = j + 1;
-        }
-        if (first == 0) { str_builder_add_cstr(sb, ","); }
-        sb_add_bytes(sb, msg_ptr + start, end - start);
-        first = 0;
+    while (i < count) {
+        _cmp_add(sb, msg_ptr, table, i);
         i = i + 1;
     }
     str_builder_add_cstr(sb, "]");
-    var result_data = sb_cstr(sb);
-    var r = alloc_via(a, 16);
-    if (r == 0) { return 0; }
-    store64(r, result_data);
-    store64(r + 8, sb_len(sb));
-    return r;
+    return _cmp_span(a, sb_cstr(sb), sb_len(sb));
+}
+
+fn _cmp_add(sb, msg_ptr, table, i) {
+    if (sb_len(sb) > 1) { str_builder_add_cstr(sb, ","); }
+    sb_add_bytes(sb, msg_ptr + load64(table + i * CMP_SIZE + CMP_AT), _cmp_chars(table, i));
+    return 0;
+}
+
+# What the messages from the k-th on take of the budget: all of them, but for the system's, which has its part already.
+fn _cmp_from(table, count, sys, k, msg_len) {
+    if (k >= count) { return 0; }
+    var n = msg_len - 1 - load64(table + k * CMP_SIZE + CMP_AT);
+    if (sys >= k) { n = n - _cmp_chars(table, sys); }
+    return n;
+}
+
+# The user's message that has to go before the k-th when the list begins there, or -1: the last one before it, when the
+# first turn of the list would be the assistant's (2.15.5). A long run of an agent is one task and many rounds of calls
+# and results, so what was kept of it was rounds alone: the model no longer had its task, and Gemini takes no
+# conversation that begins with a call.
+fn _cmp_ask(table, count, k) {
+    var i = k;
+    while (i < count && load64(table + i * CMP_SIZE + CMP_ROLE) == TR_SYSTEM) { i = i + 1; }
+    if (i >= count || load64(table + i * CMP_SIZE + CMP_ROLE) != TR_ASSISTANT) { return 0 - 1; }
+    i = k - 1;
+    while (i >= 0 && load64(table + i * CMP_SIZE + CMP_ROLE) != TR_USER) { i = i - 1; }
+    return i;
+}
+
+# The length of the i-th message of the table.
+fn _cmp_chars(table, i) {
+    return load64(table + i * CMP_SIZE + CMP_END) - load64(table + i * CMP_SIZE + CMP_AT);
 }

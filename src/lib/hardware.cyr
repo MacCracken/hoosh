@@ -197,9 +197,9 @@ fn hw_refresh() {
     if (_hw_cache_ttl_s > 0 && age < _hw_cache_ttl_s * 1000) { return 0; }
     var fresh = _hw_detect();
     if (fresh == 0) { return 0; }
-    # Pointer swap under the lock; readers hold it for the duration of a read.
-    # The bump allocator never frees, so the old registry stays valid for any
-    # reader that grabbed it before the swap.
+    # Pointer swap. A reader takes no lock: the bump allocator never frees, so
+    # the old registry stays valid for one that grabbed it before the swap. One
+    # that needs the same registry twice loads the global once.
     mutex_lock(_hw_lock);
     _hw_registry = fresh;
     _hw_last_detect_ms = clock_now_ms();
@@ -208,21 +208,29 @@ fn hw_refresh() {
     return 1;
 }
 
+# How long the refresh thread sleeps, in ms: the interval, or a second when that is 0. 2.15.5: a reload to 0 had it
+# sleep for no time at all, as the health prober (health.cyr _health_sleep_ms).
+fn _hw_sleep_ms() {
+    if (_hw_refresh_s <= 0) { return 1000; }
+    return _hw_refresh_s * 1000;
+}
+
 fn _hw_refresh_thread(arg) {
     while (1 == 1) {
-        sleep_ms(_hw_refresh_s * 1000);
+        sleep_ms(_hw_sleep_ms());
         if (_hw_refresh_s > 0) { hw_refresh(); }
     }
     return 0;
 }
 
-# Start periodic re-detection. No-op when refresh_interval_secs is 0 (default),
-# which keeps the pre-2.5.7 behavior of detecting once at startup.
+# Start periodic re-detection. With refresh_interval_secs at 0 (the default)
+# nothing is detected again after startup, as before 2.5.7; 2.15.5: the thread
+# runs all the same, for a reload may turn it on. Returns 1 when it is on.
 fn hw_refresh_start() {
-    if (_hw_refresh_s <= 0) { return 0; }
     if (THREADS_CONCURRENT == 0) { return 0; }   # wq.cyr: a timer thread would never return
     if (_hw_lock == 0) { _hw_lock = mutex_new(); }
     thread_create(&_hw_refresh_thread, 0);
+    if (_hw_refresh_s <= 0) { return 0; }
     hlog_info("hardware: periodic re-detection enabled");
     return 1;
 }
@@ -543,7 +551,7 @@ fn hw_placement_json(sb, model_params, quant) {
         str_builder_add_cstr(sb, "{\"error\":\"no hardware detected\"}");
         return 0;
     }
-    if (quant == 0) { quant = hw_suggest_quant(model_params); }
+    if (quant < 0) { quant = hw_suggest_quant(model_params); }    # 0 is fp32
     var needed = reg_estimate_memory(model_params, quant);
     var plan = hw_plan(model_params, quant);
 

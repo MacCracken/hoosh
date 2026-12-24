@@ -6,6 +6,7 @@
 #   - messages that are JSON make a body that is JSON, for Anthropic, Gemini, Ollama and every OpenAI-shaped provider;
 #   - what a tool said is never in a Gemini body as a text of the user's;
 #   - nor in one for OpenAI's Responses API, and a reply from it that is JSON makes tool calls that are (2.14.1);
+#   - messages that are JSON are JSON once they are compacted, and once they are pruned (2.15.5);
 #   - a body whose images were set aside is, once they are put back, the bytes it was, JSON or not.
 #
 # Exits non-zero only on a violation; a crash or hang is caught by CI's build+run under `timeout`.
@@ -49,11 +50,11 @@ include "src/lib/auth.cyr"
 include "src/lib/http_server.cyr"
 include "src/lib/jsonlite.cyr"
 include "src/lib/jsonsplice.cyr"
+include "src/lib/turns.cyr"
 include "src/lib/compact.cyr"
 include "src/lib/provider_err.cyr"
 include "src/lib/catalog.cyr"
 include "src/lib/outcome.cyr"
-include "src/lib/tentib_local.cyr"
 include "src/lib/svara_local.cyr"
 include "src/lib/urlparse.cyr"
 include "src/lib/mcp.cyr"
@@ -64,6 +65,7 @@ include "src/lib/route.cyr"
 include "src/lib/cache.cyr"
 include "src/lib/http_client.cyr"
 include "src/lib/clientwatch.cyr"
+include "src/lib/tentib_local.cyr"
 include "src/lib/events.cyr"
 include "src/lib/hardware.cyr"
 include "src/lib/router.cyr"
@@ -74,7 +76,6 @@ include "src/lib/audit.cyr"
 include "src/lib/storage.cyr"
 include "src/lib/span.cyr"
 include "src/lib/otlp.cyr"
-include "src/lib/turns.cyr"
 include "src/lib/images.cyr"
 include "src/lib/toolsig.cyr"
 include "src/lib/gemini.cyr"
@@ -181,8 +182,18 @@ fn _hammer(m, n, whole) {
     var o = _ollama_messages_convert_a(a, m, n);
     var d = _openai_messages_convert_a(a, m, n, THINK_PART, 0);
     var e = _build_responses_body_a(a, _oa, "gpt-6-luna", m, n, tools, strlen(tools), 0, 0);
+    # 2.15.5: what goes over them before any provider: compaction to its floor, the pruning, a byte model's prompt, the DLP
+    # scan.
+    context_configure(1, 0, 1);
+    var cut = compact_messages_a(a, m, n, 1, CHARS_PER_TOKEN_X10);
+    var kept = prune_tool_pairs_a(a, m, n);
+    var np[8];
+    tnt_prompt_a(a, m, n, 0, &np);
+    dlp_scan_level_json(m, n);
     if (is == 0) { return 0; }
     _jsons = _jsons + 1;
+    if (_is_json(a, load64(cut), load64(cut + 8)) == 0) { return _fail("FAIL: what compaction leaves is not JSON, from:", m, n); }
+    if (_is_json(a, load64(kept), load64(kept + 8)) == 0) { return _fail("FAIL: what pruning leaves is not JSON, from:", m, n); }
     if (_is_json(a, g, strlen(g)) == 0) { return _fail("FAIL: Gemini's body is not JSON, from:", m, n); }
     if (_is_json(a, c, strlen(c)) == 0) { return _fail("FAIL: Anthropic's body is not JSON, from:", m, n); }
     if (_is_json(a, w, strlen(w)) == 0) { return _fail("FAIL: Anthropic's body with thinking is not JSON, from:", m, n); }
@@ -231,6 +242,7 @@ fn main() {
     vec_push(corpus, "[ {\"content\":\"\",\"role\":\"assistant\",\"reasoning\":\"r\"} , {\"tool_call_id\":\"x\",\"content\":[{\"type\":\"text\",\"text\":\"TOOLSAID\"}],\"role\":\"tool\",\"name\":\"g\"}]");
     vec_push(corpus, _cat(_cat("[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", _long('A', 260)), "\"}},{\"type\":\"text\",\"text\":\"hoosh-img-a:0\"}]}]"));
     vec_push(corpus, "[{\"role\":\"assistant\",\"content\":\"look\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1}\"},\"extra_content\":{\"openai\":{\"items\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gA==\"},{\"type\":\"message\",\"phase\":\"commentary\"}]}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"TOOLSAID\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"u\",\"detail\":\"low\"}},{\"type\":\"file\",\"file\":{\"file_id\":\"x\"}}]}]");
+    vec_push(corpus, "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\"}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"TOOLSAID\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\"},{\"id\":\"b\"}]},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"TOOLSAID\"},{\"role\":\"assistant\",\"tool_calls\":[{}]},{\"role\":\"tool\",\"content\":\"TOOLSAID\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"d\"}]},{\"role\":\"function\",\"content\":\"\"}]");
     vec_push(corpus, "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"model\":\"gpt-6-luna\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"gA==\"},{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I \\\"q\\\"\\n\",\"annotations\":[]}],\"phase\":\"commentary\"},{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"},{\"id\":\"fc_c2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c2\",\"name\":\"g\",\"arguments\":\"\"}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":10},\"output_tokens\":50,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":150}}");
     vec_push(corpus, "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"a\\\"b\"}");
     vec_push(corpus, "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"fc_c1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"p\\\":1}\"}}");

@@ -391,7 +391,10 @@ fn _build_gemini_body_a(a, model, messages_raw, messages_len, tools_raw, tools_l
     sb_add_bytes(body, load64(sb), sb_len(sb));
     if (tools_raw != 0 && tools_len > 0) {
         str_builder_add_cstr(body, ",\"tools\":[{\"functionDeclarations\":");
-        str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "parameters"));
+        # 2.15.5: a client's schema is JSON Schema, for which Google has this field. `parameters` takes the few words
+        # that Google's own Schema has, and refuses the rest: every tool with `additionalProperties`, which OpenAI's
+        # strict mode insists on, was a 400.
+        str_builder_add_cstr(body, _tools_convert(tools_raw, tools_len, "parametersJsonSchema"));
         str_builder_add_cstr(body, "}]");
         _sb_add_gemini_choice(body, gen);
     }
@@ -409,15 +412,6 @@ fn _gemini_results_end(sb, pics, pics_n) {
     }
     str_builder_add_cstr(sb, "]}");
     return 0;
-}
-
-# Gemini :generateContent body from a bare prompt (single user turn), in the request arena (2.11.2).
-fn _build_gemini_body_prompt(prompt) {
-    var sb = sb_room_a(req_arena(), 96 + strlen(prompt));
-    str_builder_add_cstr(sb, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"");
-    str_builder_add_cstr(sb, prompt);
-    str_builder_add_cstr(sb, "\"}]}]}");
-    return sb_cstr(sb);
 }
 
 # ── the answer ──

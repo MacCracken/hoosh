@@ -81,6 +81,9 @@ Citations for the specifications and algorithms hoosh implements, by the module 
   <https://aistudio.google.com/docs/caching>, <https://aistudio.google.com/docs/pricing>
 - **DeepSeek**, *Pricing* (2026-12-21): cache-hit rates. <https://api-docs.deepseek.com/quick_start/pricing>
 - **xAI**, *Models* (2026-12-21): cached input rates. <https://docs.grok.com/docs/models>
+- **xAI**, *Chat completions* and *Usage and pricing* (2026-12-23): a model's reasoning is billed as output and is counted beside `completion_tokens`, in the
+  total only (`_oc_openai_ctok`, outcome.cyr). <https://docs.x.ai/developers/rest-api-reference/inference/chat-completions>,
+  <https://docs.x.ai/developers/advanced-api-usage/prompt-caching/usage-and-pricing>
 - **Mistral**, *Prompt caching* (2026-12-21): it caches; the page gives no rate. <https://docs.mistral.ai/capabilities/prompt_caching>
 - **OpenRouter**, *Prompt caching* and `GET /api/v1/models`: the same top-level field, and `pricing.input_cache_read` and
   `input_cache_write` for each model. <https://openrouter.ai/docs/features/prompt-caching>
@@ -105,7 +108,11 @@ Citations for the specifications and algorithms hoosh implements, by the module 
 - **Ollama**, *OpenAI compatibility* and `openai/openai.go` (read 2026-12-22): `/v1/chat/completions` streams server-sent
   events, with `delta.reasoning`, tool calls and `stream_options.include_usage`. <https://docs.ollama.com/api/openai-compatibility>
 - **Gemini**, `generative_service.proto` (read 2026-12-22): `promptFeedback.blockReason` is set when the prompt was blocked, and
-  then there are no candidates.
+  then there are no candidates. Read again 2026-12-23: `Candidate.FinishReason`'s eighteen words, of which nine are a content
+  filter's, and the rest a failure but for `STOP`, `MAX_TOKENS` and the unspecified one (`outcome_finish_gemini`); and
+  `finish_message`. That the key may come in an `x-goog-api-key` header, on `models`, `generateContent` and
+  `streamGenerateContent`, was asked of Google itself on 2026-12-23, with a key that is none. So was
+  `FunctionDeclaration.parametersJsonSchema` (`gemini.cyr`), which takes the JSON Schema that `parameters` refuses.
   <https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/generative_service.proto>
 
 ## Thinking on Ollama — `src/lib/provider.cyr`, `src/lib/catalog.cyr`

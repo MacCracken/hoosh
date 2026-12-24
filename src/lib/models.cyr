@@ -8,7 +8,8 @@
 # _models_scan and _cat_literal; the _models_emit copy had lost the id's JSON escaping.
 #
 # Requires: types.cyr (provider_name), route.cyr, metadata.cyr, catalog.cyr (the live snapshot), jsonlite.cyr
-# (_json_value_pos, _json_escape_into), http_client.cyr (http_req_route, for a local backend's list), pricing.cyr.
+# (_json_own_value, _json_escape_into), outcome.cyr (_oc_first_of, _oc_own_str), http_client.cyr (http_req_route, for a
+# local backend's list), pricing.cyr.
 
 # 2.10.2: `a` on the functions below is where a listing's memory comes from. None of it outlives the response, so
 # handlers.cyr passes this thread's scratch arena, and what a GET kept on the heap that never frees (ADR 013) is gone.
@@ -32,20 +33,15 @@ fn _models_sb(a) {
 # /v1/models makes no remote call. Only ids a route actually matches are listed.
 
 # Append one {"id","object":"model","owned_by"} entry unless `id` is already in
-# `seen`. id[0..len) need not be NUL-terminated.
+# `seen`. id[0..len) need not be NUL-terminated. 2.15.5: `seen` is a map (map_new_a), and was a vec, each id compared
+# with every one before it.
 fn _models_emit(a, sb, seen, id, len, owner) {
-    var n = vec_len(seen);
-    var i = 0;
-    while (i < n) {
-        var s = vec_get(seen, i);
-        if (strlen(s) == len && memeq(s, id, len) == 1) { return 0; }
-        i = i + 1;
-    }
     var c = alloc_via(a, len + 1);
     memcpy(c, id, len);
     store8(c + len, 0);
-    vec_push_a(a, seen, c);
-    if (n > 0) { str_builder_add_cstr(sb, ","); }
+    if (map_has(seen, c) == 1) { return 0; }
+    if (map_size(seen) > 0) { str_builder_add_cstr(sb, ","); }
+    map_set_a(a, seen, c, 1);
     str_builder_add_cstr(sb, "{\"id\":\"");
     _json_escape_into(sb, c, len);
     str_builder_add_cstr(sb, "\",\"object\":\"model\",\"owned_by\":\"");
@@ -54,30 +50,30 @@ fn _models_emit(a, sb, seen, id, len, owner) {
     return 1;
 }
 
-# Every string value of `"<key>"` in a model listing that route `r` matches.
-# Returns how many ids the listing held (matched or not), so 0 means "no answer".
+# Every model that a backend's listing has and route `r` matches, by its `key`: an entry of `data`, or of `models`, or
+# of the list that the whole body is. Returns how many the listing held (matched or not), so 0 means "no answer".
+# 2.15.5: only an entry's own `key` is a name. It was every one in the body, so the ids of vLLM's `permission` entries
+# were offered as models.
 fn _models_scan(a, sb, seen, r, body, len, key, keylen) {
+    var i = _oc_first_of(body, len, "data", 4);
+    if (i < 0) { i = _oc_first_of(body, len, "models", 6); }
+    if (i < 0) {
+        i = _json_ws(body, len, 0);
+        if (i >= len || load8(body + i) != 91) { return 0; }
+        i = _json_ws(body, len, i + 1);
+    }
     var found = 0;
-    var pos = 0;
-    while (pos < len) {
-        var p = _json_value_pos(body + pos, len - pos, key, keylen);
-        if (p < 0) { break; }
-        var s = pos + p;
-        if (load8(body + s) != 34) { pos = s + 1; continue; }
-        var e = s + 1;
-        while (e < len && load8(body + e) != 34) {
-            if (load8(body + e) == 92) { e = e + 1; }
-            e = e + 1;
+    var own[16];
+    while (i < len && load8(body + i) == 123) {
+        if (_oc_own_str(body, len, i, key, keylen, &own) == 1) {
+            found = found + 1;
+            var id = model_name_a(a, load64(&own), load64(&own + 8));
+            if (model_name_ok(id, strlen(id)) == 1 && route_matches_model(r, id) == 1) {
+                id = _json_text_a(a, id, strlen(id));            # _models_emit escapes it
+                _models_emit(a, sb, seen, id, strlen(id), provider_name(route_provider(r)));
+            }
         }
-        if (e >= len) { break; }
-        found = found + 1;
-        var id = alloc_via(a, e - s);
-        memcpy(id, body + s + 1, e - s - 1);
-        store8(id + e - s - 1, 0);
-        if (route_matches_model(r, id) == 1) {
-            _models_emit(a, sb, seen, id, e - s - 1, provider_name(route_provider(r)));
-        }
-        pos = e + 1;
+        i = _json_next(body, len, i);
     }
     return found;
 }
@@ -163,7 +159,7 @@ fn _cat_literal(pat) {
 fn models_list_json_a(a, rt) {
     var sb = _models_sb(a);
     str_builder_add_cstr(sb, "{\"object\":\"list\",\"data\":[");
-    var seen = vec_new_a(a);
+    var seen = map_new_a(a);
     var routes = load64(rt + ROUTER_ROUTES);
     var count = load64(rt + ROUTER_COUNT);
     var i = 0;
@@ -211,16 +207,6 @@ fn _cat_routes_for(rt, model) {
     return out;
 }
 
-fn _cat_seen(seen, id) {
-    var n = vec_len(seen);
-    var i = 0;
-    while (i < n) {
-        if (streq(vec_get(seen, i), id) == 1) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
-
 # `e` as the catalog has it on route `r`: metadata_lend, and no tools for a model that takes them only on /v1/responses
 # where the route has none, unless `e` says otherwise (2.14.1; through 2.14.0 on any route).
 fn _cat_lend(e, r) {
@@ -235,11 +221,11 @@ fn _cat_lend(e, r) {
 # [[models]] block for the same id lends its fields to a provider's entry (the operator's word wins).
 fn _cat_emit(rt, sb, seen, e) {
     var id = cat_e_id(e);
-    if (_cat_seen(seen, id) == 1) { return 0; }
+    if (map_has(seen, id) == 1) { return 0; }
     var rs = _cat_routes_for(rt, id);
     if (vec_len(rs) == 0) { return 0; }
-    if (vec_len(seen) > 0) { str_builder_add_cstr(sb, ","); }
-    vec_push(seen, id);
+    if (map_size(seen) > 0) { str_builder_add_cstr(sb, ","); }
+    map_set(seen, id, 1);
     var urls = vec_new();
     var i = 0;
     while (i < vec_len(rs)) {
@@ -341,7 +327,7 @@ fn models_catalog_json(rt) {
     var ctx[24];
     store64(&ctx, rt);
     store64(&ctx + 8, sb);
-    store64(&ctx + 16, vec_new());
+    store64(&ctx + 16, map_new());
     models_offered(rt, &_cat_visit, &ctx);
     str_builder_add_cstr(sb, "]}");
     return str_builder_build(sb);
@@ -351,16 +337,18 @@ fn models_catalog_json(rt) {
 # every GET built it on the heap that never frees: 413 KB per GET at 200 entries, 5 times the body.
 #
 # It depends on three things, each replaced whole by a new pointer and never changed in place: the router, the
-# published snapshot and the [[models]] list. (Pricing reads the last two and a compiled table. A route's `enabled`
-# is set before its router is published.) The snapshot alone is not enough: /v1/admin/reload replaces `_router` at
-# once, and the old snapshot serves until the refresh it kicks off publishes, so a body keyed on that would go on
-# listing a removed route. Nothing frees, so a pointer can never come back as something else.
+# published snapshot and the [[models]] list. A refresh that found nothing new publishes no new snapshot (2.15.5): it
+# stores the time and the status into the records there are, and this body has neither. (Pricing reads the last two and
+# a compiled table. A route's `enabled` is set before its router is published.) The snapshot alone is not enough:
+# /v1/admin/reload replaces `_router` at once, and the old snapshot serves until the refresh it kicks off publishes, so
+# a body keyed on that would go on listing a removed route. Nothing frees, so a pointer can never come back as something
+# else.
 #
 # The three are read BEFORE the build, so what a build saw is at least as new as its key: a change that lands
 # mid-build makes the key old, the next GET rebuilds, and a body is never held under a newer key than it deserves.
 # A record is published by one aligned store, as catalog_publish does, and the fence makes its fields visible first
 # on aarch64. Workers that race build a body each and the last store wins, so a change costs at most one build per
-# worker. Readers take no lock. At one build per change this keeps about 1.7 MB a day at 200 entries.
+# worker. Readers take no lock. A build keeps about 400 KB at 200 entries.
 #
 # Layout: snapshot(0) router(8) config(16) body Str(24) — 32 bytes.
 var _cat_held = 0;

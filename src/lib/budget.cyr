@@ -4,6 +4,17 @@ enum PoolField {
     POOL_SIZE = 32; POOL_NAME = 0; POOL_CAPACITY = 8; POOL_USED = 16; POOL_RESERVED = 24;
 }
 
+# What a pool can have used, at most: 2^60 tokens. The counts are added to each other, and a sum past 2^63 is a negative
+# number.
+const POOL_MOST = 0x1000000000000000;
+
+# `n` held to between 0 and that.
+fn pool_used_held(n) {
+    if (n < 0) { return 0; }
+    if (n > POOL_MOST) { return POOL_MOST; }
+    return n;
+}
+
 fn pool_new(name, capacity) {
     var p = alloc(POOL_SIZE);
     store64(p + POOL_NAME, name);
@@ -16,7 +27,7 @@ fn pool_new(name, capacity) {
 fn pool_available(p) {
     var taken = load64(p + POOL_USED) + load64(p + POOL_RESERVED);
     var cap = load64(p + POOL_CAPACITY);
-    if (taken > cap) { return 0; }
+    if (taken < 0 || taken > cap) { return 0; }      # below 0: a sum past 2^63, in a pool with a capacity near it
     return cap - taken;
 }
 
@@ -34,14 +45,14 @@ fn pool_commit(p, reserved, actual) {
     # the client body and str_to_int honours a leading `-`, so
     # {"actual": -1000000000} used to erase recorded usage, push pool_available
     # above capacity, and persist that via storage_budget_set.
+    # 2.15.5: and hold it to POOL_MOST, before the sum and after. A report of
+    # 9223372036854775807 made the sum negative, which was taken for 0: it erased
+    # what had been used, as a negative one had.
     if (reserved < 0) { reserved = 0; }
-    if (actual < 0) { actual = 0; }
     var resv = load64(p + POOL_RESERVED);
     if (resv >= reserved) { store64(p + POOL_RESERVED, resv - reserved); }
     else { store64(p + POOL_RESERVED, 0); }
-    var used = load64(p + POOL_USED) + actual;
-    if (used < 0) { used = 0; }
-    store64(p + POOL_USED, used);
+    store64(p + POOL_USED, pool_used_held(load64(p + POOL_USED) + pool_used_held(actual)));
     # Persist the new used count (no-op when persistence is disabled).
     storage_budget_set(load64(p + POOL_NAME), load64(p + POOL_CAPACITY), load64(p + POOL_USED));
     return 0;
@@ -51,12 +62,22 @@ fn pool_commit(p, reserved, actual) {
 fn budget_new() { return map_new(); }
 fn budget_add_pool(bgt, p) { map_set(bgt, load64(p + POOL_NAME), p); return 0; }
 
+# A pool as the config has it: made, or, when there is one of that name, given its capacity. What it has used and what
+# requests under way hold of it stay with it. 2.15.5: through 2.15.4 each reload made every pool anew, so all it had
+# used was forgotten. On a reload under _chat_lock, as whatever else reads or changes a pool.
+fn budget_set_pool(bgt, name, capacity) {
+    var p = map_get(bgt, name);
+    if (p == 0) { return budget_add_pool(bgt, pool_new(name, capacity)); }
+    store64(p + POOL_CAPACITY, capacity);
+    return 0;
+}
+
 # One pool of GET /v1/tokens/pools, for map_iter_ctx: `sb` is the answer's builder, whose list has just been opened.
 # 2.15.2: here from handlers.cyr, which took a vec of the names from the heap for each request.
 fn _budget_pool_json(sb, name, p) {
     if (load8(load64(sb) + load64(sb + 8) - 1) != 91) { str_builder_add_cstr(sb, ","); }     # past the '['
     str_builder_add_cstr(sb, "{\"name\":\"");
-    str_builder_add_cstr(sb, name);
+    sb_add_json_escaped(sb, name);
     str_builder_add_cstr(sb, "\",\"capacity\":");
     str_builder_add_int(sb, load64(p + POOL_CAPACITY));
     str_builder_add_cstr(sb, ",\"used\":");

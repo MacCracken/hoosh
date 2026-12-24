@@ -48,7 +48,7 @@ fn _req_bool(pairs, key) {
 fn _req_count(pairs, key) {
     var v = bayan_json_get_by_cstr(pairs, key);
     if (v == 0) { return 0; }
-    return str_to_int(v);
+    return req_whole(v);         # 2.15.5: 100.0 was 1000
 }
 
 # The body into `q` (RQ_SIZE bytes), or why it cannot be, for the client's 400. A count below zero is one: it made a

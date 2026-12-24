@@ -52,10 +52,10 @@ fn _sse_stop(cfd, model, finish, usage) {
 
 # What a stream's relay goes by, STREAM_CTX bytes (stream_ctx fills it in):
 #   +0 cfd   +8 model   +16 provider   +24 what of the reply has gone out, SENT_*   +32 the stream's outcome
-#   (outcome.cyr, 2.8.0)   +40 Gemini's tool calls sent so far (2.13.2)   +48 1 while a local stream's event is one
-#   named `error` (2.13.4)   +56 what a /v1/responses stream has given so far (responses.cyr RS_*), 0 for any other
-#   (2.14.1)
-const STREAM_CTX = 64;
+#   (outcome.cyr, 2.8.0)   +40 the tool calls sent so far, but for Anthropic's (2.13.2)   +48 1 while a local stream's
+#   event is one named `error` (2.13.4)   +56 what a /v1/responses stream has given so far (responses.cyr RS_*), 0 for
+#   any other (2.14.1)   +64 the route's key, or 0: what the provider says goes on without it (2.15.5)
+const STREAM_CTX = 72;
 enum StreamSent {
     SENT_NONE    = 0;
     SENT_THOUGHT = 1;     # only thinking (2.13.1)
@@ -71,6 +71,7 @@ fn stream_ctx(ctx, cfd, model, route, oc) {
     store64(ctx + 40, 0);
     store64(ctx + 48, 0);
     store64(ctx + 56, 0);
+    store64(ctx + 64, route_api_key(route));
     return 0;
 }
 
@@ -93,55 +94,115 @@ fn _tool_chunk_sb(hdr, buf, n) {
 # Convert an Anthropic streaming event into an OpenAI tool_call delta and emit
 # it. `content_block_start` (tool_use) carries the id+name; `input_json_delta`
 # carries incremental `partial_json` argument fragments. Returns 1 if emitted, -1 once the client is gone.
+# 2.15.5: what an event is, is said by its own "type" and by that of its block or delta. The three names were looked for
+# anywhere in it, so a piece of the arguments with `content_block_start` in it, in code that reads such a stream, was
+# taken for a block's start and dropped, and the client had arguments with a hole in them.
 # 2.11.2 (ADR 013): this runs for every event of an Anthropic stream, so its records and the delta it writes are on
 # the stack, and its fields are appended in place. Through 2.11.1 each tool-call fragment kept a builder, two field
 # records, a copy of each field and the delta's copy on the heap. A delta too long for the stack is written in the
 # request arena (2.14.1, _tool_chunk_sb).
+#
+# 2.15.5: a call's arguments are "{}" when it ends without any, as a buffered reply's are. Claude streams an empty piece
+# for a tool that takes none, and "" is no JSON to whoever parses it. A server that gives them whole, in the start, has
+# them sent then.
 fn _emit_anthropic_tool_delta(cfd, model, data, dlen, st) {
-    var is_start = _cmp_substr(data, dlen, "content_block_start", 19) >= 0;
-    var is_delta = _cmp_substr(data, dlen, "input_json_delta", 16) >= 0;
-    if (is_start == 0 && is_delta == 0) { return 0; }
-    var idx = _json_extract_int(data, dlen, "index", 5);
-    var hdr[SB_HDR];
-    var buf[512];
+    var is_start = _sse_type_is(data, dlen, "content_block_start");
+    var is_stop = 0;
+    if (is_start == 0 && _sse_type_is(data, dlen, "content_block_delta") == 0) {
+        is_stop = _sse_type_is(data, dlen, "content_block_stop");
+        if (is_stop == 0) { return 0; }
+    }
+    var top = _json_ws(data, dlen, 0);
+    var at = _json_own_value(data, dlen, top, "index", 5);
+    var idx = 0;
+    if (at >= 0) { idx = atoi(data + at); }
+    if (is_stop == 1) { return _anthropic_call_end(cfd, model, st, outcome_tool_known(st, idx)); }
+    var own[16];
     if (is_start == 1) {
-        if (_cmp_substr(data, dlen, "tool_use", 8) < 0) { return 0; }
-        var idb[16];
-        var nmb[16];
-        var idf = _json_obj_str_field_in(data, dlen, "id", 2, &idb);
-        var nmf = _json_obj_str_field_in(data, dlen, "name", 4, &nmb);
-        if (idf == 0 || nmf == 0) { return 0; }
-        outcome_tool_started(st, idx);             # 2.8.0: fragments for this index may now be forwarded
-        var sb = _tool_chunk_sb(&hdr, &buf, load64(idf + 8) + load64(nmf + 8));
+        var block = _json_own_value(data, dlen, top, "content_block", 13);
+        if (_oc_own_str(data, dlen, block, "type", 4, &own) == 0 || _span_is(&own, "tool_use") == 0) { return 0; }
+        var idf[16];
+        var nmf[16];
+        if (_oc_own_str(data, dlen, block, "id", 2, &idf) == 0
+          || _oc_own_str(data, dlen, block, "name", 4, &nmf) == 0) { return 0; }
+        var call = outcome_tool_started(st, idx);  # 2.8.0: fragments for this index may now be forwarded
+        if (call == 0) { return 0; }
+        var input = _json_own_value(data, dlen, block, "input", 5);
+        if (input >= 0 && _says_nothing(data, dlen, input) == 0) {
+            var ie = _json_value_end(data, dlen, input);
+            store64(call + TC_INPUT, _mem_keep_a(req_arena(), data + input, ie - input));
+        }
+        var hdr[SB_HDR];
+        var buf[512];
+        var sb = _tool_chunk_sb(&hdr, &buf, load64(&idf + 8) + load64(&nmf + 8));
         str_builder_add_cstr(sb, "[{\"index\":");
-        str_builder_add_int(sb, idx);
+        str_builder_add_int(sb, load64(call + TC_NUMBER));
         str_builder_add_cstr(sb, ",\"id\":\"");
-        sb_add_bytes(sb, load64(idf), load64(idf + 8));
+        sb_add_bytes(sb, load64(&idf), load64(&idf + 8));
         str_builder_add_cstr(sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-        sb_add_bytes(sb, load64(nmf), load64(nmf + 8));
+        sb_add_bytes(sb, load64(&nmf), load64(&nmf + 8));
         str_builder_add_cstr(sb, "\",\"arguments\":\"\"}}]");
         if (_sse_tool_chunk(cfd, model, sb_cstr(sb)) < 0) { return 0 - 1; }
         return 1;
     }
-    var pjb[16];
-    var pjf = _json_obj_str_field_in(data, dlen, "partial_json", 12, &pjb);
-    if (pjf == 0) { return 0; }
+    var piece = _json_own_value(data, dlen, top, "delta", 5);
+    if (_oc_own_str(data, dlen, piece, "type", 4, &own) == 0 || _span_is(&own, "input_json_delta") == 0) { return 0; }
+    var pjf[16];
+    if (_oc_own_str(data, dlen, piece, "partial_json", 12, &pjf) == 0) { return 0; }
     # 2.8.0: arguments for a block whose START was never forwarded belong to no call — see outcome.cyr's tool
     # guard. Dropped and counted, never sent headerless.
-    if (outcome_tool_known(st, idx) == 0) {
+    var of = outcome_tool_known(st, idx);
+    if (of == 0) {
         outcome_note_orphan(st);
         return 0;
     }
-    var sb2 = _tool_chunk_sb(&hdr, &buf, load64(pjf + 8));
-    str_builder_add_cstr(sb2, "[{\"index\":");
-    str_builder_add_int(sb2, idx);
-    str_builder_add_cstr(sb2, ",\"function\":{\"arguments\":\"");
     # partial_json is already escaped to fit the event string — emit verbatim.
-    sb_add_bytes(sb2, load64(pjf), load64(pjf + 8));
-    str_builder_add_cstr(sb2, "\"}}]");
-    outcome_note_relayed(st, load64(pjf + 8));
-    if (_sse_tool_chunk(cfd, model, sb_cstr(sb2)) < 0) { return 0 - 1; }
+    return _anthropic_args_send(cfd, model, st, of, load64(&pjf), load64(&pjf + 8));
+}
+
+# A piece of the arguments of `call` (outcome.cyr TC_*), p[0..n), escaped already. Returns 1, or -1 once the client is
+# gone.
+fn _anthropic_args_send(cfd, model, st, call, p, n) {
+    var hdr[SB_HDR];
+    var buf[512];
+    var sb = _tool_chunk_sb(&hdr, &buf, n);
+    str_builder_add_cstr(sb, "[{\"index\":");
+    str_builder_add_int(sb, load64(call + TC_NUMBER));
+    str_builder_add_cstr(sb, ",\"function\":{\"arguments\":\"");
+    sb_add_bytes(sb, p, n);
+    str_builder_add_cstr(sb, "\"}}]");
+    store64(call + TC_ARGS, load64(call + TC_ARGS) + n);
+    outcome_note_relayed(st, n);
+    if (_sse_tool_chunk(cfd, model, sb_cstr(sb)) < 0) { return 0 - 1; }
     return 1;
+}
+
+# The block of `call` is at its end, or that of no call, 0. Returns 0 when nothing was left to say, else as above.
+fn _anthropic_call_end(cfd, model, st, call) {
+    if (call == 0 || load64(call + TC_ARGS) > 0) { return 0; }
+    var args = load64(call + TC_INPUT);
+    if (args == 0) { return _anthropic_args_send(cfd, model, st, call, "{}", 2); }
+    var sb = sb_room_a(req_arena(), strlen(args) + 64);
+    _json_escape_into(sb, args, strlen(args));
+    return _anthropic_args_send(cfd, model, st, call, load64(sb), sb_len(sb));
+}
+
+# What an Anthropic event has to show: the text or the thinking of its own delta, or of a block that begins with some
+# (spans, empty for none). 2.15.5: they were looked for anywhere in it, so a tool's input or a server tool's result
+# with a `text` in it was given to the client as the answer.
+fn stream_text_anthropic(data, dlen, think, text) {
+    _oc_spans_clear(think, text);
+    var top = _json_ws(data, dlen, 0);
+    var from = _json_own_value(data, dlen, top, "delta", 5);
+    if (from < 0) {
+        from = _json_own_value(data, dlen, top, "content_block", 13);
+        var type[16];
+        if (_oc_own_str(data, dlen, from, "type", 4, &type) == 0) { return 0; }
+        if (_span_is(&type, "text") == 0 && _span_is(&type, "thinking") == 0) { return 0; }
+    }
+    _oc_own_str(data, dlen, from, "text", 4, text);
+    _oc_own_str(data, dlen, from, "thinking", 8, think);
+    return 0;
 }
 
 # An OpenAI-shaped tool_calls delta, passed through (`tc`, JSON). Returns 1, or -1 once the client is gone.
@@ -149,6 +210,77 @@ fn _sse_tool_pass(cfd, model, tc, st) {
     outcome_note_calls(st, tc);
     if (_sse_tool_chunk(cfd, model, tc) < 0) { return 0 - 1; }
     return 1;
+}
+
+# A server's calls (`tc`, a JSON array) in OpenAI's shape: `tc` itself when it has it, else a copy in `a` (2.15.5).
+#
+# - Each has its place among the reply's calls as `index`, by which a client tells them apart in a stream. A whole reply
+#   has none, and some servers' streams have none either, so two calls became one, or the client's error. `sent` is
+#   where the count of the stream's calls is, and 0 for a reply that is no stream. A piece with neither an id nor a name
+#   goes on with the last call.
+# - Its arguments are a string, not the object that some servers give.
+fn calls_openai(a, tc, sent) {
+    var n = strlen(tc);
+    var i = _json_ws(tc, n, 0);
+    if (i >= n || load8(tc + i) != 91) { return tc; }
+    var sb = 0;
+    var from = 0;
+    i = _json_ws(tc, n, i + 1);
+    while (i < n && load8(tc + i) == 123) {
+        var fun = _json_own_value(tc, n, i, "function", 8);
+        var args = _json_own_value(tc, n, fun, "arguments", 9);
+        if (args >= 0 && load8(tc + args) != 123) { args = 0 - 1; }
+        if (sent != 0) {
+            var at = _json_own_value(tc, n, i, "index", 5);
+            if (at >= 0 && load8(tc + at) >= 48 && load8(tc + at) <= 57) {
+                if (atoi(tc + at) >= load64(sent)) { store64(sent, atoi(tc + at) + 1); }
+            } else {
+                if (load64(sent) == 0 || _call_has(tc, n, i, "id", 2) == 1 || _call_has(tc, n, fun, "name", 4) == 1) {
+                    store64(sent, load64(sent) + 1);
+                }
+                if (sb == 0) { sb = sb_room_a(a, n + 128); }
+                if (at >= 0) {                                            # "index": null
+                    if (args >= 0 && args < at) {                         # which may be behind the function
+                        from = _call_args_text(sb, tc, n, from, args);
+                        args = 0 - 1;
+                    }
+                    sb_add_bytes(sb, tc + from, at - from);
+                    str_builder_add_int(sb, load64(sent) - 1);
+                    from = _json_value_end(tc, n, at);
+                } else {
+                    sb_add_bytes(sb, tc + from, i + 1 - from);
+                    str_builder_add_cstr(sb, "\"index\":");
+                    str_builder_add_int(sb, load64(sent) - 1);
+                    from = i + 1;
+                    if (load8(tc + _json_ws(tc, n, from)) != 125) { str_builder_putc(sb, ','); }
+                }
+            }
+        }
+        if (args >= 0) {
+            if (sb == 0) { sb = sb_room_a(a, n + 128); }
+            from = _call_args_text(sb, tc, n, from, args);
+        }
+        i = _json_next(tc, n, i);
+    }
+    if (sb == 0) { return tc; }
+    sb_add_bytes(sb, tc + from, n - from);
+    return sb_cstr(sb);
+}
+
+# tc[from..) up to the object at tc[args], and that as a string. Returns where the object ends.
+fn _call_args_text(sb, tc, n, from, args) {
+    var end = _json_value_end(tc, n, args);
+    sb_add_bytes(sb, tc + from, args - from);
+    str_builder_putc(sb, '"');
+    _json_escape_into(sb, tc + args, end - args);
+    str_builder_putc(sb, '"');
+    return end;
+}
+
+# 1 when the object at p[i] says something under `name`.
+fn _call_has(p, len, i, name, namelen) {
+    var v = _json_own_value(p, len, i, name, namelen);
+    return v >= 0 && _says_nothing(p, len, v) == 0;
 }
 
 # What one event says, as the client's chunks: the thinking first, then the text (spans, outcome.cyr). Returns 1 when
@@ -306,12 +438,18 @@ fn _responses_event(ctx, rs, data, dlen) {
     var reply = _json_own_value(data, dlen, 0, "response", 8);
     outcome_feed_responses(st, data, dlen, reply);
     if (failed == 1) {
+        dlen = key_hide(data, dlen, load64(ctx + 64));
         var why = _pe_own_text(req_arena(), data, dlen, _json_own_value(data, dlen, reply, "error", 5), "message", 7);
         if (strlen(why) == 0) { why = "the provider reported an error mid-stream but gave no message"; }
         _sse_error_chunk(cfd, model, st, 0, why);
-        hlog_error(why);
+        hlog_error_text(why);
     }
     return 0;
+}
+
+# What the error p[0..n) says, with *** for the route's key (2.15.5).
+fn _stream_error_said(ctx, p, n) {
+    return _sse_error_message(p, key_hide(p, n, load64(ctx + 64)));
 }
 
 # One event of a provider's stream, data[0..dlen) with a NUL after it, sent on as the client's chunks: `failed` is 1 for
@@ -332,9 +470,9 @@ fn _stream_event(ctx, data, dlen, failed) {
     # that actually bit: measured live, a request the non-streaming path answered fine came back from the
     # streaming path as `finish_reason:"stop"` with no content and NOTHING in hoosh's log. Forward it.
     if (failed == 1) {
-        var perr = _sse_error_message(data, dlen);
+        var perr = _stream_error_said(ctx, data, dlen);
         _sse_error_chunk(cfd, model, load64(ctx + 32), 0, perr);
-        hlog_error(perr);
+        hlog_error_text(perr);
         return 0;                                  # stop pulling: the provider is done talking
     }
     if (load64(ctx + 56) != 0) { return _responses_event(ctx, load64(ctx + 56), data, dlen); }
@@ -348,13 +486,10 @@ fn _stream_event(ctx, data, dlen, failed) {
     var ksp[16];
     store64(&ksp + 8, 0);
     if (prov == PROV_ANTHROPIC) {
-        # content_block_delta carries delta.text; other event types have no
-        # "text":"..." and extract to empty (skipped below).
-        _json_str_span(data, dlen, "text", 4, &tsp);
         # 2.5.0 extended thinking: a thinking_delta -> emit a `reasoning_content` chunk (separate from the answer
-        # content so the client can fold it). Empty on text/signature/message events. Only sent when the request
-        # enabled thinking (budget_tokens), so this is inert for a normal turn.
-        _json_str_span(data, dlen, "thinking", 8, &ksp);
+        # content so the client can fold it). Only sent when the request enabled thinking (budget_tokens), so this is
+        # inert for a normal turn.
+        stream_text_anthropic(data, dlen, &ksp, &tsp);
     } elif (prov == PROV_GOOGLE) {
         gemini_text(req_arena(), data, dlen, &ksp, &tsp);     # 2.13.2: every part, and which of them is thinking
     } else {
@@ -370,26 +505,31 @@ fn _stream_event(ctx, data, dlen, failed) {
         tools = _emit_anthropic_tool_delta(cfd, model, data, dlen, st);
     } else {
         # Gemini streams complete functionCall parts: the non-stream converter, each as one delta. OpenAI-compat
-        # tool_call deltas pass straight through.
+        # tool_call deltas pass straight through (calls_openai).
         var tc = 0;
         if (prov == PROV_GOOGLE) { tc = _gemini_tool_calls(data, dlen, ctx + 40); }
-        else { tc = _extract_openai_tool_calls(data, dlen); }
+        else {
+            tc = _extract_openai_tool_calls(data, dlen);
+            if (tc != 0) { tc = calls_openai(req_arena(), tc, ctx + 40); }
+        }
         if (tc != 0) { tools = _sse_tool_pass(cfd, model, tc, st); }
     }
     if (tools < 0) { return 0; }
     if (text + tools > 0) { store64(ctx + 24, SENT_ANSWER); }
     elif (load64(&ksp + 8) > 0 && load64(ctx + 24) == SENT_NONE) { store64(ctx + 24, SENT_THOUGHT); }
-    if (outcome_finish(st) == FIN_ERROR) { return _stream_broke(cfd, model, st, data, dlen, 0); }
+    if (outcome_finish(st) == FIN_ERROR) {
+        if (prov == PROV_GOOGLE) { return _stream_broke(ctx, data, dlen, FW_GEMINI); }
+        return _stream_broke(ctx, data, dlen, FW_OPENAI);
+    }
     return 1;
 }
 
 # The event p[0..n) ends its reply with a word for an error, and has no error beside it (2.14.2). Returns 0: nothing
 # more is to be read.
-fn _stream_broke(cfd, model, st, p, n, ollama) {
-    var fw[64];
-    var said = outcome_broke_text(req_arena(), outcome_finish_word(p, n, ollama, &fw));
-    _sse_error_chunk(cfd, model, st, 0, said);
-    hlog_error(said);
+fn _stream_broke(ctx, p, n, shape) {
+    var said = outcome_broke_said(req_arena(), p, key_hide(p, n, load64(ctx + 64)), shape);
+    _sse_error_chunk(load64(ctx), load64(ctx + 8), load64(ctx + 32), 0, said);
+    hlog_error_text(said);
     return 0;
 }
 
@@ -418,7 +558,7 @@ fn _remote_stream_cb(ctx, ev) {
 # empty reply, or the answer to a second, buffered request.
 fn _remote_stream_url(route, model, gen) {
     if (route_provider(route) == PROV_GOOGLE) {
-        return _gemini_url_stream(route_base_url(route), model, route_api_key(route));
+        return _gemini_url_stream(route_base_url(route), model);
     }
     if (route_provider(route) == PROV_OLLAMA) { return _provider_url(route_base_url(route), "/v1/chat/completions"); }
     return _provider_url(route_base_url(route), _chat_path(route, model, gen));
@@ -436,7 +576,11 @@ enum StreamEnd {
 # the connection was closed, when the provider said how it finished or the callback stopped it: at [DONE], at the
 # provider's own error, or because the client left. One that ends without a word of its end is cut even where HTTP
 # ended it, which a proxy does for a server behind it that died. Returns a STREAM_*.
+#
+# 2.15.5: a provider that said nothing for REMOTE_READ_MS is not asked again (provider.cyr _forward_lost), and the
+# caller knows it by a provider_last_error_status of 504. Else that is 0: a refusal's status is not known here.
 fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx) {
+    provider_err_reset();
     var sbody = _stream_body(route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
     var surl = _remote_stream_url(route, model, gen);
     stream_ctx_shape(ctx, on_responses(route, model, gen));
@@ -445,10 +589,17 @@ fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen,
     # stream kept ~6.4 MB resident on the never-freeing heap (measured: 16 → 592 MB over 90 streams).
     # The callback copies what it keeps (text, tool fields, usage) out of sandhi's event buffers, and
     # sres is read here, before a later remote call resets the arena.
+    var t0 = clock_now_ms();
     var sres = sandhi_http_stream_opts_a(_remote_arena(), surl, "POST", hdrs, sbody, strlen(sbody),
       &_remote_stream_cb, ctx, _remote_stream_opts(route));
     if (outcome_finish(load64(ctx + 32)) != FIN_NONE || sandhi_stream_stopped(sres) == 1) { return STREAM_WHOLE; }
-    return _stream_unfinished(sandhi_stream_events(sres) > 0);
+    var end = _stream_unfinished(sandhi_stream_events(sres) > 0);
+    var ms = clock_now_ms() - t0;
+    if ((end == STREAM_NONE || end == STREAM_CUT) && sandhi_stream_err(sres) == SANDHI_ERR_TIMEOUT
+      && ms >= REMOTE_READ_MS) {
+        _forward_lost(HTTP_LOST_SILENT, ms);
+    }
+    return end;
 }
 
 # The same under a span of its own (span.cyr, 2.15.0).
@@ -530,9 +681,9 @@ fn _local_ollama_line(ctx, p, n) {
     # 2.13.2: the provider's own error, {"error":"..."}. It was read for text, had none, and the reply ended as a whole
     # one.
     if (_sse_is_error_data(p, n) == 1) {
-        var said = _sse_error_message(p, n);
+        var said = _stream_error_said(ctx, p, n);
         _sse_error_chunk(cfd, model, st, 0, said);
-        hlog_error(said);
+        hlog_error_text(said);
         return LINE_LAST;
     }
     var tsp[16];       # 2.10.3: a token's span in the line (outcome.cyr stream_text_*), read with no copy
@@ -547,7 +698,7 @@ fn _local_ollama_line(ctx, p, n) {
     # left, and something an unauthenticated caller could do in a loop.
     if (_sse_text_chunks(cfd, model, st, &ksp, &tsp) < 0) { return LINE_LAST; }
     if (tc != 0 && _sse_tool_pass(cfd, model, tc, st) < 0) { return LINE_LAST; }
-    if (outcome_finish(st) == FIN_ERROR) { _stream_broke(cfd, model, st, p, n, 1); }
+    if (outcome_finish(st) == FIN_ERROR) { _stream_broke(ctx, p, n, FW_OLLAMA); }
     if (last == 1) { return LINE_LAST; }
     return LINE_DATA;
 }
@@ -562,16 +713,18 @@ fn _local_stream_run(bfd, ctx) {
     if (scr == 0) { return STREAM_NONE; }
     var rbuf = scr + SS_READ;
     var line = scr + SS_LINE;
-    var cap = SS_SIZE - SS_LINE - 1;
+    var cap = SS_CHUNK - SS_LINE - 1;
     var len = 0;
     var some = 0;
     var open = 1;
     while (open == 1) {
-        var n = upstream_read(bfd, rbuf, SS_LINE - SS_READ);
-        if (n <= 0) {
-            open = 0;
-            store8(rbuf, 10);
-            n = 1;
+        var n = upstream_read(bfd, rbuf, SS_LINE - SS_READ - 1);
+        if (n > 0) { n = stream_unchunk(scr + SS_CHUNK, rbuf, n); } else { open = 0; }
+        if (load64(scr + SS_CHUNK) == CHUNK_LAST) { open = 0; }
+        if (open == 0) {                   # its last line may have no line break
+            if (n < 0) { n = 0; }
+            store8(rbuf + n, 10);
+            n = n + 1;
         }
         var i = 0;
         while (i < n) {

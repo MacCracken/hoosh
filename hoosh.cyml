@@ -20,7 +20,7 @@ health_check_interval_secs = 30
 
 # Per-provider knobs live on each [[providers]] block:
 #   max_tokens_limit = 4096   # clamp any request asking for more (0/omit = no cap)
-#   rate_limit       = 600    # requests per minute (rust-old's rate_limit_rpm also works)
+#   rate_limit       = 600    # requests per minute (rust-old's rate_limit_rpm works too, until 3.0.0)
 #   tls_pinned_certs = "/etc/hoosh/provider-ca.pem"   # https only: trust ONLY this PEM bundle
 #   client_cert      = "/etc/hoosh/client.pem"        # https only: mTLS, with client_key
 #   client_key       = "/etc/hoosh/client.key"
@@ -49,7 +49,8 @@ health_check_interval_secs = 30
 # [[models]]
 # id = "claude-opus-5-5"
 # input_per_mtok = "4.00"
-# output_per_mtok = "20.00"
+# output_per_mtok = "20.00"        # without prices the table's stay, the higher one for long prompts too; an
+#                                  # embedding model needs both to have a cost ("0" will do for the output)
 # cached_input_per_mtok = "0.20"   # input the provider's prompt cache had (2.13.0); without it, the model's usual share
 # context = 1000000
 # max_output = 128000
@@ -83,7 +84,8 @@ health_check_interval_secs = 30
 # cache_ttl_secs = 300
 
 # Provider retry with jittered exponential backoff. Permanent failures (a 4xx
-# other than 408/429) are not retried. jitter_factor spreads a thundering herd:
+# other than 408/429) are not retried, nor a provider that said nothing for
+# 300 s, nor an answer that is too long. jitter_factor spreads a thundering herd:
 # the delay lands in [delay, delay + delay*jitter_factor].
 # [[retry]]
 # max_retries = 3
@@ -94,7 +96,9 @@ health_check_interval_secs = 30
 # Context compaction — trim history to fit the model's context window.
 # The budget is (model context window x compaction_threshold); keep_last_messages
 # floors the retained tail so a conversation is never stripped to nothing. The
-# system message is always preserved.
+# first system or developer message is always preserved; a later one is trimmed
+# as any other message is. In a long run of tool calls the user's task is kept
+# too, and fewer than keep_last_messages when it would not fit beside them.
 # [context]
 # enabled = true
 # compaction_threshold = 0.8
@@ -122,7 +126,9 @@ health_check_interval_secs = 30
 # Bearer-token auth. A LIST — issue a token per consumer and rotate by adding
 # the new one before retiring the old. Omit this section entirely and hoosh
 # serves unauthenticated (fine on loopback; pair with `bind` above before
-# exposing the gateway off-host).
+# exposing the gateway off-host). A section that gives no token is refused, at
+# the start and on a reload (2.15.5); `tokens = []` lets every caller in, with a
+# warning. Up to 32 tokens; the log says when there are more.
 # [[auth]]
 # tokens = ["consumer-a-key", "consumer-b-key"]
 
@@ -134,8 +140,9 @@ health_check_interval_secs = 30
 
 # Operational logging (stderr). Levels: fatal, error, warn, info, debug, trace.
 # Default is info. The CLI banner / `info` / `help` output stays on stdout.
-# NOTE: double-bracket form — the parser only honors [[table]] sections today
-# (single-bracket support is a queued improvement), matching [[budgets]] below.
+# [logging] and [[logging]] are read alike, as every section here is; only
+# [[providers]], [[budgets]], [[models]], [[warming]] and [[dlp_pattern]] are
+# read more than once.
 [[logging]]
 level = "info"
 
@@ -161,10 +168,11 @@ max_entries = 1000
 ttl_secs = 300     # entry lifetime; 0 disables expiry (entries live until evicted)
 enabled = true
 
-# Prompt compression — collapse whitespace in message content before sending,
-# shaving tokens without changing meaning (runs of spaces/tabs/newlines, incl.
-# \n \t \r escapes, become a single space; leading/trailing trimmed). Off by
-# default; applied before context compaction when enabled.
+# Prompt compression — collapse whitespace in every text of a message before
+# sending, a tool call's arguments included (runs of spaces/tabs/newlines, incl.
+# \n \t \r escapes, become a single space; leading/trailing trimmed), so not for
+# content whose spaces or line breaks count, such as code. Off by default;
+# applied before context compaction when enabled.
 # [compression]
 # enabled = true
 
@@ -172,6 +180,7 @@ enabled = true
 # are instant before traffic arrives. Each [[warming]] fires one inference at
 # startup (synchronous; opt-in). A client hits the warmed entry by POSTing the
 # canonical body: {"model":"<model>","messages":[{"role":"user","content":"<prompt>"}]}
+# Left out when there are [[auth]] tokens: each has cached answers of its own.
 # [[warming]]
 # model = "gpt-4o-mini"
 # prompt = "What is the capital of France?"
@@ -196,11 +205,19 @@ enabled = true
 # Policy: restricted content (SSN, credit card, API key, AWS/GitHub token) is
 # blocked (403); confidential content (US phone) is forced to a local provider
 # (blocked if none serves the model); internal (email, IPv4) and public pass.
+# A local provider is one of a local type (Ollama, vLLM, ...) over http, or over
+# https at localhost or a loopback, private or link-local address. One over https
+# with any other name or address is taken for a hosted one (2.15.5). Over http a
+# name is trusted, and the log says so when the config is read.
 # [dlp]
 # enabled = true
 # default_level = "public"
 
 # --- Token budget pools ---
+# A reload keeps what a pool has used, and gives it the capacity written here
+# (2.15.5: until then it set the used tokens back to 0). To let a pool that is
+# used up go on, raise its capacity and reload. Without [[storage]] a restart
+# begins every pool at 0; with it the count is kept over restarts too.
 
 [[budgets]]
 name = "default"

@@ -31,9 +31,11 @@ var HTTP_RESP_MOST = 8388608;
 # host's copy, a 32-byte digit buffer and the 32-byte record.
 var LOCAL_HTTP_SLOT = 7;
 var LH_RESP = 0;         # the parsed response record, 32 bytes (lib/http.cyr's _http_parse_into), 64 reserved
-var LH_HDR = 64;         # the request header, LH_HDR_CAP bytes
+const LH_LOST = 32;      # 2.15.5: why the last request had no answer (http_lost)
+const LH_WASTE = 64;     # 2.15.5: what this request's attempts took that gave no answer (FWST_*)
+var LH_HDR = 128;        # the request header, LH_HDR_CAP bytes
 const LH_HDR_CAP = 8192; # 2.13.4: 2048 until a key went in it, and a signed token can be longer than that
-var LH_BUF = 64 + 8192;  # the response, HTTP_RESP_CAP + 1 bytes
+var LH_BUF = 128 + 8192; # the response, HTTP_RESP_CAP + 1 bytes
 
 fn _local_http_scratch() {
     var b = thread_local_get(LOCAL_HTTP_SLOT);
@@ -45,13 +47,15 @@ fn _local_http_scratch() {
     return b;
 }
 
-# A local stream's buffers: the backend's response head (4096), each read (4096) and the line being assembled
-# (65536). provider.cyr reads the head, then handle_chat_stream reads the body; the two never overlap.
+# A local stream's buffers: the backend's response head (4096), each read (4096), the line being assembled (65536), and
+# where its chunks are (stream_unchunk). provider.cyr reads the head, then handle_chat_stream reads the body; the two
+# never overlap.
 var STREAM_SCRATCH_SLOT = 8;
 var SS_HDR = 0;
 var SS_READ = 4096;
 var SS_LINE = 8192;
-var SS_SIZE = 8192 + 65536;
+var SS_CHUNK = 8192 + 65536;
+var SS_SIZE = 8192 + 65536 + 16;
 
 fn stream_scratch() {
     var b = thread_local_get(STREAM_SCRATCH_SLOT);
@@ -83,14 +87,14 @@ fn _req_put(p, end, s, n) {
 
 fn _req_puts(p, end, s) { return _req_put(p, end, s, strlen(s)); }
 
-# 1 when a route's key can be written: there is one, and no byte of it is under `least`. A line feed at its end, as a
+# 1 when a route's key can be written: there is one, and no byte of it is a control. A line feed at its end, as a
 # file read into the environment has, would end the header; sandhi leaves such a key out of an https request too.
-fn _key_writes(key, least) {
+fn _key_writes(key) {
     if (key == 0) { return 0; }
     if (load8(key) == 0) { return 0; }
     var i = 0;
     while (load8(key + i) != 0) {
-        if ((load8(key + i) & 255) < least) { return 0; }
+        if ((load8(key + i) & 255) < 32) { return 0; }
         i = i + 1;
     }
     return 1;
@@ -101,31 +105,20 @@ fn _key_writes(key, least) {
 fn _req_put_key(p, end, route) {
     if (route == 0) { return p; }
     var key = route_api_key(route);
-    if (route_provider(route) == PROV_GOOGLE || _key_writes(key, 32) == 0) { return p; }
+    if (_key_writes(key) == 0) { return p; }
     if (route_provider(route) == PROV_ANTHROPIC) {
         p = _req_puts(p, end, "x-api-key: ");
         p = _req_puts(p, end, key);
         p = _req_puts(p, end, "\r\nanthropic-version: ");
         p = _req_puts(p, end, anthropic_api_version());
+    } elif (route_provider(route) == PROV_GOOGLE) {          # 2.15.5: it was in the query, and so in what repeats a URL
+        p = _req_puts(p, end, "x-goog-api-key: ");
+        p = _req_puts(p, end, key);
     } else {
         p = _req_puts(p, end, "Authorization: Bearer ");
         p = _req_puts(p, end, key);
     }
     return _req_puts(p, end, "\r\n");
-}
-
-# Gemini's key, which goes in the query of `path`.
-fn _req_put_query_key(p, end, route, path) {
-    if (route == 0) { return p; }
-    if (route_provider(route) != PROV_GOOGLE || _key_writes(route_api_key(route), 33) == 0) { return p; }
-    var mark = "?key=";
-    var i = 0;
-    while (load8(path + i) != 0) {
-        if (load8(path + i) == 63) { mark = "&key="; }
-        i = i + 1;
-    }
-    p = _req_puts(p, end, mark);
-    return _req_puts(p, end, route_api_key(route));
 }
 
 # The head of a request to an http server: `path` after the path of `base_url` (urlparse.cyr url_base_len), and the key
@@ -139,7 +132,6 @@ fn _build_req_header(buf, method, base_url, path, host, route, body_len, cap) {
     p = _req_puts(p, end, " ");
     p = _req_put(p, end, base_url + at, url_base_len(base_url, path) - at);
     p = _req_puts(p, end, path);
-    p = _req_put_query_key(p, end, route, path);
     p = _req_puts(p, end, " HTTP/1.0\r\nHost: ");
     p = _req_puts(p, end, host);
     p = _req_puts(p, end, "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ");
@@ -154,26 +146,265 @@ fn _build_req_header(buf, method, base_url, path, host, route, body_len, cap) {
     return p - buf;
 }
 
+# ── Where an answer ends (2.15.5) ──
+# Before, an answer was whatever had come when the reading ended, however it ended. So a server that died in the middle
+# of one, a client that left while it came and 300 s of silence each gave half an answer, or none, as a whole one, which
+# was then cached; and a server that leaves its connection open was waited for after its last byte. Now an answer ends
+# where its Content-Length says, or at its last chunk, and only one that says neither ends with its connection.
+#
+# What is known of one while it is read, AW_SIZE bytes, 0 at first:
+const AW_HEAD = 0;       # where its body begins, once its head is in
+const AW_KIND = 8;       # how its end is known, an ANSWER_*
+const AW_END = 16;       # where its body ends: by its length, or what there is of its chunks
+const AW_AT = 24;        # how far it was looked at: for the end of the head, then up to the next chunk's size
+const AW_SIZE = 32;
+enum AnswerEnd {
+    ANSWER_CLOSE  = 0;   # when the connection is closed
+    ANSWER_LENGTH = 1;
+    ANSWER_CHUNKS = 2;
+}
+
+# 1 when all of the answer is in buf[0..total), else 0, to be asked again when there is more. Its body then ends at
+# w + AW_END, with its chunks put together.
+fn _answer_whole(buf, total, w) {
+    if (load64(w + AW_HEAD) == 0) {
+        var i = load64(w + AW_AT);
+        while (i + 4 <= total && memeq(buf + i, "\r\n\r\n", 4) == 0) { i = i + 1; }
+        store64(w + AW_AT, i);
+        if (i + 4 > total) { return 0; }
+        var head = i + 4;
+        store64(w + AW_HEAD, head);
+        store64(w + AW_AT, head);
+        store64(w + AW_END, head);
+        if (req_has_transfer_encoding(buf, head) == 1) {
+            store64(w + AW_KIND, ANSWER_CHUNKS);
+        } else {
+            var len = req_content_length(buf, head);          # 0 for none too, and -1 for one that is no number
+            var empty = _head_has(buf, head, "content-length:", 15) == 1 || _stream_status(buf, head) == 204;
+            if (len > 0 || (len == 0 && empty)) {
+                store64(w + AW_KIND, ANSWER_LENGTH);
+                store64(w + AW_END, head + len);
+            }
+        }
+    }
+    if (load64(w + AW_KIND) == ANSWER_CHUNKS) { return _answer_chunks(buf, total, w); }
+    return load64(w + AW_KIND) == ANSWER_LENGTH && total >= load64(w + AW_END);
+}
+
+# 1 when the head h[0..n) has a line that begins with `name`, given in lower case.
+fn _head_has(h, n, name, nlen) {
+    var i = 0;
+    while (i + nlen < n) {
+        if (load8(h + i) == 10 && _hdr_ci_eq(h + i + 1, name, nlen) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The chunks that have come, put together where the body begins. 1 at the last one, which has no bytes. A server may
+# send its answer so although it was asked in HTTP/1.0, and through 2.15.4 the sizes were read as part of the text.
+fn _answer_chunks(buf, total, w) {
+    var at = load64(w + AW_AT);
+    while (at < total) {
+        var size = 0;
+        var i = at;
+        while (i < total && size < 0x10000000000 && _dlp_hex_val(load8(buf + i)) >= 0) {
+            size = size * 16 + _dlp_hex_val(load8(buf + i));
+            i = i + 1;
+        }
+        if (i == at) {
+            # No size: at the front, it says that it comes in chunks, and does not. Further on it is something else that
+            # was written into it, and the answer has no end.
+            if (at == load64(w + AW_HEAD)) { store64(w + AW_KIND, ANSWER_CLOSE); }
+            return 0;
+        }
+        while (i < total && load8(buf + i) != 10) { i = i + 1; }
+        if (i == total) { return 0; }                  # not all of its line
+        i = i + 1;
+        if (size == 0) { return 1; }
+        if (size + 2 > total - i) { return 0; }
+        var end = load64(w + AW_END);
+        memmove(buf + end, buf + i, size);
+        store64(w + AW_END, end + size);
+        at = i + size + 2;
+        store64(w + AW_AT, at);
+    }
+    return 0;
+}
+
+# ── A stream that comes in chunks (2.15.5) ──
+# As the answers above, a stream may, though it was asked for in HTTP/1.0. Its sizes were taken for lines of the stream,
+# which did no harm where each stood between two events. A server or a proxy that cuts by size puts them inside one, and
+# that one was lost: a whole answer could be an empty one that had ended well.
+#
+# Where the stream is, two words: a CHUNK_*, and how much of a chunk is to come, or its size while that is read.
+enum StreamChunk {
+    CHUNK_NONE  = 0;     # it does not come in chunks
+    CHUNK_FIRST = 1;     # nothing has come
+    CHUNK_SIZE  = 2;     # in a size
+    CHUNK_LINE  = 3;     # in what follows one on its line
+    CHUNK_DATA  = 4;
+    CHUNK_TAIL  = 5;     # in the line break behind a chunk
+    CHUNK_LAST  = 6;     # the chunk with no bytes was there: the stream is at its end
+}
+
+# A stream begins, whose head is h[0..n).
+fn stream_chunks_begin(w, h, n) {
+    store64(w, CHUNK_NONE);
+    if (req_has_transfer_encoding(h, n) == 1) { store64(w, CHUNK_FIRST); }
+    store64(w + 8, 0);
+    return 0;
+}
+
+# What has come, p[0..n), without what is not the stream's own. Returns how many bytes that leaves at p.
+fn stream_unchunk(w, p, n) {
+    var st = load64(w);
+    if (st == CHUNK_NONE) { return n; }
+    if (st == CHUNK_FIRST) {
+        # it says that it comes in chunks, and does not: "data:" begins with two hex digits
+        var d = 0;
+        while (d < n && _dlp_hex_val(load8(p + d)) >= 0) { d = d + 1; }
+        var c0 = 13;
+        if (d < n) { c0 = load8(p + d); }
+        if (d == 0 || (c0 != 13 && c0 != 10 && c0 != ';' && c0 != 32)) {
+            store64(w, CHUNK_NONE);
+            return n;
+        }
+        st = CHUNK_SIZE;
+    }
+    var left = load64(w + 8);
+    var i = 0;
+    var to = 0;
+    while (i < n && st != CHUNK_LAST) {
+        if (st == CHUNK_DATA) {
+            var some = left;
+            if (some > n - i) { some = n - i; }
+            memmove(p + to, p + i, some);
+            to = to + some;
+            i = i + some;
+            left = left - some;
+            if (left == 0) { st = CHUNK_TAIL; }
+        } else {
+            var c = load8(p + i);
+            i = i + 1;
+            if (st == CHUNK_SIZE && _dlp_hex_val(c) >= 0 && left < 0x10000000000) {
+                left = left * 16 + _dlp_hex_val(c);
+            } elif (c != 10) {
+                if (st == CHUNK_SIZE) { st = CHUNK_LINE; }
+            } elif (st == CHUNK_TAIL) {
+                st = CHUNK_SIZE;
+            } elif (left == 0) {
+                st = CHUNK_LAST;
+            } else {
+                st = CHUNK_DATA;
+            }
+        }
+    }
+    store64(w, st);
+    store64(w + 8, left);
+    return to;
+}
+
+# Why this thread's last http_req_route had no answer, for whoever would ask again (provider.cyr _forward_lost).
+enum HttpLost {
+    HTTP_LOST_NONE   = 0;     # it could not be sent, or the server closed without a word
+    HTTP_LOST_CUT    = 1;     # some of the answer is missing
+    HTTP_LOST_SILENT = 2;     # the server said nothing for HTTP_IO_TIMEOUT_S
+    HTTP_LOST_LONG   = 3;     # the answer is longer than HTTP_RESP_MOST
+}
+
+fn http_lost() {
+    var scr = _local_http_scratch();
+    if (scr == 0) { return HTTP_LOST_NONE; }
+    return load64(scr + LH_LOST);
+}
+
+# `why` for http_lost, and the 0 that http_req_route returns with it.
+fn _http_lost_set(why) {
+    var scr = _local_http_scratch();
+    if (scr != 0) { store64(scr + LH_LOST, why); }
+    return 0;
+}
+
+# ── What a request took that was not answered (2.15.5) ──
+# A reply that ends with a word for an error, or has nothing in it, is none, and is asked for again. The provider has
+# counted its tokens all the same, and says how many: through 2.15.4 it was an empty answer, and they were in every
+# count. Kept with the thread until the handler, which knows the pool, takes them (pricing.cyr cost_record_waste).
+enum ForwardWaste {
+    FWST_COUNT  = 0;     # how many attempts
+    FWST_PTOK   = 8;
+    FWST_CTOK   = 16;
+    FWST_CREAD  = 24;    # of the prompt's, read from the provider's cache, and written to it
+    FWST_CWRITE = 32;
+    FWST_COST   = 40;    # in micro-USD
+    FWST_SIZE   = 48;
+}
+
+fn _forward_waste() {
+    var scr = _local_http_scratch();
+    if (scr == 0) { return 0; }
+    return scr + LH_WASTE;
+}
+
+# A request begins. What another left, whose handler did not get to it, is not its own.
+fn forward_waste_none() {
+    var w = _forward_waste();
+    if (w != 0) { memset(w, 0, FWST_SIZE); }
+    return 0;
+}
+
+fn forward_waste_add(ptok, ctok, cread, cwrite, cost) {
+    var w = _forward_waste();
+    if (w == 0) { return 0; }
+    store64(w + FWST_COUNT, load64(w + FWST_COUNT) + 1);
+    store64(w + FWST_PTOK, load64(w + FWST_PTOK) + ptok);
+    store64(w + FWST_CTOK, load64(w + FWST_CTOK) + ctok);
+    store64(w + FWST_CREAD, load64(w + FWST_CREAD) + cread);
+    store64(w + FWST_CWRITE, load64(w + FWST_CWRITE) + cwrite);
+    store64(w + FWST_COST, load64(w + FWST_COST) + cost);
+    return 0;
+}
+
 # HTTP request to the http:// backend named by base_url, with an arbitrary
 # method (GET/POST/DELETE). Connects to the URL's host:port — NOT a hardcoded
 # localhost — so LAN/remote http backends (e.g. an Ollama box at 192.168.x.y)
 # are reachable. body may be 0 with body_len 0 for bodyless methods. Returns
 # the parsed response (status, body, length: http_status / http_body /
 # http_body_len), in this thread's scratch block like its body, or 0. A body too
-# long for that block is in the request arena (HTTP_RESP_MOST).
+# long for that block is in the request arena (HTTP_RESP_MOST). 0 is every answer
+# that is not all there too (2.15.5), unless it is a refusal: http_lost says why.
 fn http_req_local(method, base_url, path, body, body_len) {
-    return _http_req(0, method, base_url, path, body, body_len);
+    return _http_req(0, method, base_url, path, body, body_len, HTTP_IO_TIMEOUT_S);
 }
 
 # The same to a route's server, with its key (2.13.4: an http server was sent none).
 fn http_req_route(route, method, path, body, body_len) {
-    return _http_req(route, method, route_base_url(route), path, body, body_len);
+    return _http_req(route, method, route_base_url(route), path, body, body_len, HTTP_IO_TIMEOUT_S);
 }
 
-fn _http_req(route, method, base_url, path, body, body_len) {
+# A route's server is asked whether it is there (health.cyr). It has less time than a chat (2.15.5): one that hung was
+# asked for 300 s, and nobody else meanwhile. But a server that does one thing at a time says nothing while it writes a
+# long answer, and is not to be taken for dead: the three misses that withdraw it take the 300 s a chat may be silent.
+var HTTP_PROBE_S = 100;
+fn http_probe_route(route, path) {
+    return _http_req(route, "GET", route_base_url(route), path, 0, 0, HTTP_PROBE_S);
+}
+
+# A request is sent: 1, or 0 when it was not and the server has nothing to say about it. One that refuses a request by
+# its head, for its length or its key, may close with the rest unread. Its answer is there to be read all the same
+# (2.15.5: the client was told that nobody could be reached, and the megabytes were sent again).
+fn _http_send(fd, hdr, hlen, body, body_len) {
+    # 2.13.2: through http_write_all, since a body with an image in it is longer than one write may take.
+    if (http_write_all(fd, hdr, hlen) == 0 && http_write_all(fd, body, body_len) == 0) { return 1; }
+    return fd_wait_ready(fd, 0, 1000) > 0;
+}
+
+fn _http_req(route, method, base_url, path, body, body_len, wait_s) {
+    _http_lost_set(HTTP_LOST_NONE);
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0; }
     var fd = _sr_v;
+    sys_fcntl(fd, F_SETFD, FD_CLOEXEC);     # 2.15.5: not for a program that a tool starts meanwhile
     var hbuf[256];
     var host = url_host_in(base_url, &hbuf, 256);
     # 2.5.3: bounded connect + read/write. rust-old had connect_timeout(10s) and
@@ -185,18 +416,15 @@ fn _http_req(route, method, base_url, path, body, body_len) {
         sock_close(fd);
         return 0;
     }
-    sock_set_recv_timeout(fd, HTTP_IO_TIMEOUT_S, 0);
-    sock_set_send_timeout(fd, HTTP_IO_TIMEOUT_S, 0);
+    sock_set_recv_timeout(fd, wait_s, 0);
+    sock_set_send_timeout(fd, wait_s, 0);
+    sock_set_nodelay(fd, 1);        # 2.15.5: the body goes with the head, not a round trip later (upstream_read_tls)
     var scr = _local_http_scratch();
     if (scr == 0) { sock_close(fd); return 0; }
     var hdr = scr + LH_HDR;
     var hlen = _build_req_header(hdr, method, base_url, path, host, route, body_len, LH_HDR_CAP);
     if (hlen < 0) { sock_close(fd); return 0; }
-    # 2.13.2: through http_write_all, since a body with an image in it is longer than one write may take.
-    if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
-        sock_close(fd);
-        return 0;
-    }
+    if (_http_send(fd, hdr, hlen, body, body_len) == 0) { sock_close(fd); return 0; }
     # One byte of headroom: the read cap stays at HTTP_RESP_CAP, but
     # jsonlite's extractors do `store8(body + len, 0)` on the returned span,
     # which lands one past the allocation when a provider fills the buffer
@@ -205,11 +433,17 @@ fn _http_req(route, method, base_url, path, body, body_len) {
     var rbuf = scr + LH_BUF;
     var cap = HTTP_RESP_CAP;
     var total = 0;
+    var aw[AW_SIZE];
+    memset(&aw, 0, AW_SIZE);
+    var whole = 0;
     var n = 1;
-    while (n > 0 && total < cap) {
+    while (n > 0 && total < cap && whole == 0) {
         n = upstream_read(fd, rbuf + total, cap - total);      # 2.13.2: clientwatch.cyr
-        if (n > 0) { total = total + n; }
-        if (total == cap && body_len > 0 && cap < HTTP_RESP_MOST) {
+        if (n > 0) {
+            total = total + n;
+            whole = _answer_whole(rbuf, total, &aw);
+        }
+        if (total == cap && whole == 0 && body_len > 0 && cap < HTTP_RESP_MOST) {
             var longer = stream_line_grow(req_arena(), rbuf, cap);
             if (longer != 0) {
                 rbuf = longer;
@@ -218,12 +452,30 @@ fn _http_req(route, method, base_url, path, body, body_len) {
         }
     }
     sys_close(fd);
-    if (total == 0) { return 0; }
-    # A response that reached the cap was truncated mid-body; parsing it yields
-    # silent garbage, so refuse it instead.
-    if (total >= cap) { return 0; }
+    if (whole == 1) {
+        total = load64(&aw + AW_END);
+    } elif (_answer_refuses(rbuf, load64(&aw + AW_HEAD)) == 0) {
+        if (n == 0 - EAGAIN) { return _http_lost_set(HTTP_LOST_SILENT); }
+        if (total == 0) { return 0; }
+        # A response that reached the cap was truncated mid-body; parsing it yields
+        # silent garbage, so refuse it instead.
+        if (total >= cap) { return _http_lost_set(HTTP_LOST_LONG); }
+        if (n < 0 || load64(&aw + AW_HEAD) == 0 || load64(&aw + AW_KIND) != ANSWER_CLOSE) {
+            return _http_lost_set(HTTP_LOST_CUT);
+        }
+    } elif (load64(&aw + AW_KIND) == ANSWER_CHUNKS && load64(&aw + AW_END) > load64(&aw + AW_HEAD)) {
+        total = load64(&aw + AW_END);
+    }
     store8(rbuf + total, 0);
     return _http_parse_into(scr + LH_RESP, rbuf, total);
+}
+
+# 1 when the head h[0..n) is in and its status is not one of success. It is the answer then, whatever is missing of its
+# body: a refusal is final or worth another try by its status, and half a reason is better than none.
+fn _answer_refuses(h, n) {
+    if (n == 0) { return 0; }
+    var st = _stream_status(h, n);
+    return st != 0 && (st < 200 || st >= 300);
 }
 
 # HTTP POST to the http:// backend named by base_url. Returns
@@ -246,6 +498,7 @@ fn _http_open(route, base_url, path, body, body_len) {
     var _sr_t, _sr_v = tcp_socket();
     if (is_ok(_sr_t) == 0) { return 0 - 1; }
     var fd = _sr_v;
+    sys_fcntl(fd, F_SETFD, FD_CLOEXEC);     # 2.15.5: as in _http_req
     var hbuf[256];
     var host = url_host_in(base_url, &hbuf, 256);
     if (net_connect_nb(fd, host_addr(host), url_port(base_url), HTTP_CONNECT_TIMEOUT_MS) != 0) {
@@ -257,24 +510,24 @@ fn _http_open(route, base_url, path, body, body_len) {
     # backend has genuinely stopped talking.
     sock_set_recv_timeout(fd, HTTP_IO_TIMEOUT_S, 0);
     sock_set_send_timeout(fd, HTTP_IO_TIMEOUT_S, 0);
+    sock_set_nodelay(fd, 1);        # 2.15.5: as in _http_req
     var scr = _local_http_scratch();
     if (scr == 0) { sock_close(fd); return 0 - 1; }
     var hdr = scr + LH_HDR;
     var hlen = _build_req_header(hdr, "POST", base_url, path, host, route, body_len, LH_HDR_CAP);
     if (hlen < 0) { sock_close(fd); return 0 - 1; }
-    if (http_write_all(fd, hdr, hlen) != 0 || http_write_all(fd, body, body_len) != 0) {
-        sock_close(fd);
-        return 0 - 1;
-    }
+    if (_http_send(fd, hdr, hlen, body, body_len) == 0) { sock_close(fd); return 0 - 1; }
     return fd;
 }
 
 # Skip HTTP response headers on a streaming fd.
-# Returns offset into buf where body starts, or -1.
+# Returns offset into buf where body starts, or a negative number: -EAGAIN when the server said nothing for so long
+# that the read gave up, else -1.
 fn stream_skip_headers(fd, buf, buf_sz) {
     var total = 0;
     while (total < buf_sz - 1) {
         var n = upstream_read(fd, buf + total, 1);
+        if (n == 0 - EAGAIN) { return n; }          # 2.15.5: nothing for HTTP_IO_TIMEOUT_S
         if (n <= 0) { return 0 - 1; }
         total = total + 1;
         if (total >= 4) {
@@ -292,15 +545,19 @@ fn stream_skip_headers(fd, buf, buf_sz) {
 
 # The body of a refusal on a streaming fd, past its head hdr[0..hlen): up to `cap` bytes of what its Content-Length
 # says, or of what comes before the connection closes. Returns how many. 2.13.4: it was one read, which is the first
-# piece of a body that a server sends in two: half an error, with the reason in the other half.
+# piece of a body that a server sends in two: half an error, with the reason in the other half. 2.15.5: or up to the
+# last of its chunks, without their sizes; a server that then left its connection open was waited for.
 fn stream_refusal_body(fd, hdr, hlen, buf, cap) {
     var want = req_content_length(hdr, hlen);
+    if (want == 0 && _head_has(hdr, hlen, "content-length:", 15) == 1) { return 0; }
     if (want <= 0 || want > cap) { want = cap; }
+    var w[16];
+    stream_chunks_begin(&w, hdr, hlen);
     var total = 0;
-    while (total < want) {
+    while (total < want && load64(&w) != CHUNK_LAST) {
         var n = upstream_read(fd, buf + total, want - total);
         if (n <= 0) { return total; }
-        total = total + n;
+        total = total + stream_unchunk(&w, buf + total, n);
     }
     return total;
 }

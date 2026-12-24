@@ -2,9 +2,9 @@
 #
 # Mirrors rust-old/src/events.rs: a majra TypedPubSub carrying the four
 # ProviderEvent kinds. The bus is the pub/sub substrate (publish count tracked,
-# ready for in-process/external consumers); since hoosh's loop is synchronous and
-# a never-drained subscriber channel would fill and block a publish, hoosh's own
-# observability is a bounded **recent-events ring** exposed at GET
+# ready for in-process/external consumers); since nothing in hoosh reads a
+# subscriber channel, and one that is never drained would fill and block a
+# publish on a worker, hoosh's own observability is a bounded **recent-events ring** exposed at GET
 # /v1/events/recent — events are appended there as they publish.
 
 var EVENT_RING_MAX = 128;

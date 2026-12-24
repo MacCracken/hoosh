@@ -155,3 +155,9 @@ and hoosh subscribes nothing to it: a subscriber would have to copy the payload 
 The span is the request's now, and what it waited for are spans under it, streams and embeddings included; a provider is sent the
 id of the attempt that asked it. They go out as OTLP/JSON or as protobuf, over cyrius's `lib/protobuf.cyr`. All of it is
 [ADR 023](023-a-request-is-a-tree-of-spans.md).
+
+## Update (2.15.5): what a span costs at most
+
+A text in a span is 1 KB at most; a client's model name of some megabytes was copied whole. An embeddings request has its tokens in its span
+and in `/metrics`. An export has a deadline of 10 to 30 seconds: a collector that took the connection and said nothing ended the export of
+spans for good. A batch that is given up is lost, and the log says so.

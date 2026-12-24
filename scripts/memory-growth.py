@@ -240,10 +240,11 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
                    newline=bool(req.get("stream")))
 
 
-# --sweep: every endpoint but the ones that stop or change the gateway: (path, the JSON to POST or None).
+# --sweep: every endpoint but the ones that stop or change the gateway: (path, the JSON to POST or None), and a browser's
+# preflight (2.15.5), whose path begins with its method.
 CHAT = '{"model": "llama3", "messages": [{"role": "user", "content": "sweep @"}]}'
 SWEEP = [
-    ("/v1/health", None), ("/v1/health/providers", None), ("/v1/health/heartbeat", None), ("/v1/models", None),
+    ("OPTIONS /v1/chat/completions", None), ("/v1/health", None), ("/v1/health/providers", None), ("/v1/health/heartbeat", None), ("/v1/models", None),
     ("/v1/models/catalog", None), ("/api/tags", None), ("/v1/costs", None), ("/v1/audit", None), ("/v1/cache/stats", None),
     ("/v1/tools/list", None), ("/v1/events/recent", None), ("/v1/tokens/pools", None), ("/v1/queue/status", None),
     ("/v1/hardware", None), ("/v1/hardware/models", None), ("/v1/hardware/compatible-models", None),
@@ -276,10 +277,13 @@ SWEEP = [
 def sweep(url, used):
     """What each endpoint's requests keep: 100 of them after 80 that warm it up."""
     for path, body in SWEEP:
+        verb, _, path = path.rpartition(" ")
+
         def ask(i):
             data = body.replace("@", str(i)).encode() if body else None
+            r = urllib.request.Request(url + path.replace("@", str(i)), data=data, method=verb or None)
             try:
-                with urllib.request.urlopen(url + path.replace("@", str(i)), data=data, timeout=20) as r:
+                with urllib.request.urlopen(r, timeout=20) as r:
                     r.read()
                     return r.status
             except urllib.error.HTTPError as e:
@@ -289,7 +293,7 @@ def sweep(url, used):
             ask(1000 + i)
         was = used()
         codes = {ask(2000 + i) for i in range(100)}
-        print(f"{(used() - was) / 100:10.0f} bytes  {'POST' if body else 'GET '} {path} {ascii(body or '')[1:-1][:60]}  -> {', '.join(map(str, sorted(codes)))}")
+        print(f"{(used() - was) / 100:10.0f} bytes  {verb or ('POST' if body else 'GET ')} {path} {ascii(body or '')[1:-1][:60]}  -> {', '.join(map(str, sorted(codes)))}")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):

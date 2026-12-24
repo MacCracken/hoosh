@@ -70,6 +70,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   gone      (2.13.2) a client that leaves before the provider's first byte, or while one is silent: its request is dropped,
             is not asked again, and the worker is free; seven at once do not stop the gateway. One that waits is kept.
             docs/development/issues/archived/2026-12-22-thoth-a-client-that-has-left-is-not-seen-before-the-first-byte.md
+  inbound   (2.15.5) a request read whole and within its time: a head in pieces, one that is as long as may be and one longer,
+            a body that does not come, with a token and without, 16 connections that say nothing, a preflight's memory, and
+            a process with no descriptor left.
+  programs  (2.15.5) a program that a tool starts has none of the gateway's sockets.
   gemini    (2.13.2) a tool loop on a Gemini route, against a stub with Google's rules, over TLS and plain HTTP: the call
             and its result go as functionCall and functionResponse, with the call's thought signature, from the client
             or from hoosh's memory; a tool's words are never the user's.
@@ -103,10 +107,31 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   budget    (2.15.3) a chat that its token pool has no room for, and twelve at once in one with room for three.
   reload    (2.15.3) requests beside one reload after another: none without a token is let in, none with one is refused, none
             gets past a [[dlp_pattern]], and no worker is lost.
+  lost      (2.15.5) an answer that its provider cut is an error, asked for again and in no cache; one that is all there is
+            not waited for, though its connection stays open; one in chunks is put together; one over the cap is asked for
+            once; and no prompt is sent twice because another provider's connection waits.
+  rests     (2.15.5) a reload that turns the health probe or the hardware detection off leaves the gateway at rest, and one
+            that turns them on is heard.
+  config    (2.15.5) a config that is refused, at the start and by both ways to reload, which leave the running one whole;
+            what a reload keeps of a token pool, and the catalog of a route it brought; what the log says of a config; where
+            confidential content may go when a provider of a local type is a hosted one.
   levels    (2.14.0) reasoning_effort on an Ollama route, against stubs that take and refuse `think` as four versions of
             Ollama do (0.9, 0.14, 0.22, 0.40), with the catalog and without, buffered and streamed, over plain HTTP and
             TLS: every request is answered, a model thinks as asked or as near as it can, and what was refused once is
             not sent again.
+  tenants   (2.15.5) two tokens and a cache: no item of a batch is answered from another token's cached answers, nor is what it was
+            told kept among them, whoever its worker served last; an async batch is read and cancelled only by the token that
+            posted it; a reload that moves a token in the list leaves it its own. [[warming]] with tokens and without.
+  shared    (2.15.5) sync batches on two workers: none waits for another client's chat, all are answered while every worker is in
+            one, and 3,000 waiting in the queue are served one after another.
+  says      (2.15.5) what a provider's reply says is the reply's own: its counts and its end, whatever a tool call's arguments
+            have in them; a Gemini word for a failure is an error, buffered and streamed, and is not cached; the route's key is
+            in no error and no log, however a provider quotes it. What a provider is told: the settings of a bare prompt, a tool
+            with no description or parameters. What it is not told is in the log, once. Over plain HTTP and over TLS.
+  found     (2.15.5) what the review of that release's fixes found: a config with a quote missing or that cannot be opened is
+            refused; a secret with a line end, or none; what a reply that failed took, and what Grok thought, is counted;
+            warming's prompt as it was written; pool names; a rate limit over a reload; answers and streams in chunks of
+            any size; a refusal that comes early; two requests on one connection; a provider or a collector that is slow.
   tentib    (2.14.0) temperature and top_p on a tentib route, on a model file whose tokens have known probabilities:
             how often each comes is its probability, buffered and streamed, and without either the reply is greedy.
 
@@ -121,6 +146,9 @@ import math
 import os
 import random
 import re
+import resource
+import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -278,8 +306,19 @@ def self_signed(folder):
     return pem
 
 
+def trusting(crt):
+    """The start of a command line that runs the rest with `crt` as the only certificate the system trusts, for that process
+    alone: it is mounted over the system's in a namespace of its own. None where that is not allowed."""
+    real = next((os.path.realpath(f) for f in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt",
+                                               "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem") if os.path.exists(f)), None)
+    if real is None or shutil.which("unshare") is None:
+        return None
+    start = ["unshare", "-Urm", "sh", "-c", 'mount --bind "$1" "$2" && shift 2 && exec "$@"', "sh", crt, real]
+    return start if subprocess.run(start + ["true"], capture_output=True).returncode == 0 else None
+
+
 class Gateway:
-    def __init__(self, binary, cfg_body, env=None, probe_secs=0):
+    def __init__(self, binary, cfg_body, env=None, probe_secs=0, trust=None):
         self.probe_secs = probe_secs
         probe = Server(("127.0.0.1", 0), ErrorStub)
         self.port = probe.server_address[1]
@@ -289,7 +328,7 @@ class Gateway:
         self.cfg = os.path.join(self.tmp.name, "hoosh.cyml")
         self.write_config(cfg_body)
         self.log = open(os.path.join(self.tmp.name, "gateway.log"), "w")
-        self.proc = subprocess.Popen([binary, "serve", "-p", str(self.port), "-c", self.cfg],
+        self.proc = subprocess.Popen((trusting(trust) if trust else []) + [binary, "serve", "-p", str(self.port), "-c", self.cfg],
                                      stdout=self.log, stderr=self.log, env={**os.environ, **(env or {})})
         for _ in range(100):
             try:
@@ -378,6 +417,13 @@ def run_errors(binary):
         st, raw = gw.req("/v1/hardware/cost", {"quantization": "int8"})
         doc = strict(raw)
         check(st == 400 and doc is not None and '"70b"' in doc["error"]["message"], "hardware cost: hoosh's own quote")
+        for path in ("placement", "simulate", "cost"):
+            asked = {"model_params": 7000000000, "model": "7b"}
+            named = dict((q, strict(gw.req("/v1/hardware/" + path, dict(asked, quantization=q))[1])) for q in ("fp32", "INT8"))
+            check(all(q.lower() in json.dumps(doc).lower() for q, doc in named.items()), f"hardware {path}: planned as asked ({named})")
+            st, raw = gw.req("/v1/hardware/" + path, dict(asked, quantization="int9"))
+            check(st == 400 and "fp32/fp16" in raw.decode(), f"hardware {path}: a quantization that is none is refused ({st} {raw[:80]})")
+            check(gw.req("/v1/hardware/" + path, dict(asked, quantization=None))[0] == 200, f"hardware {path}: null is none given")
         st, raw = gw.req("/v1/hardware/training-estimate", {"method": "lora"})
         doc = strict(raw)
         check(st == 400 and doc is not None and '"7b"' in doc["error"]["message"], "training estimate: hoosh's own quote")
@@ -1297,7 +1343,8 @@ class SpliceStub(http.server.BaseHTTPRequestHandler):
             code = 500
         out = json.dumps({"message": {"role": "assistant", "content": "ok"}, "done": True, "done_reason": "stop",
                           "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
-                          "content": [{"type": "text", "text": "ok"}]}).encode()
+                          "content": [{"type": "text", "text": "ok"}],
+                          "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
@@ -1970,6 +2017,11 @@ def run_batches(binary):
         st, doc = submit(said)
         check(st == 200 and mine(doc["results"], said), f"a batch of 64: each item its own answer, in order ({st})")
         check(submit(said + ["one more 1"])[0] == 400 and submit([])[0] == 400, "65 are refused, and none")
+        good = [{"model": "m", "messages": [{"role": "user", "content": s}]} for s in ("first 1", "last 2")]
+        st, raw = gw.req("/v1/batch", {"requests": [good[0], None, 7, "x", [good[0]], good[1]]})
+        got = [(r["index"], r["status"], (r["body"].get("choices") or [{"message": {"content": None}}])[0]["message"]["content"]) for r in (strict(raw) or {"results": []})["results"]]
+        check(got == [(0, 200, echo_of("first 1"))] + [(i, 400, None) for i in (1, 2, 3, 4)] + [(5, 200, echo_of("last 2"))],
+              f"what is no request is refused in its own place, and the next keeps its index ({st} {got or raw[:200]})")
         # Batches come and go from six clients, their memory used again by the next: four poll theirs, two wait.
         wrong, ids = [], []
 
@@ -2559,7 +2611,7 @@ class KeyedStub(http.server.BaseHTTPRequestHandler):
     def _asked(self, req):
         path, _, query = self.path.partition("?")
         keys = {"bearer": self.headers.get("Authorization"), "x-api-key": self.headers.get("x-api-key"),
-                "query": dict(p.partition("=")[::2] for p in query.split("&")).get("key")}
+                "x-goog-api-key": self.headers.get("x-goog-api-key"), "query": dict(p.partition("=")[::2] for p in query.split("&")).get("key")}
         self.server.seen.append((self.command, path, {k: v for k, v in keys.items() if v is not None}))
         want = self.server.want
         if want is not None and {k: v for k, v in keys.items() if v is not None} != want:
@@ -2615,7 +2667,7 @@ class KeyedStub(http.server.BaseHTTPRequestHandler):
 
 def run_keyed(binary):
     print("keyed")
-    where = {"vllm": "bearer", "synapse": "bearer", "ollama": "bearer", "anthropic": "x-api-key", "google": "query"}
+    where = {"vllm": "bearer", "synapse": "bearer", "ollama": "bearer", "anthropic": "x-api-key", "google": "x-goog-api-key"}
     cases = [(kind, "/llm", "/llm", "K-1") for kind in where]
     # what base_url may end in, and the server it means
     cases += [("vllm", "/v1", "", "K-1"), ("vllm", "/llm/v1/", "/llm", "K-1"), ("ollama", "/", "", "K-1"), ("ollama", "/api", "", "K-1"),
@@ -2667,6 +2719,200 @@ def run_keyed(binary):
             gw.stop()
             stub.shutdown()
     folder.cleanup()
+
+
+class Keeper:
+    """A provider that keeps its connections open, as real ones do, and does with each request what its text says. `idle` is how
+    many seconds it lets a connection wait. It writes down each request: which connection it came on, with what key, and its
+    text."""
+
+    def __init__(self, tls=None, idle=None):
+        self.idle, self.asked, self.opened, self.open, self.lock = idle, [], 0, 0, threading.Lock()
+        self.tls = None
+        if tls:
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.load_cert_chain(tls)
+        self.sock = socket.create_server(("127.0.0.1", 0), backlog=128)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        try:
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self.tls:
+                c = self.tls.wrap_socket(c, server_side=True)
+            with self.lock:
+                self.opened += 1
+                self.open += 1
+                me = self.opened
+            try:
+                f, before = c.makefile("rb"), 0
+                while self.one(c, f, me, before):
+                    before += 1
+                    c.settimeout(self.idle)
+            finally:
+                with self.lock:
+                    self.open -= 1
+        except (OSError, ValueError):
+            pass
+        finally:
+            c.close()
+
+    def one(self, c, f, me, before):
+        first, head = f.readline(), {}
+        if not first:
+            return False                                 # hoosh closed it
+        path = first.split(b" ")[1].decode()
+        while (at := f.readline().strip()):
+            k, v = at.split(b":", 1)
+            head[k.decode().lower()] = v.strip().decode()
+        doc = json.loads(f.read(int(head["content-length"])))
+        text = doc["input"] if "input" in doc else doc["messages"][-1]["content"]
+        with self.lock:
+            self.asked.append((me, head.get("authorization"), text))
+        word = text.split()[0]
+        if word == "leaves" and before:                  # as a server whose timeout for the connection ran out just now
+            return False
+        if word == "drops":
+            return False
+        if word == "resets" and before:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return False
+        if word == "dies":                               # it had the prompt for a while, and then it was gone
+            time.sleep(1.3)
+            return False
+        if word.startswith("slow"):
+            time.sleep(0.15)
+        if doc.get("stream"):
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: " + json.dumps(
+                {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]}).encode() + b"\n\ndata: [DONE]\n\n")
+            return False
+        out = {"object": "list", "data": [{"index": 0, "embedding": [0.5, 1.5]}], "echo": text} if path.endswith("embeddings") else {
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        status = "200 OK"
+        if word == "refuses":
+            status, out = "400 Bad Request", {"error": {"message": "no " + text}}
+        body = json.dumps(out).encode()
+        more = "Connection: close\r\n" if word == "ends" else ""
+        if word == "chunks":
+            parts = [body[i:i + 7] for i in range(0, len(body), 7)]
+            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
+            for part in parts:
+                c.sendall(b"%x\r\n%s\r\n" % (len(part), part))
+            c.sendall(b"0\r\n\r\n")
+        else:
+            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{more}Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        return word != "ends" and "close" not in head.get("connection", "").lower()
+
+    def stop(self):
+        self.sock.close()
+
+
+def run_kept(binary):
+    """2.15.5: a buffered request goes out on the connection that an earlier one left open, and the client cannot tell."""
+    print("kept")
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        if trusting(pem + ".crt") is None:
+            print("  skipped: this system does not let a process have certificates of its own (the unit tests cover the rest)")
+            return
+        far, short, pinned = Keeper(pem), Keeper(pem, idle=0.3), Keeper(pem)
+        route = '[[providers]]\ntype = "openai"\nbase_url = "https://127.0.0.1:{}"\napi_key = "{}"\nmodels = ["{}"]\ncatalog = "static"\n{}\n'
+        gw = Gateway(binary, "[[retry]]\nmax_retries = 0\n\n" + route.format(far.port, "one", "a", "") + route.format(far.port, "two", "b", "")
+                     + route.format(short.port, "s", "short", "") + route.format(pinned.port, "p", "pinned", f'tls_pinned_certs = "{pem}.crt"\n'),
+                     trust=pem + ".crt")
+
+        def ask(text, model="a", stream=False):
+            st, raw = gw.req("/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": text}]})
+            if stream:
+                return st, text if text.encode() in raw else raw
+            return st, strict(raw)["choices"][0]["message"]["content"] if st == 200 else raw
+
+        def embed(text, model="a"):
+            st, raw = gw.req("/v1/embeddings", {"model": model, "input": text})
+            return st, strict(raw).get("echo") if st == 200 else raw
+
+        def seen(k, text):
+            return sum(t == text for _, _, t in k.asked)
+        try:
+            said, took = [], []
+            for i in range(5):
+                for how, text in ((ask, f"chat {i}"), (embed, f"embed {i}")):
+                    t0 = time.time()
+                    said.append(how(text) == (200, text))
+                    took.append(time.time() - t0)
+            check(all(said) and far.opened == 1, f"five chats and five embeddings, one connection ({said}, {far.opened})")
+            # the kernel here waits 40 ms with an acknowledgement, and a body held back for it comes no sooner
+            check(min(took[1:]) < 0.035, f"a request's body goes out with its head ({min(took[1:]) * 1000:.0f} ms)")
+            check(ask("for b", "b") == (200, "for b") and far.opened == 1 and far.asked[-1][1:] == ("Bearer two", "for b"),
+                  f"another route to that server shares it, and sends its own key ({far.asked[-1]}, {far.opened})")
+            check(ask("chunks of it") == (200, "chunks of it") and ask("next") == (200, "next") and far.opened == 1, "a chunked answer leaves it open")
+            check(ask("ends here") == (200, "ends here") and ask("after") == (200, "after") and far.opened == 2, "Connection: close is heeded")
+            st, raw = ask("refuses it")
+            check(st == 502 or st == 400, f"a refusal is a refusal ({st})")
+            check(b"no refuses it" in raw and ask("after that") == (200, "after that") and far.opened == 3, f"and its connection is not kept ({far.opened})")
+            for word in ("leaves", "resets"):
+                for how in (ask, embed):
+                    had, text = far.opened, f"{word} {how.__name__}"
+                    how("warm " + text)
+                    t0 = time.time()
+                    got, took = how(text), time.time() - t0
+                    check(got == (200, text) and seen(far, text) == 2 and took < 0.5,
+                          f"{text}: the server closes as the request comes: it goes to a new connection ({got}, {seen(far, text)}, {took:.2f} s)")
+            ts = [threading.Thread(target=ask, args=(f"slow-to-pair {i}",)) for i in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            check(far.open == 2 and ask("leaves both") == (200, "leaves both") and seen(far, "leaves both") == 2,
+                  f"with a second such connection waiting, that one is not tried ({seen(far, 'leaves both')})")
+            st, _ = ask("drops pinned", "pinned")
+            check(st == 502 and seen(pinned, "drops pinned") == 1, f"a pinned route's connection is new, so its failure is one ({st}, {seen(pinned, 'drops pinned')})")
+            for how in (ask, embed):
+                text = f"dies {how.__name__}"
+                how("warm " + text)
+                st, _ = how(text)
+                check(st == 502 and seen(far, text) == 1, f"{text}: a server that had the prompt for a second is not sent it again ({st}, {seen(far, text)})")
+            for i in range(4):
+                text = f"late {i}"
+                check(ask(text, "short") == (200, text) and seen(short, text) == 1 and short.opened == i + 1,
+                      f"{text}: a connection the server closed while it waited is not used ({short.opened})")
+                time.sleep(0.45)
+            had = far.opened
+            said = [ask(f"stream {i}", stream=True)[0] for i in range(3)]
+            check(said == [200] * 3 and far.opened == had + 3, f"a stream has a connection of its own ({far.opened - had})")
+            said = [ask(f"pin {i}", "pinned") for i in range(3)]
+            check(said == [(200, f"pin {i}") for i in range(3)] and pinned.opened == 4, f"and so has each request of a pinned route ({pinned.opened})")
+            had, wrong = far.opened, []
+
+            def many(n):
+                for i in range(25):
+                    text = f"slow {n} {i} " + "x" * (n * 977)
+                    got = (ask if (n + i) % 2 else embed)(text, "ab"[n % 2])
+                    if got != (200, text):
+                        wrong.append((n, i, str(got)[:80]))
+            ts = [threading.Thread(target=many, args=(n,)) for n in range(16)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            keys = {(k, "ab"[int(t.split()[1]) % 2]) for _, k, t in far.asked if t.startswith("slow ")}
+            check(not wrong and keys == {("Bearer one", "a"), ("Bearer two", "b")} and far.opened - had <= 16,
+                  f"16 at once, 400 in all: each its own answer and key, over {far.opened - had} connections ({wrong[:2]})")
+            check(gw.proc.poll() is None, "the gateway stayed up")
+        finally:
+            gw.stop()
+            for k in (far, short, pinned):
+                k.stop()
 
 
 def run_ends(binary):
@@ -2889,7 +3135,8 @@ class ShapeStub(http.server.BaseHTTPRequestHandler):
 
 
 def gathered(raw):
-    """A stream as the message an OpenAI client builds from it: calls joined by their `index`."""
+    """A stream as the message an OpenAI client builds from it: calls joined by their `index`, which is a call's place
+    in the list (openai-python's accumulate_delta puts an entry there, or at the end)."""
     msg, calls, finish = {"role": "assistant", "content": "", "reasoning_content": ""}, {}, None
     for d in map(strict, sse_events(raw)):
         ch = d["choices"][0] if d and d.get("choices") else {}
@@ -2901,6 +3148,7 @@ def gathered(raw):
                 assert "id" not in c, "two calls under one index"
                 calls[c["index"]]["function"]["arguments"] += c["function"]["arguments"]
                 continue
+            assert c["index"] == len(calls), f"call {len(calls)} has index {c['index']}"
             calls[c["index"]] = {k: v for k, v in c.items() if k != "index"}
     if calls:
         msg["tool_calls"] = [calls[i] for i in sorted(calls)]
@@ -3626,7 +3874,10 @@ def run_broken(binary):
                               f"{name}, streamed: {want or 'the reply'} ({told}, {ends}, {text!r}, asked {BrokenStub.asked})")
                         if route == "ol" and tools:
                             ids = [(c["id"], c["function"]["name"]) for c in gathered(raw)[0]["tool_calls"]]
-                            check(ids == [("call_0", "create_file"), ("call_1", "tool0")], f"{name}, streamed: two calls, told apart ({ids})")
+                            # Over TLS its /v1 is asked, which has ids of its own; the calls of its /api/chat here have none (2.15.5).
+                            own = ids == [("call_0", "create_file"), ("call_1", "tool0")]
+                            made = [n for _, n in ids] == ["create_file", "tool0"] and len({i for i, _ in ids}) == 2 and all(i.startswith("hoosh_") for i, _ in ids)
+                            check(own if tls else made, f"{name}, streamed: two calls, told apart ({ids})")
                 with open(gw.log.name, "rb") as f:
                     log = f.read().decode("utf-8", "replace")
                 check(all(w in log for w in (NO_REASON, BROKE["message"], "aborted", "model runner has unexpectedly stopped")), f"{how}: the log has each")
@@ -3886,6 +4137,11 @@ def run_recommend(binary):
         check(code == 400 and strict(raw), "a count below 0 is a 400")
         code, raw = gw.req("/v1/cost/estimate", {"model": "gpt-5", "input_tokens": -1, "output_tokens": 5})
         check(code == 400 and strict(raw), "and so is one for /v1/cost/estimate")
+        for n in ("1e400", "99999999999999999999", "1000000000001"):
+            code, raw = gw.raw("/v1/cost/estimate", ('{"model":"gpt-5","input_tokens":%s,"output_tokens":5}' % n).encode())
+            check(code == 400 and b"cannot be above" in raw, f"nor is there a cost for {n} tokens ({code} {raw[:120]})")
+        code, raw = gw.req("/v1/cost/estimate", {"model": "gpt-5", "input_tokens": 10**12, "output_tokens": 10**12})
+        check(code == 200 and (strict(raw) or {}).get("estimated_cost_micro_usd") == 11250000000000, f"the most there is one for ({raw[:200]})")
         code, raw = gw.req("/v1/cost/recommend", {"input_tokens": 90000000, "max_output_tokens": 5})
         check(code == 404 and b"no capable model" in raw, "nothing fits: a 404")
     finally:
@@ -4301,10 +4557,10 @@ def run_levels(binary):
                 stub.shutdown()
 
 
-def tentib_file(path, weights):
+def tentib_file(path, weights, T=8, C=4, F=4):
     """A packed model (tentib's docs/architecture/001-packed-model-format.md) with no weights but its head's bias, so that
     every token has the same probabilities whatever came before: `weights` by byte, and next to nothing for the rest."""
-    V, T, C, F = 256, 8, 4, 4
+    V = 256
     body = struct.pack("<8s7Q", b"TENTIBPK", 1, 0, V, T, C, F, 1)
     for k, n in ((C, C),) * 4 + ((C, F), (F, C), (C, V)):
         packed = (k * n + 3) // 4
@@ -4369,8 +4625,1914 @@ def run_tentib(binary):
             gw.stop()
 
 
+class Slow:
+    """What run_inbound and run_programs ask: a provider that answers a chat with 'ok', and streams 'ok' at once to one whose
+    text has 'stream'. A text with 'hold' waits for it. asked: the texts it was sent."""
+    def __init__(self):
+        self.asked, self.go = [], threading.Event()
+        me = self
+
+        class Stub(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                text = doc["messages"][-1]["content"]
+                me.asked.append(text)
+                if "hold" in text:
+                    me.go.wait(20)
+                if doc.get("stream"):
+                    part = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
+                    end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    out = b"".join(b"data: " + json.dumps(d).encode() + b"\n\n" for d in (part, end)) + b"data: [DONE]\n\n"
+                else:
+                    out = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                      "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if doc.get("stream") else "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+        self.server = serve(Stub)
+        self.route = (f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{self.server.server_address[1]}"\n'
+                      'priority = 1\nmodels = ["m"]\ncatalog = "static"\n\n')
+
+
+def spoken(port, pieces, gap=0.0, wait=4.0, shut=False):
+    """Send each of `pieces` on one connection, `gap` seconds apart, then read to the end. (what came, seconds until its first byte,
+    or None for nothing within `wait`)."""
+    c = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    got, first = b"", None
+    try:
+        for i, p in enumerate(pieces):
+            if i and gap:
+                time.sleep(gap)
+            c.sendall(p)
+        if shut:
+            c.shutdown(socket.SHUT_WR)
+        t0 = time.time()
+        while True:
+            k = c.recv(65536)
+            if first is None:
+                first = time.time() - t0
+            if not k:
+                break
+            got += k
+    except OSError:
+        pass
+    finally:
+        c.close()
+    return got, first
+
+
+def status_of(raw):
+    return int(raw.split(b" ")[1]) if raw.startswith(b"HTTP/1.1 ") else None
+
+
+def run_inbound(binary):
+    """2.15.5: a request is read whole before it is judged, and within its time, whatever its client does."""
+    print("inbound")
+    slow = Slow()
+    gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n' + slow.route)
+
+    def chat_of(text, token=b"Authorization: Bearer k\r\n", more=b"", extra=0):
+        """(head, body) of a chat. `extra` is added to the length that the head says."""
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": text}]}).encode()
+        return (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n" + more + token
+                + b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (len(body) + extra), body)
+    try:
+        # A head in pieces: the token and the length count wherever they come.
+        head, body = chat_of("pieces")
+        for name, at in (("before the token", head.index(b"Authorization")), ("inside the token", head.index(b"Bearer") + 3),
+                         ("before the length", head.index(b"Content-Length")), ("before the blank line", len(head) - 2),
+                         ("inside the blank line", len(head) - 1), ("after it", len(head))):
+            got, _ = spoken(gw.port, [head[:at], head[at:] + body], 0.05)
+            check(status_of(got) == 200, f"a head cut {name}: 200 ({got[:60]})")
+        got, _ = spoken(gw.port, head.splitlines(True) + [body], 0.01)
+        check(status_of(got) == 200, f"a head sent line by line: 200 ({got[:60]})")
+        got, _ = spoken(gw.port, [head[i:i + 1] for i in range(len(head))] + [body])
+        check(status_of(got) == 200, f"a head sent byte by byte: 200 ({got[:60]})")
+        got, _ = spoken(gw.port, [head + body + head + body])
+        check(status_of(got) == 200 and got.count(b"HTTP/1.1 ") == 1, f"a second request behind the first: the first is answered ({got[:60]})")
+        lines = b"GET /v1/models HTTP/1.0\nAuthorization: Bearer k\n\n"
+        got, first = spoken(gw.port, [lines])
+        check(status_of(got) == 200 and first < 1, f"HTTP/1.0, lines that end in a bare LF: answered at once ({got[:60]}, {first})")
+
+        # The most a head may be.
+        start = b"GET /v1/models HTTP/1.1\r\nAuthorization: Bearer k\r\nX-Pad: "
+        for size, want in ((65535, 200), (65536, 431), (200000, 431)):
+            got, _ = spoken(gw.port, [start + b"p" * (size - len(start) - 4) + b"\r\n\r\n"])
+            check(status_of(got) == want, f"a head of {size} bytes: {want} ({got[:60]})")
+
+        # A body that does not come. The connection stays open, so an answer is one that did not wait for it.
+        head, body = chat_of("no token", token=b"")
+        got, first = spoken(gw.port, [head])
+        check(status_of(got) == 401 and first < 1, f"without a token, the body is not waited for: 401 ({got[:60]}, {first})")
+        for what in (b"GET /v1/health", b"POST /v1/health", b"GET /metrics", b"OPTIONS /v1/chat/completions"):
+            got, first = spoken(gw.port, [what + b" HTTP/1.1\r\nHost: x\r\nContent-Length: 60000\r\n\r\n{"])
+            want = 204 if what.startswith(b"OPT") else 200
+            check(status_of(got) == want and first < 1, f"nor by {what.decode()}, which needs none: {want} ({got[:60]}, {first})")
+        got, _ = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", b"{}"], 0.05)
+        check(status_of(got) == 200, f"and one whose body comes is answered as before ({got[:60]})")
+        head, body = chat_of("cut short", extra=10)
+        got, first = spoken(gw.port, [head + body], shut=True)
+        check(status_of(got) == 408 and "cut short" not in slow.asked, f"a body shorter than its length: 408, and no provider is asked ({got[:60]})")
+        # A client that stops half way through its head.
+        got, _ = spoken(gw.port, [b"GET /v1/health HTTP/1.0\r\n"], shut=True)
+        check(status_of(got) == 200, f"a GET without its blank line, from a client that closes its side: answered ({got[:60]})")
+        got, _ = spoken(gw.port, [b"POST /v1/costs/reset HTTP/1.0\r\nAuthorization: Bearer k\r\n"], shut=True)
+        check(status_of(got) == 408, f"a POST without it is not run: 408 ({got[:60]})")
+        got, first = spoken(gw.port, [b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + b"\x07" * 506])
+        check(first is not None and first < 1, f"a TLS client at this port is not waited for ({got[:60]}, {first})")
+
+        # Expect: the answer to who may not is not to go on.
+        ask = b"Expect: 100-continue\r\n"
+        head, body = chat_of("expected", more=ask)
+        got, _ = spoken(gw.port, [head, body], 0.2)
+        check(got.startswith(b"HTTP/1.1 100 ") and b"HTTP/1.1 200 " in got, f"Expect: 100-continue, with a token: told to go on, and answered ({got[:40]})")
+        got, _ = spoken(gw.port, [chat_of("expected", token=b"", more=ask)[0]])
+        check(status_of(got) == 401, f"and without: 401, not 100 ({got[:40]})")
+
+        # Connections that say nothing hold a worker for 5 seconds, not for 30.
+        mute = [socket.create_connection(("127.0.0.1", gw.port)) for _ in range(16)]
+        time.sleep(0.2)
+        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n"], wait=9)
+        check(status_of(got) == 200 and first < 8, f"behind 16 silent connections, health is answered in {first and round(first, 1)} s")
+        for c in mute:
+            c.close()
+
+        # A preflight keeps nothing. Each kept 720 bytes: 3000 are 2 MB.
+        def held():
+            with open(f"/proc/{gw.proc.pid}/status") as f:
+                return next(int(x.split()[1]) for x in f if x.startswith("VmRSS:"))
+
+        def preflights(n):
+            for _ in range(n):
+                spoken(gw.port, [b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n"])
+        preflights(500)
+        was = held()
+        preflights(3000)
+        check(held() - was < 1000, f"3000 preflights keep {held() - was} KB")
+    finally:
+        gw.stop()
+
+    # The process has no descriptor left for another client.
+    gw = Gateway(binary, slow.route)
+    try:
+        import resource
+        fds = len(os.listdir(f"/proc/{gw.proc.pid}/fd"))
+        resource.prlimit(gw.proc.pid, resource.RLIMIT_NOFILE, (fds + 4, resource.prlimit(gw.proc.pid, resource.RLIMIT_NOFILE)[1]))
+
+        def busy():
+            """Seconds of CPU the accepting thread has had."""
+            with open(f"/proc/{gw.proc.pid}/task/{gw.proc.pid}/stat") as f:
+                n = f.read().rsplit(")", 1)[1].split()
+            return (int(n[11]) + int(n[12])) / os.sysconf("SC_CLK_TCK")
+        many = [socket.create_connection(("127.0.0.1", gw.port)) for _ in range(12)]
+        time.sleep(0.3)
+        was = busy()
+        time.sleep(1.5)
+        spent = busy() - was
+        for c in many:
+            c.close()
+        got, first = spoken(gw.port, [b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n"], wait=8)
+        with open(gw.log.name) as f:
+            told = f.read().count("no file descriptor")
+        check(spent < 0.4 and status_of(got) == 200, f"with no descriptor left it waits, {spent:.2f} s of CPU in 1.5, and serves again after ({got[:40]})")
+        check(told == 1, f"and says so once ({told})")
+    finally:
+        gw.stop()
+        slow.server.shutdown()
+
+
+def run_programs(binary):
+    """2.15.5: a program that a tool starts gets none of the gateway's sockets."""
+    print("programs")
+    slow = Slow()
+    gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process"]\n\n' + slow.route)
+
+    def post(path, doc):
+        data = json.dumps(doc).encode()
+        return b"POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Length: %d\r\n\r\n" % (path.encode(), len(data)) + data
+
+    def program(secs):
+        """Start `sleep secs` through a tool, and return its pid and when it began."""
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "szal_exec", "arguments": {"command": "sleep", "args": [str(secs)]}}}
+        threading.Thread(target=spoken, args=(gw.port, [post("/v1/tools/call", call)]), kwargs={"wait": secs + 5}, daemon=True).start()
+        for _ in range(200):
+            for t in os.listdir(f"/proc/{gw.proc.pid}/task"):
+                try:
+                    with open(f"/proc/{gw.proc.pid}/task/{t}/children") as f:
+                        for pid in f.read().split():
+                            with open(f"/proc/{pid}/comm") as g:
+                                if g.read() == "sleep\n":
+                                    return int(pid), time.time()
+                except OSError:
+                    pass
+            time.sleep(0.01)
+        return None, time.time()
+    try:
+        # A chat whose provider keeps it waiting, and a stream that ends while the program runs.
+        waits = threading.Thread(target=spoken, args=(gw.port, [post("/v1/chat/completions", chat("hold 1") | {"model": "m"})]), kwargs={"wait": 20})
+        waits.start()
+        streamed = {}
+
+        def stream():
+            streamed["got"], _ = spoken(gw.port, [post("/v1/chat/completions", chat("hold 2", stream=True) | {"model": "m"})], wait=20)
+            streamed["end"] = time.time()
+        reads = threading.Thread(target=stream)
+        reads.start()
+        while len(slow.asked) < 2:
+            time.sleep(0.01)
+        pid, t0 = program(3)
+        time.sleep(0.2)                  # it has opened and closed its libraries
+        has = [os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd") if int(n) > 2] if pid else ["no program"]
+        check(not has, f"a program has nothing of the gateway's open ({sorted(has)})")
+        slow.go.set()
+        reads.join()
+        waits.join()
+        check(streamed["got"].endswith(b"data: [DONE]\n\n") and streamed["end"] - t0 < 2,
+              f"a client that reads its stream to the end has it before the program exits ({streamed['end'] - t0:.1f} s, {streamed['got'][-30:]})")
+        # A gateway that dies while a program runs can be started again at once.
+        pid, _ = program(3)
+        gw.proc.kill()
+        gw.proc.wait()
+        alive = pid and os.path.exists(f"/proc/{pid}")
+        gw.proc = subprocess.Popen([binary, "serve", "-p", str(gw.port), "-c", gw.cfg], stdout=gw.log, stderr=gw.log)
+        time.sleep(0.7)
+        check(alive and gw.proc.poll() is None and gw.req("/v1/health")[0] == 200, "a gateway that was killed starts again while the program runs")
+    finally:
+        slow.go.set()
+        gw.stop()
+        slow.server.shutdown()
+
+
+class Broken:
+    """A provider that does with its answer what the prompt's first word says, and writes down what it was asked."""
+
+    def __init__(self, tls=None):
+        self.asked, self.tls = [], None
+        if tls:
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.load_cert_chain(tls)
+        self.sock = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        try:
+            if self.tls:
+                c = self.tls.wrap_socket(c, server_side=True)
+            f, size = c.makefile("rb"), 0
+            if not f.readline():
+                return
+            while (line := f.readline().strip()):
+                if line.lower().startswith(b"content-length:"):
+                    size = int(line.split(b":")[1])
+            if size == 0:
+                self.asked.append("a probe")
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                return
+            doc = json.loads(f.read(size))
+            text = doc["input"] if "input" in doc else doc["messages"][-1]["content"]
+            self.asked.append(text)
+            self.answer(c, text)
+        except (OSError, ValueError):
+            pass
+        finally:
+            c.close()
+
+    def answer(self, c, text):
+        word = text.split()[0]
+        said = "x" * (9 << 20) if word == "long" else text
+        body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": said}, "finish_reason": "stop"}],
+                           "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        if word == "drops":
+            return
+        if word == "chunks":
+            c.sendall(head + b"Transfer-Encoding: chunked\r\n\r\n" + b"".join(
+                b"%x\r\n%s\r\n" % (len(body[i:i + 40]), body[i:i + 40]) for i in range(0, len(body), 40)) + b"0\r\n\r\n")
+        elif word == "refuses":
+            body = b'{"error":{"message":"no such thing"}}'
+            c.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        else:
+            whole = head + b"Content-Length: %d\r\n\r\n" % len(body) + body
+            if word == "later":
+                c.sendall(whole[:-40])
+                time.sleep(0.8)
+                whole = whole[-40:]
+            c.sendall(whole[:-40] if word == "cut" else whole)
+        if word in ("stays", "refuses"):
+            time.sleep(4)
+
+    def stop(self):
+        self.sock.close()
+
+
+def run_lost(binary):
+    """2.15.5: half an answer is no answer, one that is all there is not waited for, and one that is too long is asked for once."""
+    print("lost")
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        trust = pem + ".crt" if trusting(pem + ".crt") else None
+        near, far, warm = Broken(), Broken(pem), Keeper(pem)
+        route = '[[providers]]\ntype = "{}"\nbase_url = "{}://127.0.0.1:{}"\nmodels = ["{}"]\ncatalog = "static"\n\n'
+        gw = Gateway(binary, "[[retry]]\nmax_retries = 1\nbase_delay_ms = 10\nmax_delay_ms = 10\n\n" + route.format("vllm", "http", near.port, "near")
+                     + route.format("openai", "https", far.port, "far") + route.format("openai", "https", warm.port, "warm"), trust=trust)
+
+        def ask(text, model="near"):
+            """Its status, its text or why not, and the seconds it took."""
+            t0 = time.time()
+            st, raw = gw.req("/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": text}]})
+            doc = strict(raw)
+            said = raw if doc is None else doc["choices"][0]["message"]["content"] if st == 200 else doc["error"]["message"]
+            return st, said, time.time() - t0
+        try:
+            st, said, _ = ask("cut one")
+            check(st == 502 and "cut before it ended" in said and near.asked == ["cut one"] * 2, f"half an answer is asked for again, and is an error ({st}, {str(said)[:80]!r}, {near.asked})")
+            ask("cut one")
+            check(len(near.asked) == 4, f"... and is not in the cache ({len(near.asked)})")
+            leave(gw.port, "/v1/chat/completions", {"model": "near", "messages": [{"role": "user", "content": "later it ends"}]}, 0.3)
+            st, said, _ = ask("later it ends")
+            check((st, said) == (200, "later it ends") and near.asked.count("later it ends") == 2,
+                  f"... nor is what had come for a client that left ({st}, {str(said)[:80]!r}, {near.asked.count('later it ends')})")
+            st, raw = gw.req("/v1/embeddings", {"model": "near", "input": "cut two"})
+            check(st == 502 and strict(raw) is not None, f"half an embedding is an error ({st}, {raw[-60:]})")
+            st, said, took = ask("stays open")
+            check((st, said) == (200, "stays open") and took < 2, f"a server that leaves its connection open is not waited for ({st}, {took:.1f} s)")
+            st, said, took = ask("refuses it")
+            check(st == 502 and "no such thing" in said and took < 2, f"... nor is its refusal ({st}, {said!r}, {took:.1f} s)")
+            st, said, _ = ask("chunks of it")
+            check((st, said) == (200, "chunks of it"), f"an answer in chunks is put together ({st}, {str(said)[:80]!r})")
+            for model, k in (("near", near), ("far", far)):
+                if model == "far" and trust is None:
+                    print("  skipped: this system does not let a process have certificates of its own")
+                    break
+                st, said, _ = ask("long one", model)
+                check(st == 502 and "longer than 8 MiB" in said and k.asked.count("long one") == 1,
+                      f"{model}: an answer over the cap is asked for once, and the client is told ({st}, {said!r}, {k.asked.count('long one')})")
+            if trust:
+                ask("hello", "warm")
+                st, _, _ = ask("drops it", "far")
+                check(st == 502 and far.asked.count("drops it") == 2,
+                      f"a connection that waits for one provider has no prompt sent twice to another ({st}, {far.asked.count('drops it')} for two tries)")
+            check(gw.proc.poll() is None, "the gateway stayed up")
+        finally:
+            gw.stop()
+            for k in (near, far, warm):
+                k.stop()
+
+
+def run_rests(binary):
+    """2.15.5: an interval that a reload turns to 0 is not a loop without a rest, and one it turns on is heard."""
+    print("rests")
+    stub = Broken()
+    base = f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{stub.port}"\nmodels = ["m"]\ncatalog = "static"\n\n'
+    hardware = "[hardware]\ncache_ttl_secs = 1\nrefresh_interval_secs = {}\n"
+
+    def cpu(secs):
+        """How much of one core the gateway takes for so long."""
+        def used():
+            with open(f"/proc/{gw.proc.pid}/stat") as f:
+                return sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+        was = used()
+        time.sleep(secs)
+        return (used() - was) / secs
+
+    def reload(probe_secs, again_secs):
+        gw.probe_secs = probe_secs
+        gw.write_config(base + hardware.format(again_secs))
+        gw.req("/v1/admin/reload", {})
+
+    def heard(what, secs):
+        """How long until `what`, or None."""
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            if what():
+                return time.time() - t0
+            time.sleep(0.05)
+        return None
+
+    def detected():
+        gw.log.flush()
+        with open(gw.log.name) as f:
+            return "registry refreshed" in f.read()
+    gw = Gateway(binary, base + hardware.format(0))
+    try:
+        time.sleep(1.2)
+        check(stub.asked == [] and not detected(), f"with both at 0 nothing is probed or detected again ({len(stub.asked)})")
+        reload(1, 1)
+        check(heard(lambda: stub.asked, 4) is not None, "a reload that turns the health probe on is heard")
+        check(heard(detected, 4) is not None, "... and so is one for the hardware")
+    finally:
+        gw.stop()
+    gw = Gateway(binary, base + hardware.format(1), probe_secs=1)
+    try:
+        for probe, again, what in ((0, 1, "the health probe"), (1, 0, "the hardware"), (-5, 0, "both")):
+            reload(probe, again)
+            time.sleep(1.2)
+            share = cpu(1)
+            check(share < 0.5, f"a reload that turns {what} off leaves the gateway at rest ({share:.0%} of a core)")
+        del stub.asked[:]
+        time.sleep(1.2)
+        check(stub.asked == [], f"... and probes no more ({len(stub.asked)})")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.stop()
+class TurnStub(http.server.BaseHTTPRequestHandler):
+    """An OpenAI-shaped provider that numbers its answers, "no. 7 to <prompt>", and first waits as "wait <seconds>" in a prompt says."""
+    protocol_version = "HTTP/1.0"
+    asked = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        said = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"][-1]["content"]
+        TurnStub.asked.append(said)
+        n = len(TurnStub.asked)
+        wait = re.search(r"wait ([0-9.]+)", said)
+        time.sleep(float(wait.group(1)) if wait else 0)
+        raw = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": f"no. {n} to {said}"},
+                                       "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def turn_route(stub):
+    return (f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["*"]\n'
+            'catalog = "static"\n\n')
+
+
+def log_of(gw):
+    with open(gw.log.name) as f:
+        return f.read()
+
+
+def run_tenants(binary):
+    """2.15.5: what one token's requests are answered with, and what they start, is that token's: in the response cache, whichever
+    worker runs a batch's item and wherever a reload puts the token in the list, and for an async batch."""
+    print("tenants")
+    stub = serve(TurnStub)
+    tokens = "[[auth]]\ntokens = {}\n"
+    gw = Gateway(binary, turn_route(stub) + tokens.format('["alice", "bob"]'))
+
+    def ask(token, path, body=None):
+        r = urllib.request.Request(gw.url + path, data=None if body is None else json.dumps(body).encode(),
+                                   headers={"Authorization": f"Bearer {token}"} if token else {})
+        try:
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def body(said):
+        return {"model": "m", "messages": [{"role": "user", "content": said}]}
+
+    def text(raw):
+        return strict(raw)["choices"][0]["message"]["content"]
+
+    def one(token, said):
+        return text(ask(token, "/v1/chat/completions", body(said))[1])
+
+    def batch(token, *said, **more):
+        return ask(token, "/v1/batch", {"requests": [body(s) for s in said], **more})
+
+    def texts(raw):
+        return [r["body"] and r["body"]["choices"][0]["message"]["content"] for r in strict(raw)["results"]]
+
+    def every_worker_serves(token):
+        """Each of the 16 workers has served `token` last."""
+        ts = [threading.Thread(target=lambda i=i: one(token, f"wait 0.1 {token} {time.time()} {i}")) for i in range(16)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+    def ended(token, bid):
+        for _ in range(200):
+            st, raw = ask(token, "/v1/batch/" + bid)
+            if st != 200 or strict(raw)["status"] in ("completed", "cancelled"):
+                break
+            time.sleep(0.02)
+        return st, raw
+    try:
+        # A batch is run by whichever workers are free, and here all of them have served Bob last.
+        bobs = one("bob", "a question")
+        every_worker_serves("bob")
+        st, raw = batch("alice", *["a question"] * 8)
+        check(st == 200 and bobs not in texts(raw) and all(t.endswith("to a question") for t in texts(raw)),
+              f"no item of a batch is answered with what another token was told ({bobs!r}, {texts(raw)})")
+        every_worker_serves("bob")
+        alices = one("alice", "hers")
+        every_worker_serves("bob")
+        st, raw = batch("alice", *["hers"] * 8)
+        check(texts(raw) == [alices] * 8, f"each is with what its own token was told before ({alices!r}, {texts(raw)})")
+        every_worker_serves("bob")
+        batch("alice", *[f"in a batch {i}" for i in range(8)])
+        was = len(TurnStub.asked)
+        told = [one("bob", f"in a batch {i}") for i in range(8)]
+        check(len(TurnStub.asked) == was + 8, f"and what a batch was told is not another token's to be answered with ({told})")
+
+        # An async batch: its id cannot be guessed, and does not help anyone else.
+        every_worker_serves("bob")
+        st, raw = batch("alice", "a question", "a secret", **{"async": True})
+        bid = strict(raw)["id"]
+        st, raw = ended("alice", bid)
+        check(st == 200 and bobs not in texts(raw) and [t[-8:] for t in texts(raw)] == ["question", "a secret"],
+              f"an async batch's items are answered for the token that posted it ({st}, {texts(raw)})")
+        check(re.fullmatch("batch-[0-9a-f]{24}", bid) is not None, f"its id is 96 random bits ({bid})")
+        nobodys = ask("bob", "/v1/batch/batch-1")
+        check(nobodys[0] == 404 and ask("bob", "/v1/batch/" + bid) == nobodys, "to another token it is an id that nobody has")
+        st, raw = batch("alice", *[f"wait 0.3 {i}" for i in range(20)], **{"async": True})
+        bid2 = strict(raw)["id"]
+        check(bid2 != bid and ask("bob", f"/v1/batch/{bid2}/cancel", {}) == ask("bob", "/v1/batch/batch-1/cancel", {}) == nobodys,
+              "which it cannot cancel either")
+        st, raw = ended("alice", bid2)
+        check(strict(raw)["status"] == "completed" and None not in texts(raw), f"and the batch runs to its end ({strict(raw)['status']})")
+        check(ask(None, "/v1/batch/" + bid)[0] == 401, "without a token it is a 401")
+        st, raw = batch("alice", *[f"wait 0.2 x{i}" for i in range(20)], **{"async": True})
+        bid2 = strict(raw)["id"]
+        st, raw = ask("alice", f"/v1/batch/{bid2}/cancel", {})
+        check(st == 200 and strict(raw) == {"id": bid2, "status": "cancelling"} and strict(ended("alice", bid2)[1])["status"] == "cancelled",
+              "whoever posted it can")
+
+        # Alice's token goes, so Bob's is the first of the list, and a new one is where his was.
+        one("bob", "whose")
+        alices, bobs = one("alice", "whose"), one("bob", "whose")
+        gw.write_config(turn_route(stub) + tokens.format('["bob", "carol"]'))
+        check(ask("alice", "/v1/admin/reload", {})[0] == 200 and ask("alice", "/v1/models")[0] == 401, "a reload that takes a token away")
+        told = one("bob", "whose"), one("carol", "whose")
+        check(told[0] == bobs, f"leaves the next one its own cached answers ({told[0]!r}, {bobs!r}, {alices!r})")
+        check(told[1] not in (alices, bobs), f"and gives nobody's to the one in its place ({told[1]!r})")
+        check(ask("bob", "/v1/batch/" + bid) == nobodys, "nor the batches")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+
+    # [[warming]]: with tokens, nobody is answered from what it would cache.
+    warming = '[[warming]]\nmodel = "m"\nprompt = "warm me"\n\n'
+    for with_tokens in (False, True):
+        was = len(TurnStub.asked)
+        gw = Gateway(binary, turn_route(stub) + warming + (tokens.format('["alice"]') if with_tokens else ""))
+        try:
+            asked = TurnStub.asked[was:]
+            token = "alice" if with_tokens else None
+            r = urllib.request.Request(gw.url + "/v1/chat/completions", json.dumps(body("warm me")).replace(": ", ":").replace(", ", ",").encode(),
+                                       {"Authorization": f"Bearer {token}"} if token else {})
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                hit = resp.headers.get("X-Hoosh-Cache")
+            if with_tokens:
+                check(asked == [] and log_of(gw).count("cache warming: skipped") == 1,
+                      f"with tokens nothing is warmed, and the log says so once ({asked})")
+            else:
+                check(asked == ["warm me"] and hit == "HIT" and "skipped" not in log_of(gw), f"without, what is warmed is found ({asked}, {hit})")
+        finally:
+            gw.stop()
+    stub.shutdown()
+
+
+def run_shared(binary):
+    """2.15.5: a sync batch's items are run by its own worker and by those that are free, and by its own worker nothing else is."""
+    print("shared")
+    stub = serve(TurnStub)
+
+    class Few(Gateway):
+        def write_config(self, cfg_body):
+            super().write_config(cfg_body)
+            with open(self.cfg) as f:
+                text = f.read()
+            with open(self.cfg, "w") as f:
+                f.write(text.replace("[server]\n", "[server]\nworkers = 2\n", 1))
+
+    def body(said):
+        return {"model": "m", "messages": [{"role": "user", "content": said}]}
+
+    def send(path, doc):
+        raw = json.dumps(doc).encode()
+        c = socket.create_connection(("127.0.0.1", gw.port), timeout=20)
+        c.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
+        return c
+
+    def answer(c):
+        raw = b""
+        try:
+            while part := c.recv(65536):
+                raw += part
+        except OSError:
+            pass
+        c.close()
+        return strict(raw.partition(b"\r\n\r\n")[2])
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(hard, 8192)), hard))       # the gateway's too
+    gw = Few(binary, turn_route(stub) + "[cache]\nenabled = false\n")
+    try:
+        # Both workers are in the batch when a long chat comes. The first that is done with an item waits for the other's.
+        t0 = time.time()
+        c = send("/v1/batch", {"requests": [body("wait 0.4 a"), body("wait 1.2 b")]})
+        time.sleep(0.2)
+        other = send("/v1/chat/completions", body("wait 3 the chat of another"))
+        doc, took = answer(c), time.time() - t0
+        check([r["status"] for r in doc["results"]] == [200, 200] and took < 2.6, f"a batch does not wait for another client's chat ({took:.1f} s)")
+        check(answer(other)["choices"][0]["message"]["content"].endswith("the chat of another"), "which is answered in its turn")
+
+        # Every worker in a batch at once, more batches behind them, and chats between.
+        batches = [send("/v1/batch", {"requests": [body(f"wait 0.05 {k} {i}") for i in range(1 + k % 9)]}) for k in range(12)]
+        chats = [send("/v1/chat/completions", body(f"chat {k}")) for k in range(12)]
+        docs = [answer(c) for c in batches]
+        check(all(doc and [r["body"]["choices"][0]["message"]["content"].partition(" to ")[2] for r in doc["results"]]
+                  == [f"wait 0.05 {k} {i}" for i in range(1 + k % 9)] for k, doc in enumerate(docs)), "twelve batches on two workers: each its own answers")
+        check(all((doc := answer(c)) and doc["choices"][0]["message"]["content"].endswith(f"to chat {k}") for k, c in enumerate(chats)),
+              "and the chats between them too")
+
+        # Thousands of batches wait while both workers are held. Then one is free, with all of them in the queue.
+        held = [send("/v1/chat/completions", body("wait 3 long")), send("/v1/chat/completions", body("wait 1.2 less"))]
+        time.sleep(0.2)
+        many = [send("/v1/batch", {"requests": [{}, {}]}) for _ in range(3000 if hard >= 8192 else 100)]
+        good = sum(1 for c in many if (doc := answer(c)) and [r["status"] for r in doc["results"]] == [400, 400])
+        check(good == len(many) and gw.proc.poll() is None, f"{len(many)} batches in the queue are answered, one after another ({good}, exit {gw.proc.poll()})")
+        for c in held:
+            answer(c)
+        busy = "it is gone"
+        for _ in range(50 if gw.proc.poll() is None else 0):
+            busy = strict(gw.req("/v1/queue/status")[1])
+            if busy == {"queued": 0, "pending": 0, "processing": 1}:
+                break
+            time.sleep(0.05)
+        check(busy == {"queued": 0, "pending": 0, "processing": 1}, f"and nothing of them is left in it ({busy})")
+        t0 = time.time()
+        gw.proc.terminate()
+        gw.proc.wait(timeout=10)
+        check(gw.proc.returncode == 0 and time.time() - t0 < 2, f"a shutdown finds every job accounted for ({gw.proc.returncode}, {time.time() - t0:.1f} s)")
+    finally:
+        gw.stop()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        stub.shutdown()
+
+
+class SlowListStub(ListStub):
+    """Lists `mine` after `slow` seconds."""
+    slow = 0.0
+    mine = ["model-a"]
+    asked = 0
+
+    def do_GET(self):
+        type(self).asked += 1
+        time.sleep(self.slow)
+        self.answer({"object": "list", "data": [{"id": i, "object": "model"} for i in self.mine]})
+
+
+def run_config(binary):
+    """2.15.5: a config is looked over before any of it is in force; a refused one changes nothing, by either way to reload."""
+    print("config")
+    stub, far = serve(LongStub), serve(ListStub)
+
+    def route(port, kind="ollama", more=""):
+        return (f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{port}"\npriority = 1\nmodels = ["*"]\n'
+                f'catalog = "static"\n{more}\n')
+    good = route(stub.server_address[1])
+    auth = '[[auth]]\ntokens = ["secret"]\n\n'
+    dlp = '[dlp]\nenabled = true\n\n[[dlp_pattern]]\nname = "x"\npattern = "%s"\nlevel = "restricted"\n\n'
+    bad = {"a list that is not closed": (route(stub.server_address[1]).replace('["*"]', '["*"') + auth, "`models` in [providers]"),
+           "an [auth] with a misspelt key": (good + '[[auth]]\ntoken = "secret"\n', "[auth] gives no token"),
+           "an [auth] with an empty token": (good + '[[auth]]\ntokens = [""]\n', "[auth] gives no token"),
+           "a TLS bundle that is not there": (good + route(1, "openai", 'tls_pinned_certs = "/nonexistent-hoosh/ca"\n').replace("http:", "https:") + auth,
+                                             "tls_pinned_certs bundle not found")}
+
+    def lines(gw):
+        with open(gw.log.name) as f:
+            return f.read().splitlines()
+
+    # At the start: it does not serve.
+    for what, (cfg, why) in bad.items():
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mine.cyml")
+            with open(path, "w") as f:
+                f.write(f'[server]\nbind = "127.0.0.1"\n\n{cfg}')
+            probe = Server(("127.0.0.1", 0), ErrorStub)
+            port = probe.server_address[1]
+            probe.server_close()
+            try:
+                r = subprocess.run([binary, "serve", "-p", str(port), "-c", path], capture_output=True, text=True, timeout=3)
+                got = (r.returncode, r.stdout + r.stderr)
+            except subprocess.TimeoutExpired:
+                got = (None, "it serves")
+            check(got[0] == 1 and why in got[1] and path in got[1], f"{what}: the gateway does not start, and says why ({got[0]})")
+
+    # A reload: the running config stays whole.
+    gw = Gateway(binary, good + auth + dlp % "bluejay" + "[cache]\nenabled = true\n")
+
+    def ask(path, body=None, token="secret"):
+        r = urllib.request.Request(gw.url + path, data=None if body is None else json.dumps(body).encode(),
+                                   headers={"Authorization": f"Bearer {token}"} if token else {})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def say(text, **more):
+        return {"model": "m", "messages": [{"role": "user", "content": text}], **more}
+
+    def state():
+        """What the running config does: who is let in, what is forbidden, whether an answer is still in the cache."""
+        def hits():
+            return strict(ask("/v1/cache/stats")[1])["hits"]
+        had = hits()
+        was = (ask("/v1/costs", token=None)[0], ask("/v1/costs", token="other")[0], ask("/v1/costs")[0],
+               ask("/v1/chat/completions", say("the bluejay flies"))[0], ask("/v1/chat/completions", say("the magpie flies"))[0])
+        return was, hits() - had
+
+    def reload(cfg, how):
+        """The gateway's answer, or for a SIGHUP None, and what it logged meanwhile."""
+        gw.write_config(cfg)
+        before, code = len(lines(gw)), None
+        if how == "SIGHUP":
+            gw.proc.send_signal(signal.SIGHUP)
+        else:
+            code, raw = ask("/v1/admin/reload", {})
+            code = (code, strict(raw))
+        for _ in range(60):
+            new = lines(gw)[before:]
+            if any("config reload" in x for x in new):
+                break
+            time.sleep(0.05)
+        return code, new
+    try:
+        ask("/v1/chat/completions", say("the magpie flies"))
+        want = ((401, 401, 200, 403, 200), 1)
+        now = state()
+        check(now == want, f"before: who is let in, what is forbidden, and an answer from the cache ({now})")
+        bad["one that is gone"] = (None, "cannot be read")
+        for how in ("/v1/admin/reload", "SIGHUP"):
+            for what, (cfg, why) in bad.items():
+                if cfg is None:
+                    keep = gw.write_config
+                    gw.write_config = lambda _: os.unlink(gw.cfg)
+                    code, new = reload("", how)
+                    gw.write_config = keep
+                else:
+                    code, new = reload(dlp % "magpie" + "[cache]\nmax_entries = 7\n\n" + cfg, how)
+                logged = [x for x in new if "[ERROR]" in x]
+                if how != "SIGHUP":
+                    check(code[0] == 500 and "error" in (code[1] or {}), f"{how}, {what}: a 500 that parses ({code[0]})")
+                check(any(why in x for x in logged) and any(gw.cfg in x and "keeping the running config" in x for x in logged),
+                      f"{how}, {what}: the log says why, and of which file")
+                now = state()
+                check(now == want, f"{how}, {what}: tokens, DLP rules and cache are what they were ({now})")
+        for how in ("/v1/admin/reload", "SIGHUP"):
+            code, new = reload(good + auth.replace("secret", "other") + dlp % "magpie", how)
+            check(code in (None, (200, {"status": "reloaded"})) and any(f"config reloaded from {gw.cfg}" in x for x in new),
+                  f"{how}, a good one: it is in force ({code})")
+            now = [ask("/v1/costs")[0], ask("/v1/costs", token="other")[0], ask("/v1/chat/completions", say("the magpie flies"), "other")[0]]
+            check(now == [401, 200, 403], f"... with its tokens and its rules ({now})")
+            gw.write_config(good + auth + dlp % "bluejay")      # back, for the other way
+            ask("/v1/admin/reload", {}, "other")
+        code, new = reload(good + "[[auth]]\ntokens = []\n", "SIGHUP")
+        check(any("SECURITY" in x and "tokens = []" in x for x in new) and ask("/v1/costs", token=None)[0] == 200,
+              "tokens = [] is taken: every caller is let in, and the log warns of it")
+    finally:
+        gw.stop()
+
+    # What was passed over without a word, or is on its way out.
+    many = ", ".join(f'"t{i}"' for i in range(33))
+    gw = Gateway(binary, good + route(far.server_address[1], "opnai", "rate_limit_rpm = 600\n") + f"[[auth]]\ntokens = [{many}]\n\n"
+                 "[retry]\nmax_retries = -1\n")
+    try:
+        code, raw = ask("/v1/chat/completions", say("hello"), "t31")
+        check(code == 200, f"a max_retries below 0 is none: the request is still made ({code} {raw[:60]})")
+        check(ask("/v1/costs", token="t32")[0] == 401, "the 33rd token is none")
+        for word in ("max_retries is below 0", "`tokens` takes 32", 'no provider type is named "opnai"', "rate_limit_rpm is rust-old's name"):
+            check(len([x for x in lines(gw) if "[WARN]" in x and word in x]) == 1, f"the log has it once: {word}")
+        check(not any("without -p" in x for x in lines(gw)), "and nothing of a port, given with -p")
+        gw.proc.terminate()
+        gw.proc.wait(timeout=10)
+        with open(gw.log.name, "a") as log:
+            gw.proc = subprocess.Popen([binary, "serve", str(gw.port), "-c", gw.cfg], stdout=log, stderr=log)
+        for _ in range(100):
+            if any("without -p" in x for x in lines(gw)):
+                break
+            time.sleep(0.05)
+        check(any("[WARN]" in x and "without -p goes in 3.0.0" in x for x in lines(gw)), "a port without -p is told of")
+    finally:
+        gw.stop()
+
+    # A pool keeps what it has used, and a count past the end of a number erases nothing.
+    pools = '[storage]\npath = "%s"\n\n[[budgets]]\nname = "some"\ncapacity = %d\n\n[[budgets]]\nname = "it\'s"\ncapacity = 100\n'
+    with tempfile.TemporaryDirectory() as d:
+        db = os.path.join(d, "h.db")
+        gw = Gateway(binary, good + pools % (db, 5000))
+
+        def pool(name):
+            return next((p["used"], p["available"]) for p in strict(gw.req("/v1/tokens/pools")[1])["pools"] if p["name"] == name)
+
+        def report(name, n):
+            return gw.req("/v1/tokens/report", {"pool": name, "reserved": 0, "actual": n})[0]
+        try:
+            for n in (3000, 1700):
+                report("some", n)
+            report("it's", 60)
+            for n, how in enumerate(("/v1/admin/reload", "SIGHUP")):
+                gw.write_config(good + pools % (db, 6000 + n))
+                if n:
+                    gw.proc.send_signal(signal.SIGHUP)
+                    for _ in range(60):
+                        if sum(pool("some")) == 6000 + n:
+                            break
+                        time.sleep(0.05)
+                else:
+                    gw.req(how, {})
+                check(pool("some") == (4700, 1300 + n), f"{how}: a pool has used what it had, and has its new capacity ({pool('some')})")
+            report("some", 1000)
+            report("some", 9223372036854775807)
+            most = pool("some")
+            check(most[0] >= 10 ** 15 and most[1] == 0, f"a report of all there is does not erase what was used ({most})")
+            gw.proc.terminate()
+            gw.proc.wait(timeout=10)
+            gw.log.seek(0, 2)
+            gw.proc = subprocess.Popen([binary, "serve", "-p", str(gw.port), "-c", gw.cfg], stdout=gw.log, stderr=gw.log)
+            for _ in range(100):
+                try:
+                    gw.req("/v1/health")
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            got = (pool("some"), pool("it's"))
+            check(got == (most, (60, 40)), f"and so it is after a restart, whatever is in a name ({got})")
+        finally:
+            gw.stop()
+
+    # Confidential content, and a local type of provider that is somewhere else.
+    hosted = '[[providers]]\ntype = "ollama"\nbase_url = "https://ollama.invalid"\npriority = 0\nmodels = ["*"]\ncatalog = "static"\n\n'
+    lan = hosted.replace("https", "http").replace("priority = 0", "priority = 9")
+    secret, codes = "call me at 555-867-5309", {}
+    for what, routes in (("beside", hosted + good + lan), ("alone", hosted)):
+        gw = Gateway(binary, "[dlp]\nenabled = true\n\n[retry]\nmax_retries = 0\n\n" + routes)
+        try:
+            codes[what] = [gw.req("/v1/chat/completions", say(secret))[0], gw.req("/v1/chat/completions", say(secret, stream=True))[0],
+                           gw.req("/v1/embeddings", {"model": "m", "input": secret})[0]]
+            told = [x for x in lines(gw) if "[dlp] takes the" in x]
+        finally:
+            gw.stop()
+        if what == "beside":
+            check(len(told) == 1 and told[0].endswith("http://ollama.invalid"), f"the log names a route whose host may be anywhere ({told})")
+    check(codes["beside"] == [200] * 3, f"confidential content goes past a hosted Ollama to the one here ({codes['beside']})")
+    check(codes["alone"] == [403] * 3, f"and nowhere when there is only that one ({codes['alone']})")
+
+    # The catalog asks a route that a reload brought, though it was asking the others then.
+    slow = type("Slow", (SlowListStub,), {"mine": ["model-slow"], "slow": 1.0})
+    quick = type("Quick", (SlowListStub,), {"mine": ["model-quick"]})
+    first, second = serve(slow), serve(quick)
+
+    def listed(stub):
+        return f'[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["*"]\n\n'
+    for how, wait in (("SIGHUP", 0), ("SIGHUP", 1.0), ("/v1/admin/reload", 1.0)):
+        slow.slow, slow.asked = wait, 0
+        gw = Gateway(binary, listed(first))
+        try:
+            for _ in range(100):
+                if slow.asked and (wait or "model-slow" in catalog(gw)):
+                    break
+                time.sleep(0.02)
+            gw.write_config(listed(first) + listed(second))
+            if how == "SIGHUP":
+                gw.proc.send_signal(signal.SIGHUP)
+            else:
+                gw.req(how, {})
+            t0 = time.time()
+            while time.time() < t0 + 5 and "model-quick" not in catalog(gw):
+                time.sleep(0.05)
+            check({"model-slow", "model-quick"} <= set(catalog(gw)),
+                  f"{how}{', during a refresh' if wait else ''}: the new route's models are in the catalog")
+        finally:
+            gw.stop()
+    for s in (stub, far, first, second):
+        s.shutdown()
+class KeepStub(http.server.BaseHTTPRequestHandler):
+    """An Ollama that keeps each request it is sent, and answers one with tools by calling two about one issue, with no id."""
+    protocol_version = "HTTP/1.0"
+    sent = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        req = strict(self.rfile.read(int(self.headers["Content-Length"])))
+        KeepStub.sent.append(req)                    # None: what came was no JSON
+        req = req or {}
+        said = {"role": "assistant", "content": "ok"}
+        if req.get("tools"):
+            said = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": n, "arguments": {"id": "PROJ-7"}}} for n in ("close", "tag")]}
+        raw = json.dumps({"model": "m", "message": said, "done": True, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4}).encode() + b"\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    do_DELETE = do_POST
+
+
+def run_asked(binary):
+    """2.15.5: what a request says is what the provider is sent, however the client's JSON is written, or the client is told."""
+    print("asked")
+    stub = serve(KeepStub)
+    route = f'[[providers]]\ntype = "ollama"\nbase_url = "http://127.0.0.1:{stub.server_address[1]}"\nmodels = ["m", "gemma2"]\npriority = 1\n\n[cache]\nenabled = false\n\n'
+    tool = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}} for n in ("close", "tag")]
+    hi = [{"role": "user", "content": "hi"}]
+
+    def call(i, args="{}"):
+        return {"role": "assistant", "content": None, "tool_calls": [{"id": i, "type": "function", "function": {"name": "f", "arguments": args}}]}
+
+    gw = Gateway(binary, route + "[dlp]\nenabled = true\n\n[compression]\nenabled = true\n")
+
+    def ask(more, path="/v1/chat/completions"):
+        """The status, the answer, and the requests that reached the provider for it. `more` is JSON written by hand, or members."""
+        KeepStub.sent = []
+        text = more if isinstance(more, str) else json.dumps(more)[1:-1]
+        body = '{"model": "m", ' + text + "}"
+        st, raw = gw.raw(path, (body if path != "/v1/batch" else '{"requests": [' + body + "]}").encode())
+        return st, raw.decode(), KeepStub.sent
+    try:
+        no_list = "messages must be an array"
+        for wrong in ('"What is 2+2?"', '{"role": "user", "content": "x"}', "7"):
+            for how, more, path in (("a chat", "", None), ("a stream", ', "stream": true', None), ("a batch", "", "/v1/batch")):
+                st, raw, sent = ask(f'"messages": {wrong}{more}', *([path] if path else []))
+                check(st == (200 if path else 400) and no_list in raw and not sent, f"{how} whose messages are {wrong}: {no_list} ({st}, {raw[:150]}, {len(sent)} sent)")
+        st, raw, sent = ask('"messages": null, "prompt": "real"')
+        check(st == 200 and [m["content"] for r in sent for m in r["messages"]] == ["real"], f"null is as if there were none: the prompt is asked ({st}, {sent})")
+        st, raw, sent = ask('"messages": null')
+        check(st == 400 and "messages array is required" in raw and not sent, f"... and with no prompt it is refused ({st}, {raw})")
+
+        # Any value where another belongs: an answer that is JSON, and no fault of the gateway's.
+        fields = {"/v1/chat/completions": ("model", "messages", "prompt", "stream", "temperature", "max_tokens", "tools", "tool_choice", "reasoning_effort", "stream_options"),
+                  "/v1/embeddings": ("model", "input"), "/v1/audio/speech": ("model", "input", "voice", "response_format", "speed"), "/v1/batch": ("requests", "async"),
+                  "/v1/tokens/check": ("pool", "tokens"), "/v1/tokens/reserve": ("pool", "tokens"), "/v1/tokens/report": ("pool", "reserved", "actual"),
+                  "/v1/hardware/placement": ("model", "model_params", "quantization"), "/v1/hardware/cost": ("model", "quantization"), "/v1/hardware/models": ("model", "quantization"),
+                  "/v1/hardware/training-estimate": ("model", "model_params_m", "method", "target"), "/v1/hardware/requirement-match": ("requirement", "min_chips"),
+                  "/v1/hardware/simulate": ("model_params", "quantization", "remove_count", "add_devices"), "/v1/models/pull": ("model",), "/v1/models/delete": ("model",),
+                  "/v1/training/status": ("job_id",), "/v1/cost/estimate": ("model", "input_tokens", "output_tokens"), "/v1/cost/recommend": ("input_tokens", "max_output_tokens", "uses_tools"),
+                  "/v1/tools/call": ("name", "arguments")}
+        fine = {"model": '"m"', "messages": '[{"role":"user","content":"hi"}]', "input": '"hi"', "requests": "[{}]", "pool": '"p"', "tokens": "5", "reserved": "5", "actual": "5",
+                "model_params": "7000000000", "requirement": '"gpu"', "job_id": '"j"', "input_tokens": "5", "output_tokens": "5", "max_output_tokens": "5", "name": '"hoosh_list_models"'}
+        broken = []
+        for path, names in fields.items():
+            for name in names:
+                for odd in ('{"a":"b"}', '["a","b"]', "null", "true", '"x\\"y\\u0000"', '""', "1e400", "-1", '{"messages":[{"role":"user"}]}', "[null]", "[[]]"):
+                    if path == "/v1/chat/completions" and name == "stream" and odd == "true":
+                        continue
+                    body = "{" + ",".join(f'"{n}":{odd if n == name else fine[n]}' for n in names if n == name or n in fine) + "}"
+                    KeepStub.sent = []
+                    st, raw = gw.raw(path, body.encode())
+                    sent = [r for r in KeepStub.sent if r is None]
+                    if strict(raw) is None and not raw.startswith((b"RIFF", b"data:")) or st == 500 or st < 200 or sent:
+                        broken.append((path, body, st, raw[:120], sent))
+        check(not broken, f"a value of any other kind has an answer that is JSON, and is sent on as JSON ({len(broken)}: {broken[:4]})")
+        for path, name in (("/v1/models/pull", "model"), ("/v1/models/delete", "model"), ("/v1/cost/estimate", "model")):
+            st, raw = gw.raw(path, b'{"model":{"a":"b"}}')
+            check(st == 400 and b"model must be a string" in raw, f"{path}: a model that is an object is refused ({st} {raw[:120]})")
+        for path, more in (("/v1/embeddings", '"input":"hi"'), ("/v1/chat/completions", '"messages":[{"role":"user","content":"hi"}]')):
+            st, raw = gw.raw(path, b"\xef\xbb\xbf" + ('{"model":"m",%s}' % more).encode())
+            check(b"model" not in raw or st == 200, f"{path}: a body behind a byte order mark is read ({st} {raw[:120]})")
+
+        text = '"messages": [{"role": "user", "content": "hi"}], '
+        for wrote, name, want in (("1e-05", "temperature", 0.001), ("7E-1", "temperature", 0.7), ("0.0", "temperature", 0), ("1e-9", "top_p", 0.001), ("9.5e-1", "top_p", 0.95)):
+            st, raw, sent = ask(f'{text}"{name}": {wrote}')
+            got = [r.get("options", {}).get(name) for r in sent]
+            check(st == 200 and got == [want], f"{name} {wrote} is sent as {want} ({st}, {got})")
+        st, raw, sent = ask(text + '"max_tokens": 1.5e2')
+        check(st == 200 and [r["options"]["num_predict"] for r in sent] == [150], f"max_tokens 1.5e2 is 150 ({st}, {sent})")
+        for wrote in ("2.5e0", "-1e-05", "3.50"):
+            st, raw, sent = ask(f'{text}"temperature": {wrote}')
+            check(st == 400 and raw.count(f"temperature must be between 0.0 and 2.0, got {wrote}\"") == 1 and not sent, f"temperature {wrote} is refused, as it was written ({st}, {raw})")
+
+        ssn = "Name: A\n123-45-6789"
+        for what, m in (("a message", {"role": "user", "content": ssn}), ("a call's arguments", call("c", json.dumps({"content": ssn}))),
+                        ("a result that is JSON", {"role": "tool", "tool_call_id": "c", "content": json.dumps({"stdout": json.dumps({"text": ssn})})})):
+            for stream in (False, True):
+                st, raw, sent = ask({"messages": hi + [m], "stream": stream})
+                check(st == 403 and "restricted content" in raw and not sent, f"a number at the start of a line of {what} is seen{', streamed' if stream else ''} ({st}, {raw[:120]})")
+        st, raw, sent = ask({"messages": hi + [call("c", json.dumps({"content": "Name: A\nnone"}))]})
+        check(st == 200 and len(sent) == 1, f"... and where there is none, it goes ({st})")
+
+        turns = [m for i in range(5) for m in (call("call_0"), {"role": "tool", "tool_call_id": "call_0", "content": f"round {i}"})]
+        st, raw, sent = ask({"messages": hi + turns})
+        got = [m.get("content") or "call" for r in sent for m in r["messages"]]
+        check(got == ["hi", "call", "round 2", "call", "round 3", "call", "round 4"], f"of five rounds of calls the last three are sent, each with its result ({st}, {got})")
+
+        seen = []
+        for stream in (False, True, False):
+            st, raw, sent = ask({"messages": hi, "tools": tool, "stream": stream})
+            calls = gathered(raw.encode())[0]["tool_calls"] if stream else (strict(raw) or {"choices": [{"message": {}}]})["choices"][0]["message"].get("tool_calls") or []
+            seen += [c["id"] for c in calls]
+            check(st == 200 and [c["function"]["name"] for c in calls] == ["close", "tag"], f"two calls come {'streamed' if stream else 'buffered'} ({st}, {raw[:200]})")
+        check(len(set(seen)) == 6 and all(i.startswith("hoosh_") for i in seen), f"no two calls have one id, in this reply or the next ({seen})")
+
+        def tokens(what, **more):
+            return strict(gw.raw("/v1/tokens/" + what, json.dumps({"pool": "p", **more}).encode())[1])
+        gw.stop()
+        gw = Gateway(binary, route + '[context]\nenabled = true\nkeep_last_messages = 2\n\n[[budgets]]\nname = "default"\ncapacity = 900000\n\n[[budgets]]\nname = "p"\ncapacity = 1000\n')
+        got = [tokens("check", tokens=1000.0), tokens("reserve", tokens=100.0), tokens("report", reserved=100.0, actual=1e1)]
+        check(got == [{"allowed": True, "available": 1000}, {"reserved": True, "available": 900}, {"used": 10, "available": 990}], f"a count of tokens may be written 100.0 ({got})")
+        long = [{"content": f"{i} " + "some words " * 900, "role": "assistant" if i % 2 else "user"} for i in range(9)]
+        msgs = [{"content": "You are {x}.", "role": "system"}, *long, {"content": "last", "role": "user"}]
+        st, _ = gw.req("/v1/chat/completions", {"model": "gemma2", "messages": msgs})       # of 8192 tokens
+        got = [m["content"][:12] for m in KeepStub.sent[-1]["messages"]]
+        check(st == 200 and got[0] == "You are {x}." and got[-1] == "last" and 2 < len(got) < 6, f"a conversation past the model's window is cut to it, with the keys in any order ({st}, {got})")
+        check(gw.proc.poll() is None, "the gateway stayed up")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+    with tempfile.TemporaryDirectory() as folder:
+        for name, dims in (("small", {}), ("slow", {"T": 128, "C": 64, "F": 256})):
+            tentib_file(os.path.join(folder, name), {ord("a"): 8}, **dims)
+
+        def model(name):
+            return f'[[providers]]\ntype = "tentib"\nmodel_file = "{os.path.join(folder, name)}"\npriority = 1\nmodels = ["m"]\n\n'
+        gw = Gateway(binary, model("small"))
+        try:
+            for content, want in (("hello there", 11), ([{"type": "text", "text": "hello there"}], 11), ([{"type": "text", "text": t} for t in ("hello ", "there")], 12)):
+                st, raw = gw.req("/v1/chat/completions", {"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": content}]})
+                got = (strict(raw) or {}).get("usage", {}).get("prompt_tokens")
+                check((st, got) == (200, want), f"tentib is given the text of {content}: {want} tokens ({st}, {got})")
+        finally:
+            gw.stop()
+        gw = Gateway(binary, model("slow") + '[[budgets]]\nname = "default"\ncapacity = 100000\n')
+        try:
+            _, left = leave(gw.port, "/v1/chat/completions", {"model": "m", "max_tokens": 4096, "messages": hi}, 0.5)
+            free = 0
+            while free != 100000 and time.time() - left < 2.5:
+                time.sleep(0.05)
+                free = strict(gw.req("/v1/tokens/pools")[1])["pools"][0]["available"]
+            check(free == 100000, f"tentib stops for a client that has left, within {time.time() - left:.1f} s, and its tokens are free again ({free})")
+            with open(gw.log.name) as f:
+                check("the client left before" in f.read(), "... and the log says so")
+        finally:
+            gw.stop()
+class SaysStub(http.server.BaseHTTPRequestHandler):
+    """A provider of any kind, by the path asked. The last message says which reply it gives."""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, kind="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._send(200, b'{"models":[],"data":[]}')
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        self.server.seen.append((self.path, req))
+        text = json.dumps(req.get("messages") or req.get("contents") or req.get("input"))
+        stream = bool(req.get("stream")) or ":streamGenerateContent" in self.path
+        sse = lambda *events: self._send(200, "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode(), "text/event-stream")
+        if "SAY-KEY" in text or self.path.endswith("/embeddings"):   # as a proxy in front of a provider quotes what it was asked
+            words = f"{self.path} {self.headers} was refused".replace("\r", "").replace("\n", " ")
+            return self._send(404, json.dumps({"error": {"message": words}}).encode())
+        if "/v1beta/" in self.path:
+            return self.gemini(text, stream, sse)
+        if self.path == "/v1/messages":
+            return self.claude(stream, sse)
+        if self.path == "/api/chat":
+            return self.ollama()
+        if "SAY-ERROR" in text and stream:
+            return sse({"error": {"message": "expired: " + self.headers["Authorization"]}})
+        if stream and req["model"] == "own-llama":   # an Ollama behind TLS that has no such path: hoosh asks again, buffered
+            return self._send(404, b"404 page not found")
+        if "SAY-NOTHING" in text:
+            return self._send(200, b"{}") if not stream else sse({"choices": []})
+        calls = [{"id": f"call_{n}", "type": "function", "function": {"name": f"tool{n}", "arguments": '{"n": %d}' % n}} for n in (0, 1)]
+        if "SAY-INDENT" in text:                     # no stream to be had, and OpenAI's own way to write a whole reply
+            if stream:
+                return self._send(503, b'{"error":{"message":"not now"}}')
+            got = {"choices": [{"message": {"content": None, "tool_calls": calls}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+            return self._send(200, json.dumps(got, indent=2).encode())
+        if "SAY-UNNUMBERED" in text and stream:      # each call whole, with no number, and arguments that are an object
+            calls[1]["function"]["arguments"] = {"n": 1}
+            return sse(*({"choices": [{"index": 0, "delta": {"tool_calls": [c]}}]} for c in calls), {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        if "SAY-CHUNKS" in text:                     # cut by size, whatever was asked for
+            body = "".join(f"data: {json.dumps(e)}\n\n" for e in [{"choices": [{"index": 0, "delta": {"content": f"word {n} "}}]} for n in range(20)]
+                           + [{"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]).encode() + b"data: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for at in range(0, len(body), 50):
+                piece = body[at:at + 50]
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+            return self.wfile.write(b"0\r\n\r\n")
+        if stream:
+            return sse({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]})
+        self._send(200, b'{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}')
+
+    ARGS = {"text": 'if kind == "content_block_start":', "promptTokenCount": 1001, "candidatesTokenCount": 2001,
+            "input_tokens": 1002, "output_tokens": 2002, "cache_read_input_tokens": 3002, "prompt_eval_count": 1003,
+            "eval_count": 2003, "finishReason": "SAFETY", "stop_reason": "refusal", "done": True}
+
+    def gemini(self, text, stream, sse):
+        end = {"finishReason": "STOP"}
+        parts = [{"functionCall": {"name": "log", "args": self.ARGS}}]
+        if "SAY-MALFORMED" in text:
+            parts, end = [{"text": "half"}], {"finishReason": "MALFORMED_FUNCTION_CALL", "finishMessage": "Malformed function call: \"x\""}
+        got = {"candidates": [{"content": {"role": "model", "parts": parts}, **end}],
+               "usageMetadata": {"promptTokenCount": 11, "cachedContentTokenCount": 6, "candidatesTokenCount": 7}}
+        if "SAY-NOTHING" in text:
+            del got["candidates"]
+        sse(got) if stream else self._send(200, json.dumps(got).encode())
+
+    def claude(self, stream, sse):
+        usage = {"input_tokens": 11, "cache_read_input_tokens": 6, "output_tokens": 7}
+        asked = json.dumps(self.server.seen[-1][1])
+        if "SAY-NOTHING" in asked:
+            return self._send(200, b'{"content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}')
+        if "SAY-NO-ARGS" in asked:
+            if not stream:
+                return self._send(200, json.dumps({"content": [{"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}], "stop_reason": "tool_use", "usage": usage}).encode())
+            return sse({"type": "message_start", "message": {"usage": usage}},
+                       {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}},
+                       {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}},
+                       {"type": "content_block_stop", "index": 0},
+                       {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}, {"type": "message_stop"})
+        if not stream:
+            return self._send(200, json.dumps({"content": [{"type": "tool_use", "id": "toolu_1", "name": "log", "input": self.ARGS}],
+                                               "stop_reason": "tool_use", "usage": usage}).encode())
+        if "SAY-BETWEEN" in json.dumps(self.server.seen[-1][1]):
+            blocks = [("thinking", "thinking", "so"), ("text", "text", "I look."), ("tool_use", "partial_json", '{"n": 1}'),
+                      ("text", "text", "And there."), ("tool_use", "partial_json", '{"n": 2}')]
+            evs = []
+            for i, (kind, field, text) in enumerate(blocks):
+                block = {"type": kind, "id": f"toolu_{i}", "name": f"tool{i}", "input": {}} if kind == "tool_use" else {"type": kind, field: ""}
+                delta = {"thinking": "thinking_delta", "text": "text_delta", "tool_use": "input_json_delta"}[kind]
+                evs += [{"type": "content_block_start", "index": i, "content_block": block},
+                        {"type": "content_block_delta", "index": i, "delta": {"type": delta, field: text}},
+                        {"type": "content_block_stop", "index": i}]
+            return sse({"type": "message_start", "message": {"usage": usage}}, *evs,
+                       {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}, {"type": "message_stop"})
+        args = json.dumps(self.ARGS)
+        at = args.index("content_block_start") + 30              # a piece with an event's name in it, and quotes
+        sse({"type": "message_start", "message": {"usage": {**usage, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "log", "input": {}}},
+            *({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": p}} for p in (args[:at], args[at:])),
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}, {"type": "message_stop"})
+
+    def ollama(self):
+        call = {"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "log", "arguments": self.ARGS}}]}, "done": False}
+        end = {"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 11, "eval_count": 7}
+        if self.server.seen[-1][1].get("stream"):
+            return self._send(200, (json.dumps(call) + "\n" + json.dumps(end) + "\n").encode(), "application/x-ndjson")
+        self._send(200, json.dumps({**end, "message": call["message"]}).encode())
+
+
+def run_says(binary):
+    print("says")
+    folder = tempfile.TemporaryDirectory()
+    pem = self_signed(folder.name)
+    key = "sk/SECRET-key.0"                    # with a '/', which JSON may write in two ways
+    kinds = {"google": "gemini-2.5-flash", "anthropic": "claude-3-haiku", "ollama": "own-llama", "openai": "gpt-4o", "vllm": "far-m"}
+    started = []
+    for how in ("http", "https"):
+        stub = serve(SaysStub, pem if how == "https" else None)
+        stub.seen = []
+        cfg = "".join(shape_route(k, stub.server_address[1], pem if how == "https" else None, f'"{m}"')
+                      .replace("priority = 1", f'priority = 1\napi_key = "{key}"') for k, m in kinds.items())
+        started.append((how, stub, Gateway(binary, "[cache]\nmax_entries = 100\n\n" + cfg + "[[retry]]\nmax_retries = 1\nbase_delay_ms = 1\n")))
+    for how, stub, gw in started:
+        try:
+            says_of(how, stub, gw, kinds, key)
+        finally:
+            gw.stop()
+            stub.shutdown()
+    folder.cleanup()
+
+
+def says_of(how, stub, gw, kinds, key):
+    def ask(kind, text, **more):
+        stub.seen.clear()
+        return gw.req("/v1/chat/completions", {"model": kinds[kind], "messages": [{"role": "user", "content": text}], **more})
+
+    for kind in kinds:
+        for stream in (False, True):
+            st, raw = ask(kind, "SAY-KEY", stream=stream)
+            check(b"***" in raw and b"SECRET" not in raw and b"was refused" in raw, f"{how} {kind}: its key is not in a refusal, stream {stream} ({raw[-200:]})")
+            check("key=" not in stub.seen[0][0] and "SECRET" not in stub.seen[0][0], f"{how} {kind}: nor in the URL ({stub.seen[0][0]})")
+    for kind in ("openai", "vllm"):
+        st, raw = ask(kind, "SAY-ERROR", stream=True)
+        check(b"expired: Bearer ***" in raw and b"SECRET" not in raw, f"{how} {kind}: nor in a stream's error ({raw[-200:]})")
+    if how == "http":
+        st, raw = gw.req("/v1/embeddings", {"model": kinds["vllm"], "input": "a"})
+        check(b"***" in raw and b"SECRET" not in raw, f"{how} vllm: nor in an embedding's ({raw[-200:]})")
+    with open(gw.log.name) as f:
+        log = f.read()
+    check("SECRET" not in log and "***" in log, f"{how}: nor in the log")
+
+    usage = {"google": (11, 7), "anthropic": (17, 7), "ollama": (11, 7)}
+    for kind, want in usage.items():
+        for stream in (False, True):
+            st, raw = ask(kind, f"call it {stream}", stream=stream, stream_options={"include_usage": True} if stream else None, tools=TOOLS)
+            if stream:
+                numbered = all("index" in c for k, calls in said(raw) if k == "t" for c in calls)
+                check(numbered, f"{how} {kind}: every call in a stream has its index")
+                if not numbered:
+                    continue
+                msg, finish = gathered(raw)
+                u = next((e["usage"] for e in map(strict, sse_events(raw)) if e and e.get("usage")), {})
+            else:
+                got = (strict(raw) or {}).get("choices", [{}])[0]
+                msg, finish, u = got.get("message", {}), got.get("finish_reason"), (strict(raw) or {}).get("usage", {})
+            args = [strict(c["function"]["arguments"]) for c in msg.get("tool_calls", [])]
+            check(args == [SaysStub.ARGS] and finish == "tool_calls", f"{how} {kind}: a call's arguments are whole, stream {stream} ({finish}, {str(args)[:120]})")
+            check((u.get("prompt_tokens"), u.get("completion_tokens")) == want, f"{how} {kind}: and are not its counts, stream {stream} ({u})")
+
+    st, raw = ask("anthropic", "SAY-BETWEEN", stream=True, tools=TOOLS)
+    numbers = [c["index"] for k, calls in said(raw) if k == "t" for c in calls]
+    check(numbers == [0, 0, 1, 1], f"{how} anthropic: calls are numbered among calls, whatever comes between ({numbers})")
+    if numbers == [0, 0, 1, 1]:
+        calls = [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in gathered(raw)[0]["tool_calls"]]
+        check(calls == [("toolu_2", "tool2", '{"n": 1}'), ("toolu_4", "tool4", '{"n": 2}')], f"{how} anthropic: and each is whole ({calls})")
+
+    for stream in (False, True):
+        st, raw = ask("anthropic", "SAY-NO-ARGS", stream=stream, tools=TOOLS)
+        msg = gathered(raw)[0] if stream else (strict(raw) or {}).get("choices", [{}])[0].get("message", {})
+        got = [c["function"]["arguments"] for c in msg.get("tool_calls", [])]
+        check(got == ["{}"], f"{how} anthropic: a call without arguments has {{}}, stream {stream} ({got})")
+    whole = [("call_0", "tool0", {"n": 0}), ("call_1", "tool1", {"n": 1})]
+    for kind, text in (("openai", "SAY-INDENT"), ("openai", "SAY-UNNUMBERED"), ("vllm", "SAY-UNNUMBERED")):
+        if how == "http" and text == "SAY-INDENT":
+            continue                                # a stream over http is asked for again as a stream
+        st, raw = ask(kind, text, stream=True, tools=TOOLS)
+        torn = [l for l in raw.decode().split("\n") if l and not l.startswith(("data: ", ": "))]
+        got = [] if torn else [(c.get("id"), c["function"]["name"], strict(c["function"]["arguments"])) for c in gathered(raw)[0].get("tool_calls", [])]
+        check(got == whole, f"{how} {kind}: {text}: both calls are there, numbered, each on its line ({got} {torn[:3]})")
+    for kind in ("google", "anthropic", "openai", "vllm"):
+        for n in (1, 2):
+            st, raw = ask(kind, "SAY-NOTHING")
+            check(st == 502 and b"answered with no text, no tool call and no reason" in raw and len(stub.seen) == 2,
+                  f"{how} {kind}: a reply with nothing in it is none, and is not kept ({st} {raw[-160:]} asked {len(stub.seen)})")
+    if how == "http":
+        for stream in (False, True):
+            st, raw = ask("vllm", "SAY-CHUNKS", stream=stream)
+            if stream:
+                got = gathered(raw)[0]["content"]
+                check(got == "".join(f"word {n} " for n in range(20)) and b"error" not in raw, f"{how} vllm: a stream cut into chunks by size is whole ({got})")
+
+    word = b'MALFORMED_FUNCTION_CALL: Malformed function call: \\"x\\"'
+    for n in (1, 2):
+        st, raw = ask("google", "SAY-MALFORMED")
+        check(st == 502 and word in raw and b"half" not in raw, f"{how} google: a reply that failed is an error ({st} {raw[-160:]})")
+        check(len(stub.seen) == 2, f"{how} google: asked again as after any failure, and never cached ({len(stub.seen)})")
+    st, raw = ask("google", "SAY-MALFORMED", stream=True)
+    check(word in raw and b"half" in raw and b'"finish_reason":"stop"' not in raw, f"{how} google: and in a stream ({raw[-200:]})")
+
+    for kind, m in kinds.items():
+        stub.seen.clear()
+        st, raw = gw.req("/v1/chat/completions", {"model": m, "prompt": 'say "hi"\n', "max_tokens": 77, "temperature": 0.5})
+        sent = json.dumps(stub.seen[0][1]) if stub.seen else ""
+        check(st == 200 and "77" in sent and "0.5" in sent and json.dumps('say "hi"\n') in sent, f"{how} {kind}: a bare prompt goes with its settings ({st} {sent})")
+    tool = [{"type": "function", "function": {"name": "now"}}, {"type": "function", "function": {"name": "at", "parameters": {"type": "object", "properties": {"x": {"description": "a place"}}}}}]
+    ask("anthropic", "tools", tools=tool)
+    got = stub.seen[0][1].get("tools")
+    check(got == [{"name": "now", "input_schema": {"type": "object", "properties": {}}}, {"name": "at", "input_schema": tool[1]["function"]["parameters"]}],
+          f"{how} anthropic: a tool is sent as it is ({got})")
+    ask("google", "tools", tools=tool)
+    got = stub.seen[0][1].get("tools", [{}])[0]
+    check(list(got.values())[:1] == [ [{"name": "now"}, {"name": "at", "parametersJsonSchema": tool[1]["function"]["parameters"]}]], f"{how} google: and here ({got})")
+
+    for text in ("a", "b"):
+        ask("vllm", text, stop=["x"], n=1, seed=7, response_format={"type": "json_object"}, presence_penalty=0)
+    ask("openai", "a", n=1, stop=None, parallel_tool_calls=True, response_format={"type": "text"})
+    with open(gw.log.name) as f:
+        lines = [l for l in f if "what hoosh does not carry" in l]
+    check(len(lines) == 1 and "far-m" in lines[0] and "stop, response_format, seed" in lines[0] and "penalty" not in lines[0],
+          f"{how}: what a client asked for and hoosh leaves out is in the log, once ({lines})")
+
+class ModelsStub(http.server.BaseHTTPRequestHandler):
+    """Lists `models` in the shape its path asks for, two pages where a provider has pages. `extra` is what each has beside
+    its name. Answers a chat and an embeddings request with `usage`, and keeps the length of what a collector is sent."""
+    protocol_version = "HTTP/1.0"
+    models, extra, usage, spans = [], {}, None, []
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, doc):
+        b = json.dumps(doc).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        try:
+            self.wfile.write(b)
+        except OSError:
+            pass                       # more than the gateway reads of a list
+
+    def do_GET(self):
+        cls, path = type(self), self.path
+        half = len(cls.models) // 2
+        if path.startswith("/ant/"):
+            two = "after_id=" in path
+            page = cls.models[half:] if two else cls.models[:half]
+            return self.answer({"data": [{"id": "a-" + m, "display_name": m, "created_at": "2026-01-01T00:00:00Z", "max_input_tokens": 200000,
+                                          "capabilities": {"thinking": {"types": {"adaptive": {"supported": True}}}}} for m in page],
+                                "has_more": not two, "last_id": "a-" + page[-1]})
+        if path.startswith("/ggl/"):
+            two = "pageToken=" in path
+            return self.answer({"models": [{"name": "models/g-" + m, "displayName": m, "inputTokenLimit": 1000000,
+                                            "supportedGenerationMethods": ["generateContent"]} for m in (cls.models[half:] if two else cls.models[:half])],
+                                **({} if two else {"nextPageToken": "t-%d" % random.getrandbits(60)})})
+        if path.startswith("/oll/"):
+            return self.answer({"models": [{"name": "o-" + m, "modified_at": str(time.time())} for m in cls.models[:8]]})
+        # vLLM's, as it is: the time of asking, and an id made for it
+        listed = [{"id": m, "object": "model", "created": time.time_ns(), "permission": [{"id": "modelperm-%032x" % random.getrandbits(128)}],
+                   **cls.extra} for m in cls.models]
+        return self.answer({"object": "list", "data": listed})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.endswith("/v1/traces"):
+            type(self).spans.append(len(raw))
+            return self.answer({})
+        if self.path.endswith("/api/show"):
+            return self.answer({"license": "x" * 5000, "capabilities": ["completion", "tools"]})
+        if self.path.endswith("/api/embed"):
+            return self.answer({"embeddings": [[0.1, 0.2]], **({"prompt_eval_count": self.usage} if self.usage is not None else {})})
+        doc = {"usage": {"prompt_tokens": self.usage, "completion_tokens": 0}} if self.usage is not None else {}
+        if self.path.endswith("/v1/embeddings"):
+            return self.answer({"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}], **doc})
+        self.answer({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], **doc})
+
+
+def resident(gw):
+    """The gateway's memory, in KB."""
+    with open(f"/proc/{gw.proc.pid}/status") as f:
+        return int(re.search(r"VmRSS:\s+(\d+)", f.read()).group(1))
+
+
+def one_route(kind, port, base="", **more):
+    more = {"models": ["*"], "catalog": "static", **more}
+    return (f'[[providers]]\ntype = "{kind}"\nbase_url = "http://127.0.0.1:{port}{base}"\n'
+            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in more.items()) + "\n")
+
+
+def run_model_names(binary):
+    """2.15.5: a name is at most 255 bytes on every endpoint, a refusal says no more of one, and nothing is kept of it."""
+    print("model_names")
+    stub = serve(ModelsStub)
+    ModelsStub.usage, ModelsStub.spans = 1, []
+    port = stub.server_address[1]
+    tmp = tempfile.TemporaryDirectory()
+    # two workers: each keeps the room its longest request took
+    cfg = ("workers = 2\n\n" + one_route("vllm", port) + '[[providers]]\ntype = "svara"\nmodels = []\n\n[audit]\nenabled = true\nsigning_key = "0123456789abcdef"\n\n'
+           f'[[storage]]\npath = "{tmp.name}/a.patra"\n\n[cache]\nenabled = false\n\n')
+    ask = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "hi"}]}, "/v1/embeddings": {"input": "hi"},
+           "/v1/audio/speech": {"input": "hi", "voice": "male"}}
+
+    def said(gw, path, **more):
+        code, raw = gw.req(path, {**ask[path], **more})
+        return code, (strict(raw) or {}).get("error", {}).get("message") if code != 200 else None
+
+    def chain(gw):
+        doc = strict(gw.req("/v1/audit")[1]) or {}
+        return doc.get("count"), doc.get("valid")
+    gw = Gateway(binary, cfg)
+    try:
+        for path in ask:
+            got = said(gw, path, model="m" * 255)
+            check(got == (200, None), f"{path}: a name of 255 bytes is served ({got})")
+            for what, name in (("256 bytes", "m" * 256), ("a megabyte", "m" * 1000000)):
+                got = said(gw, path, model=name)
+                check(got == (400, "invalid model name"), f"{path}: one of {what} is not ({got[0]} {str(got[1])[:40]})")
+            got = gw.raw(path, json.dumps({**ask[path], "model": "a?b"}).encode().replace(b"?", b"\t"))
+            check(got[0] == 400 and (b"invalid model name" in got[1] or b"invalid JSON" in got[1]), f"{path}: nor one with a control byte ({got[0]} {got[1][:60]})")
+        got = said(gw, "/v1/chat/completions", model="m", pool="p" * 1000000)
+        check(got == (400, "Token pool '" + "p" * 255 + "...' does not exist"), f"a pool's name of a megabyte is cut in the refusal ({got[0]} {str(got[1])[:30]})")
+        was = chain(gw)
+        check(was == (2, True), f"the chain has an entry for the chat and one for the speech {was}")
+        for _ in range(5):
+            said(gw, "/v1/chat/completions", model="m", pool="p" * 1000000)
+            said(gw, "/v1/embeddings", model="m" * 1000000)
+        rss = resident(gw)
+        for _ in range(30):
+            said(gw, "/v1/chat/completions", model="m", pool="p" * 1000000)
+            said(gw, "/v1/embeddings", model="m" * 1000000)
+        grown = resident(gw) - rss
+        check(grown < 8000, f"60 refusals of a megabyte keep nothing of it ({grown} KB)")
+    finally:
+        gw.stop()
+    gw = Gateway(binary, cfg)
+    try:
+        now = chain(gw)
+        check(now == was, f"and after a restart the chain is whole, and valid {now}")
+    finally:
+        gw.stop()
+        tmp.cleanup()
+
+    # the request's own model, wherever it stands, and a name as PHP writes it
+    gw = Gateway(binary, one_route("vllm", port, models=["org/*"]))
+    try:
+        for path, body in (("/v1/embeddings", '{"input":"model","model":"org/m"}'), ("/v1/embeddings", '{"input":["a","model"],"model":"org/m"}'),
+                           ("/v1/embeddings", '{"metadata":{"model":"x","input":"y"},"input":"a","model":"org/m"}'),
+                           ("/v1/embeddings", '{"model":"org\\/m","input":"a"}'),
+                           ("/v1/chat/completions", '{"model":"org\\/m","messages":[{"role":"user","content":"hi"}]}')):
+            got = gw.raw(path, body.encode())
+            check(got[0] == 200, f"{path} {body}: is served ({got[0]} {got[1][:80]})")
+        names = {r["model"] for r in ((strict(gw.req("/v1/audit")[1]) or {}).get("entries") or []) if r.get("model")}
+        check(b'"model":"org/m"' in got[1] and names <= {"org/m"}, f"and is said as it is ({got[1][:120]}, {names})")
+    finally:
+        gw.stop()
+
+    # a route that matches the longest of names, and none that is there
+    gw = Gateway(binary, one_route("vllm", port, models=["known"]) + f'[[telemetry]]\notlp_endpoint = "http://127.0.0.1:{port}/v1/traces"\n')
+    try:
+        got = said(gw, "/v1/embeddings", model='caf\u00e9 "q"')
+        check(got == (404, "No provider configured for model 'caf\u00e9 \"q\"'"), f"a name nobody serves is said as it is ({got})")
+        said(gw, "/v1/embeddings", model="known")
+        for _ in range(100):
+            if ModelsStub.spans:
+                break
+            time.sleep(0.05)
+        check(0 < sum(ModelsStub.spans) < 4000, f"a span has it too ({ModelsStub.spans})")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+def run_prices(binary):
+    """2.15.5: a request costs what the route that served it asks, and an embeddings request is counted."""
+    print("prices")
+    model = "openai/gpt-oss-120b"
+    ModelsStub.models, ModelsStub.extra, ModelsStub.usage = [model], {"pricing": {"prompt": "0.00000004", "completion": "0.0000002"}}, 1000000
+
+    class Plain(ModelsStub):
+        extra = {}
+    dear, cheap = serve(Plain), serve(ModelsStub)
+
+    def costs(gw):
+        doc = strict(gw.req("/v1/costs")[1]) or {}
+        return doc, {r["provider"]: (r["total_input_tokens"], r["total_cost_micro_usd"], r["request_count"]) for r in doc.get("records", [])}
+    routes = {"groq": one_route("groq", dear.server_address[1], models=[model], api_key="k", catalog="live"),
+              "openrouter": one_route("openrouter", cheap.server_address[1], models=[model], api_key="k", catalog="live")}
+    for order in (("groq", "openrouter"), ("openrouter", "groq")):
+        gw = Gateway(binary, 'strategy = "round-robin"\n\n' + "".join(routes[r] for r in order))
+        try:
+            for _ in range(100):
+                shown = catalog(gw).get(model, {}).get("source")
+                if shown == "live":
+                    break
+                time.sleep(0.05)
+            for i in range(4):
+                gw.req("/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": f"{i}"}]})
+            got = costs(gw)[1]
+            check(shown == "live" and got == {"groq": (2000000, 300000, 2), "openrouter": (2000000, 80000, 2)},
+                  f"{' before '.join(order)}: Groq's at $0.15 and OpenRouter's at $0.04 ({got})")
+        finally:
+            gw.stop()
+
+    ModelsStub.models, ModelsStub.extra = [], {}
+    gw = Gateway(binary, one_route("openai", cheap.server_address[1], models=["text-*", "priced-*"], api_key="k") + one_route("ollama", cheap.server_address[1], models=["nomic"])
+                 + '[[models]]\nid = "priced-embed"\ninput_per_mtok = "0.02"\noutput_per_mtok = "0"\n\n[[budgets]]\nname = "default"\ncapacity = 5000\n')
+    try:
+        def embed(m):
+            return gw.req("/v1/embeddings", {"model": m, "input": "hi"})[0]
+        check([embed("text-embedding-3-small"), embed("nomic")] == [200, 200], "an embeddings request is served")
+        doc, got = costs(gw)
+        check(got == {"openai": (1000000, 0, 1), "ollama": (1000000, 0, 1)} and doc["total_prompt_tokens"] == 2000000,
+              f"its tokens are counted, and a price nobody gave is not guessed ({got})")
+        embed("priced-embed")
+        doc, got = costs(gw)
+        check(got.get("openai") == (2000000, 20000, 2) and doc["total_cost_micro_usd"] == 20000, f"one the operator gave is charged ({got.get('openai')})")
+        ModelsStub.usage = None
+        check([embed("priced-embed"), embed("nomic")] == [200, 200], "a provider that says nothing of tokens is served")
+        after = costs(gw)
+        check(after[1] == got and after[0]["total_requests"] == doc["total_requests"] + 2, "and counted as a request, with no tokens made up")
+        used = [p["used"] for p in strict(gw.req("/v1/tokens/pools")[1])["pools"]]
+        check(used == [0], f"no pool is charged ({used})")
+    finally:
+        gw.stop()
+        dear.shutdown()
+        cheap.shutdown()
+
+
+def run_refresh(binary):
+    """2.15.5: a refresh that finds the same lists keeps nothing, and a very long list is held in bounds."""
+    print("refresh")
+    stub = serve(ModelsStub)
+    port = stub.server_address[1]
+    ModelsStub.models, ModelsStub.extra = [f"model-{i:03}" for i in range(200)], {}
+    gw = Gateway(binary, "workers = 2\n\n" + one_route("vllm", port, models=["model-*"], catalog="live") + one_route("anthropic", port, "/ant", models=["a-*"], api_key="k", catalog="live")
+                 + one_route("google", port, "/ggl", models=["g-*"], api_key="k", catalog="live") + one_route("ollama", port, "/oll", models=["o-*"], catalog="live"))
+
+    def refreshed():
+        doc = strict(gw.req("/v1/models/refresh", {})[1]) or {}
+        return [(r["provider"], r["catalog_status"], r["catalog_models"]) for r in doc.get("routes", [])]
+    try:
+        for _ in range(100):
+            got = refreshed()
+            if got:
+                break
+            time.sleep(0.05)
+        check(got == [("vllm", 200, 200), ("anthropic", 200, 200), ("google", 200, 200), ("ollama", 200, 8)], f"each provider's list, and each page of it ({got})")
+        first = catalog(gw)
+        check(len(first) == 608 and caps(first["o-model-001"]).get("tools") is True, f"the catalog has them ({len(first)})")
+        for _ in range(20):
+            refreshed(), catalog(gw)
+        rss = resident(gw)
+        for _ in range(80):
+            refreshed(), catalog(gw)
+        grown = resident(gw) - rss
+        check(grown < 6000, f"80 times refreshed and read again, though each answer has another time in it: {grown} KB kept")
+        check(catalog(gw) == first, "and the catalog says what it said")
+        ModelsStub.models = ModelsStub.models[:-1] + ["model-new"]
+        refreshed()
+        now = catalog(gw)
+        check("model-new" in now and "model-199" not in now and "a-model-new" in now and "g-model-new" in now, "a list that has changed is taken")
+        ModelsStub.models = [f"model-{i:05}" for i in range(20000)]
+        t0 = time.time()
+        got = refreshed()
+        check(got[0] == ("vllm", 200, 5000), f"of 20,000 models 5000 are kept ({got[0]})")
+        listed = [m["id"] for m in strict(gw.req("/v1/models")[1])["data"]]
+        took = time.time() - t0
+        check(len(listed) == len(set(listed)) and len(listed) >= 5000, f"/v1/models lists each once ({len(listed)})")
+        check(took < 8, f"and takes no minutes ({took:.1f} s)")
+        with open(gw.log.name) as f:
+            check(re.search(r"vllm at \S+ lists 5000 models or more", f.read()) is not None, "the log says so")
+    finally:
+        gw.stop()
+        stub.shutdown()
+
+
+class WordStub(http.server.BaseHTTPRequestHandler):
+    """A provider of every shape for `found`: says its prompt back, or what `word` stands for; keeps what it was sent."""
+    protocol_version = "HTTP/1.1"
+    asked = []
+    ids = ["m"]
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, doc, kind="application/json"):
+        b = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        self.answer({"object": "list", "data": [{"id": i, "object": "model", "owned_by": "org"} for i in self.ids]})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            doc = {"no JSON": raw.decode("latin-1")}
+        self.asked.append((self.path, dict(self.headers), doc))
+        if "embed" in self.path:
+            return self.answer({"object": "list", "data": [{"index": 0, "embedding": [0.5]}], "usage": {"total_tokens": 9}})
+        turns = doc.get("messages") or [{"content": c["parts"][0].get("text", "")} for c in doc.get("contents", [])] or [{}]
+        text = turns[-1].get("content", "")
+        if "generateContent" in self.path or "streamGenerateContent" in self.path:
+            broken = text == "break"
+            out = {"candidates": [{"content": {"parts": [] if broken else [{"text": "re: " + text}]},
+                                   "finishReason": "MALFORMED_FUNCTION_CALL" if broken else "STOP"}],
+                   "usageMetadata": {"promptTokenCount": 5000, "candidatesTokenCount": 20}}
+            if "stream" in self.path:
+                return self.answer(b"data: " + json.dumps(out).encode() + b"\r\n\r\n", "text/event-stream")
+            return self.answer(out)
+        used = {"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 135, "completion_tokens_details": {"reasoning_tokens": 94}}
+        if doc.get("stream"):
+            evs = [{"choices": [{"index": 0, "delta": {"content": "re: " + text}}]},
+                   {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": used}]
+            return self.answer(b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in evs) + b"data: [DONE]\n\n", "text/event-stream")
+        self.answer({"choices": [{"index": 0, "message": {"role": "assistant", "content": "re: " + text}, "finish_reason": "stop"}],
+                     "usage": used})
+
+
+class Bytes:
+    """A server that gives each request the next of `says`, bytes and whether to hang up, once its head is in; an early
+    one refuses before it has read the body, and closes."""
+
+    def __init__(self, says, early=False):
+        self.says, self.early, self.asked = says, early, 0
+        self.sock = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.port = self.sock.getsockname()[1]
+        self.held = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        try:
+            got = b""
+            while b"\r\n\r\n" not in got:
+                part = c.recv(1 if self.early else 65536)
+                if not part:
+                    return
+                got += part
+            size = re.search(rb"(?i)content-length: *(\d+)", got)
+            left = (int(size.group(1)) if size else 0) - len(got.partition(b"\r\n\r\n")[2])
+            while left > 0 and not self.early:
+                left -= len(c.recv(65536))
+            says, stays = self.says[min(self.asked, len(self.says) - 1)]
+            self.asked += 1
+            c.sendall(says)
+            if stays:
+                return self.held.append(c)
+            if self.early:                     # a close with bytes unread would take the answer with it
+                c.shutdown(socket.SHUT_WR)
+                time.sleep(0.5)
+            c.close()
+        except OSError:
+            pass
+
+    def stop(self):
+        self.sock.close()
+        for c in self.held:
+            c.close()
+
+
+def starts(binary, folder, text, env=None, mode=None):
+    """What a gateway says that is given `text` for a config and should not start: (exit code, or None when it did; log)."""
+    path = os.path.join(folder, "refused.cyml")
+    with open(path, "wb") as f:
+        f.write(text.encode())
+    if mode is not None:
+        os.chmod(path, mode)
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    try:
+        p = subprocess.run([binary, "serve", "-p", str(port), "-c", path], capture_output=True, timeout=3, env={**os.environ, **(env or {})})
+        return p.returncode, (p.stdout + p.stderr).decode()
+    except subprocess.TimeoutExpired as e:
+        return None, ((e.stdout or b"") + (e.stderr or b"")).decode()
+    finally:
+        os.remove(path)
+
+
+def run_found(binary):
+    """2.15.5: what the review of that release's fixes found, where a gateway is needed to see it."""
+    print("found")
+    stub = serve(WordStub)
+    port = stub.server_address[1]
+    quiet = "[[retry]]\nmax_retries = 1\nbase_delay_ms = 10\nmax_delay_ms = 10\n\n"
+    found_configs(binary, port)
+    found_secrets(binary, port)
+    found_counts(binary, port, quiet)
+    found_wire(binary, port, quiet)
+    found_probes(binary, port)
+    stub.shutdown()
+
+
+def found_configs(binary, port):
+    with tempfile.TemporaryDirectory() as folder:
+        good = one_route("vllm", port)
+        code, log = starts(binary, folder, good.replace(f':{port}"', f":{port}"))
+        check(code == 1 and "line 3 has a value with a quote missing" in log, f"config: a quote is missing: it is refused, with its line ({code})")
+        code, log = starts(binary, folder, good + '[auth]\ntokens = ["secret, "other"]\n')
+        check(code == 1 and "a quote missing" in log, f"config: ... in a list of tokens ({code})")
+        if os.geteuid() != 0:
+            code, log = starts(binary, folder, good, mode=0)
+            check(code == 1 and "cannot open" in log, f"config: a file that cannot be opened is not one that is not there ({code})")
+        gw = Gateway(binary, "")
+        try:
+            with open(gw.cfg, "rb") as f:
+                bare = f.read()
+            with open(gw.cfg, "wb") as f:
+                f.write(b"\xef\xbb\xbf" + b'[auth]\ntokens = ["s"]\n' + bare)
+            check(gw.req("/v1/admin/reload", {})[0] == 200 and gw.req("/v1/costs")[0] == 401, "config: a byte order mark does not hide the first section")
+        finally:
+            gw.stop()
+
+
+def found_secrets(binary, port):
+    WordStub.asked.clear()
+    conf = one_route("vllm", port, models=["a"], api_key="$HOOSH_KEY_A") + one_route("vllm", port, models=["b"], api_key="$HOOSH_KEY_B")
+    gw = Gateway(binary, conf + '[audit]\nenabled = true\nsigning_key = "$HOOSH_KEY_B"\n', env={"HOOSH_KEY_A": "sk-1\r\n", "HOOSH_KEY_B": ""})
+    try:
+        for m in "ab":
+            gw.req("/v1/chat/completions", {**chat("hi"), "model": m})
+        keys = [h.get("Authorization") for _, h, _ in WordStub.asked]
+        check(keys == ["Bearer sk-1", None], f"secrets: one from a file has no line end, and an empty one is none ({keys})")
+        log = log_of(gw)
+        check("not set, or empty: HOOSH_KEY_B" in log and "random per-process key" in log, "secrets: the log says so, and the audit chain is not signed with nothing")
+    finally:
+        gw.stop()
+
+
+def found_counts(binary, port, quiet):
+    pools = '[[budgets]]\nname = "team \\"a\\" \\\\ caf\u00e9"\ncapacity = 100000\n\n[[budgets]]\nname = "default"\ncapacity = 1000000\n\n'
+    warm = '[[warming]]\nmodel = "w"\nprompt = "Say \\"hi\\"\\ntwice"\n\n'
+    WordStub.asked.clear()
+    gw = Gateway(binary, quiet + pools + warm + one_route("google", port, models=["gemini-2.5-pro"], api_key="k") + one_route("xai", port, models=["grok-4"], api_key="k")
+                 + one_route("anthropic", port, "/none", models=["w-none"], api_key="k") + one_route("vllm", port, models=["w", "llama3"]))
+    try:
+        for _ in range(100):
+            if "cache warming" in log_of(gw):
+                break
+            time.sleep(0.05)
+        first = [d for _, _, d in WordStub.asked if "messages" in d]
+        check(len(first) == 1 and first[0]["messages"][-1]["content"] == 'Say "hi"\ntwice', f"warming: a prompt with quotes and lines is sent as it is ({first})")
+        ask = json.dumps({"model": "w", "messages": [{"role": "user", "content": 'Say "hi"\ntwice'}]}, separators=(",", ":"))      # its key is these bytes
+        told = strict(gw.raw("/v1/chat/completions", ask.encode())[1])
+        check(told["choices"][0]["message"]["content"] == 're: Say "hi"\ntwice' and len(WordStub.asked) == 1, "warming: ... and whoever asks it is answered from the cache")
+
+        def used(name="default"):
+            return next(p["used"] for p in strict(gw.req("/v1/tokens/pools")[1])["pools"] if p["name"] == name)
+
+        def cost(provider):
+            return next(p for p in strict(gw.req("/v1/costs")[1])["records"] if p["provider"] == provider)
+        ask = {**chat("break"), "model": "gemini-2.5-pro"}
+        was = used()
+        st, _ = gw.req("/v1/chat/completions", ask)
+        c = cost("google")
+        check(st == 502 and used() - was == 2 * 5020 and c["request_count"] == 2 and c["total_cost_micro_usd"] > 0, f"counts: a reply Gemini broke off is paid for, each time ({st}, {used() - was}, {c})")
+        was = used()
+        gw.req("/v1/chat/completions", {**ask, "stream": True})
+        check(used() - was == 5020 and cost("google")["request_count"] == 3, f"counts: ... in a stream too ({used() - was})")
+        for stream in (False, True):
+            was = used()
+            gw.req("/v1/chat/completions", {**chat("think"), "model": "grok-4", "stream": stream})
+            check(used() - was == 135, f"counts: what Grok thought is in them, {'streamed' if stream else 'buffered'} ({used() - was})")
+
+        name = 'team "a" \\ caf\u00e9'
+        listed = [[p.get("name", p.get("pool")) for p in (strict(gw.req("/v1/tokens/pools")[1]) or {}).get("pools", [])]]
+        check(name in listed[0], f"pools: a name with a quote is JSON ({listed})")
+        for path in ("/v1/costs", "/v1/health/heartbeat", "/api/tags"):
+            check(strict(gw.req(path)[1]) is not None, f"pools: ... in {path}")
+        for how in (True, False):
+            st, _ = gw.raw("/v1/chat/completions", json.dumps({**chat("hi"), "model": "w", "pool": name}, ensure_ascii=how).encode())
+            ok, _ = gw.raw("/v1/tokens/check", json.dumps({"pool": name, "tokens": 5}, ensure_ascii=how).encode())
+            check(st == 200 and ok == 200, f"pools: ... and a client may write it either way ({st}, {ok})")
+        st, raw = gw.req("/v1/chat/completions", {**chat("hi"), "model": "w", "pool": "\u00e9\\n" * 300})
+        said = (strict(raw) or {}).get("error", {}).get("message", "")
+        check(st == 400 and said.startswith("Token pool '\u00e9\\n") and said.endswith("...' does not exist") and len(said.encode()) < 300, f"pools: a very long one is cut ({said[-40:]})")
+        # an agent on a model with a small window: one long task, then rounds of a call and its result
+        run = [{"role": "system", "content": "S"}, {"role": "user", "content": "TASK " + "doc " * 3000}]
+        kept = []
+        for i in range(20):
+            WordStub.asked.clear()
+            st, _ = gw.req("/v1/chat/completions", {"model": "llama3", "messages": run})
+            sent = WordStub.asked[-1][2]["messages"]
+            kept.append(st == 200 and sum(len(json.dumps(m)) for m in sent) / 3.7 < 8192 and sent[1]["content"][:4] == "TASK" and sent[-1] == run[-1])
+            run += [{"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": f"c{i}", "content": "word " * (400 + i * 97 % 400)}]
+        check(all(kept), f"compaction: every request of a long run has its task and fits the model's window ({kept})")
+        half = Bytes([(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {"choices":[{"index":0,"delta":{"content":"half an"}}]}\n\n', False)])
+        p = subprocess.run([binary, "infer", "--server", f"http://127.0.0.1:{half.port}", "--stream", "w", "--", "hi"], capture_output=True, timeout=20)
+        check(p.returncode == 1 and p.stdout.startswith(b"half an\n") and b"cut" in p.stdout, f"infer --stream: half an answer is no success ({p.returncode} {p.stdout})")
+        for args, want in ((["w"], 0), (["nosuch"], 1), (["--stream", "w"], 0), (["--stream", "nosuch"], 1), (["--stream", "gemini-2.5-pro"], 1)):
+            p = subprocess.run([binary, "infer", "--server", gw.url, *args, "--", "break"], capture_output=True, timeout=20)
+            check(p.returncode == want and p.stdout.strip() != b"", f"infer {' '.join(args)}: exits {want}, and says why ({p.returncode} {p.stdout[-60:]})")
+    finally:
+        gw.stop()
+
+    gw = Gateway(binary, "[cache]\nenabled = false\n\n" + one_route("vllm", port, rate_limit=3))
+    try:
+        def go():
+            return [gw.req("/v1/chat/completions", chat("hi"))[0] for _ in range(4)]
+        got = go(), gw.req("/v1/admin/reload", {})[0], go()
+        check(got == ([200, 200, 200, 429], 200, [429] * 4), f"limit: a reload does not begin it anew ({got})")
+    finally:
+        gw.stop()
+
+    # one account in two blocks, told apart by their models, the one asked first written last
+    gw = Gateway(binary, "[cache]\nenabled = false\n\n" + one_route("vllm", port, models=["b*"], priority=2, rate_limit=2)
+                 + one_route("vllm", port, models=["a*"], priority=1, rate_limit=2))
+    try:
+        def ask(m):
+            return [gw.req("/v1/chat/completions", {**chat("hi"), "model": m})[0] for _ in range(3)]
+        got = ask("a1"), gw.req("/v1/admin/reload", {})[0], ask("b1"), ask("a1")
+        check(got == ([200, 200, 429], 200, [200, 200, 429], [429] * 3), f"limit: ... nor give one block another's ({got})")
+    finally:
+        gw.stop()
+
+
+def found_wire(binary, port, quiet):
+    ok = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "fine"}, "finish_reason": "stop"}]}
+    whole = json.dumps(ok).encode()
+    head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    evs = b"".join(b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": f"word{i} "}}]}).encode() + b"\n\n" for i in range(5))
+    evs += b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+    def cut(b, n):
+        return b"".join(b"%x\r\n%s\r\n" % (len(b[i:i + n]), b[i:i + n]) for i in range(0, len(b), n)) + b"0\r\n\r\n"
+    big = b"HTTP/1.1 413 Too Large\r\nContent-Length: 34\r\n\r\n" + b'{"error":{"message":"far too big"}}'[:34]
+    servers = {"junk": Bytes([(head + cut(whole, 40)[:60] + b"Traceback (most recent call last):\r\n", False)]),
+               "zeros": Bytes([(head + b"%016x\r\n" % len(whole) + whole + b"\r\n0000\r\n\r\n", True)]),
+               "sse40": Bytes([(head + cut(evs, 40), True)]), "sse100": Bytes([(head + cut(evs, 100), True)]),
+               "refuse": Bytes([(b"HTTP/1.1 400 Bad\r\nTransfer-Encoding: chunked\r\n\r\n" + cut(b'{"error":{"message":"not that"}}', 7), True)]),
+               "early": Bytes([(big, False)], early=True)}
+    gw = Gateway(binary, quiet + "".join(one_route("vllm", s.port, models=[k]) for k, s in servers.items()) + one_route("vllm", port, models=["e"]))
+    try:
+        def go(model, text="hi", stream=False):
+            t0 = time.time()
+            st, raw = gw.req("/v1/chat/completions", {**chat(text, stream), "model": model})
+            return st, raw, time.time() - t0
+        st, raw, _ = go("junk")
+        check(st == 502, f"wire: an answer that breaks off with a line that is no size is no answer ({st} {raw[:80]})")
+        st, raw, took = go("zeros")
+        check(st == 200 and b"fine" in raw and took < 3, f"wire: a size may have zeros before it ({st}, {took:.1f} s)")
+        for n in (40, 100):
+            st, raw, took = go(f"sse{n}", stream=True)
+            text = "".join(c["delta"].get("content", "") for e in sse_events(raw) if e != b"[DONE]" for c in strict(e)["choices"])
+            check(text == "word0 word1 word2 word3 word4 " and took < 3, f"wire: a stream in chunks of {n} bytes is whole ({text!r}, {took:.1f} s)")
+        st, raw, took = go("refuse", stream=True)
+        check(b"not that" in raw and took < 3, f"wire: a stream refused in chunks, on a connection that stays: at once ({took:.1f} s)")
+        for stream in (False, True):
+            servers["early"].asked = 0
+            st, raw, took = go("early", "x" * 6000000, stream)
+            check(b"413" in raw and servers["early"].asked == 1, f"wire: a refusal before the body was read is heard, {'streamed' if stream else 'buffered'} ({raw[:90]}, asked {servers['early'].asked})")
+
+        WordStub.asked.clear()
+        body = json.dumps({"model": "e", "input": "one"}).encode()
+        second = b"GET /v1/costs HTTP/1.1\r\nAuthorization: Bearer mine\r\n\r\n"
+        c = socket.create_connection(("127.0.0.1", gw.port), timeout=10)
+        c.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: h\r\nContent-Length: %d\r\n\r\n" % len(body) + body + second)
+        got = b""
+        while part := c.recv(65536):
+            got += part
+        c.close()
+        docs = [d for _, _, d in WordStub.asked]
+        check(status_of(got) == 200 and docs == [{"model": "e", "input": "one"}], f"wire: what a client sends behind its request is not passed on ({docs})")
+    finally:
+        gw.stop()
+        for s in servers.values():
+            s.stop()
+
+    # A collector that answers and leaves the connection open is not waited for: the next batch goes out.
+    spans = Bytes([(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", True)])
+    gw = Gateway(binary, f'[telemetry]\notlp_endpoint = "http://127.0.0.1:{spans.port}/v1/traces"\n\n' + one_route("vllm", port))
+    try:
+        t0 = time.time()
+        while spans.asked < 3 and time.time() - t0 < 14:
+            gw.req("/v1/chat/completions", chat(f"hi {time.time()}"))
+            time.sleep(0.05)
+        check(spans.asked >= 3, f"wire: a collector that leaves its connection open is sent the next batch ({spans.asked} in {time.time() - t0:.1f} s)")
+    finally:
+        gw.stop()
+        spans.stop()
+
+
+def found_probes(binary, port):
+    mute = Mute()
+    t0 = time.time()
+    gw = Gateway(binary, one_route("vllm", mute.port, models=["none"]) + one_route("vllm", port), probe_secs=1)
+    try:
+        st, _ = gw.req("/v1/chat/completions", chat("hi"))
+        check(st == 200 and time.time() - t0 < 5, f"probes: a provider that says nothing does not keep the gateway from starting ({st}, {time.time() - t0:.1f} s)")
+    finally:
+        gw.stop()
+        mute.stop()
+
+    class Lists(WordStub):
+        ids = [f"some-model-name-{i}" for i in range(2500)]
+    many = serve(Lists)
+    gw = Gateway(binary, one_route("vllm", many.server_address[1]), probe_secs=1)
+    try:
+        time.sleep(3.5)
+        p = strict(gw.req("/v1/health/providers")[1])["providers"][0]
+        check(p["status"] == "healthy" and p["last_check_ms"] > 0, f"probes: a provider with a list of 200 KB is there ({p['status']}, {p['consecutive_failures']})")
+    finally:
+        gw.stop()
+        many.shutdown()
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
+    if bin_path in ("-h", "--help"):
+        sys.exit(__doc__)
+    if not os.access(bin_path, os.X_OK) or os.path.isdir(bin_path):
+        sys.exit(f"wire-smoke.py: no gateway at {bin_path}")
+    unknown = [name for name in sys.argv[2:] if "run_" + name not in globals()]
+    if unknown:
+        sys.exit(f"wire-smoke.py: no group called {', '.join(unknown)}")
     if len(sys.argv) > 2:                      # wire-smoke.py build/hoosh gone ends: only these
         for name in list(globals()):
             if name.startswith("run_") and name[4:] not in sys.argv[2:] and name != "run_openai_over":
@@ -4395,6 +6557,7 @@ if __name__ == "__main__":
     run_local_ends(bin_path)
     run_keyed(bin_path)
     run_gone(bin_path)
+    run_kept(bin_path)
     run_gemini(bin_path)
     run_replay(bin_path)
     run_reasons(bin_path)
@@ -4409,6 +6572,21 @@ if __name__ == "__main__":
     run_reload(bin_path)
     run_levels(bin_path)
     run_tentib(bin_path)
+    run_inbound(bin_path)
+    run_programs(bin_path)
+    run_lost(bin_path)
+    run_rests(bin_path)
+    run_tenants(bin_path)
+    run_shared(bin_path)
+    run_config(bin_path)
+
+    run_asked(bin_path)
+    run_says(bin_path)
+
+    run_model_names(bin_path)
+    run_prices(bin_path)
+    run_refresh(bin_path)
+    run_found(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

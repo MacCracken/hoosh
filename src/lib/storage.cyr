@@ -9,12 +9,13 @@
 #            prev_hash, entry_hash) — write-through on every audit_record;
 #            restored + chain-linked on startup so the tamper-evident log
 #            survives restarts.
-#   budgets (name, capacity, used) — set-on-commit; used counts restored on
-#            startup so token budgets survive restarts.
+#   budgets (name, capacity, used) — one row a pool, written on every commit;
+#            used counts restored on startup so token budgets survive restarts.
 #
 # Requires: patra.cyr (stdlib), string.cyr, alloc, sakshi (logging).
-# NOTE: patra is single-threaded — all access must be serialized once the
-# threaded accept loop lands (see roadmap concurrency item).
+# Threads: patra has a lock of its own around each statement, so an audit row may be written while another thread writes
+# (a speech request's is, without _chat_lock). It has none around what takes several, a patra_begin to its patra_commit
+# included, nor around a prepared statement's values: the budget's is used under _chat_lock, as every pool_commit is.
 
 var _storage = 0;        # patra db handle, 0 = persistence disabled
 var _storage_path = 0;   # set from [[storage]] path by config.cyr
@@ -203,35 +204,40 @@ fn storage_restore_audit(chain) {
     return n;
 }
 
-# Set-semantics persist of one pool's row (delete-then-insert keeps exactly
-# one row per pool reflecting current `used`). Pool names come from trusted
-# config. No-op when persistence is disabled.
+# The statement that writes a pool's row, prepared once: its values are bound, so a name is never read as SQL, whatever
+# is in it.
+var _st_budget_upd = 0;
+
+# Write one pool's row: its capacity and what it has used now. No-op when persistence is disabled.
+# 2.15.5: one UPDATE of the row in its place, and an INSERT only for a pool that has none yet. Through 2.15.4 each
+# commit deleted the row and inserted another: twice the writes, all of them waited for under _chat_lock, and a crash
+# between the two left the pool with none, so with nothing used. It also kept some 340 bytes of heap each time.
 fn storage_budget_set(name, capacity, used) {
     if (_storage == 0) { return 0; }
-    var dsb = str_builder_new();
-    str_builder_add_cstr(dsb, "DELETE FROM budgets WHERE name = '");
-    str_builder_add_cstr(dsb, name);
-    str_builder_add_cstr(dsb, "'");
-    patra_exec(_storage, to_cstr(str_builder_build(dsb)));
+    if (_st_budget_upd == 0) {
+        _st_budget_upd = patra_prepare(_storage, "UPDATE budgets SET capacity = ?, used = ? WHERE name = ?");
+    }
+    var changed[8];
+    store64(&changed, 0);
+    patra_bind_int(_st_budget_upd, 0, capacity);
+    patra_bind_int(_st_budget_upd, 1, used);
+    patra_bind_text(_st_budget_upd, 2, name, strlen(name));
+    var rc = patra_exec_returning(_storage, _st_budget_upd, &changed);
+    if (rc != PATRA_OK || load64(&changed) > 0) { return rc; }
 
-    var types = alloc(24);
-    var ivals = alloc(24);
-    var sptrs = alloc(24);
-    var slens = alloc(24);
-    var bptrs = alloc(24);
-    var blens = alloc(24);
-    memset(types, 0, 24);
-    memset(ivals, 0, 24);
-    memset(sptrs, 0, 24);
-    memset(slens, 0, 24);
-    memset(bptrs, 0, 24);
-    memset(blens, 0, 24);
-    _ins_str(types, sptrs, slens, 0, name);
-    store64(types + 8, COL_INT);
-    store64(ivals + 8, capacity);
-    store64(types + 16, COL_INT);
-    store64(ivals + 16, used);
-    return patra_insert_row(_storage, "budgets", 7, 3, types, ivals, sptrs, slens, bptrs, blens);
+    var typesb[24]; var ivalsb[24]; var sptrsb[24]; var slensb[24]; var bptrsb[24]; var blensb[24];
+    memset(&typesb, 0, 24);
+    memset(&ivalsb, 0, 24);
+    memset(&sptrsb, 0, 24);
+    memset(&slensb, 0, 24);
+    memset(&bptrsb, 0, 24);
+    memset(&blensb, 0, 24);
+    _ins_str(&typesb, &sptrsb, &slensb, 0, name);
+    store64(&typesb + 8, COL_INT);
+    store64(&ivalsb + 8, capacity);
+    store64(&typesb + 16, COL_INT);
+    store64(&ivalsb + 16, used);
+    return patra_insert_row(_storage, "budgets", 7, 3, &typesb, &ivalsb, &sptrsb, &slensb, &bptrsb, &blensb);
 }
 
 # Restore each pool's `used` count from disk. Returns rows applied.
@@ -245,7 +251,7 @@ fn storage_restore_budgets(bgt) {
         var nm = _rs_dup_str(rs, i, 0);
         var used = patra_result_get_int(rs, i, 2);
         var p = budget_get_pool(bgt, nm);
-        if (p != 0) { store64(p + POOL_USED, used); }
+        if (p != 0) { store64(p + POOL_USED, pool_used_held(used)); }
         i = i + 1;
     }
     patra_result_free(rs);

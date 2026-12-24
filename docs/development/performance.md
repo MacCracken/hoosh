@@ -134,13 +134,21 @@ through it before and after.
 | `--cache-max`, `--hits`, `--audit`, `--otlp` | the keepers |
 | `--provider` | each provider's shape |
 
-## What a new TLS connection costs
+## How far away the provider is
 
-Measured in 2.9.3 with sandhi's pool against a CDN at a ~6 ms round trip: a fresh HTTPS request
-takes a median 40.0 ms and a reused connection 6.7 ms, so **33 ms a request**, and more for a
-distant provider. About 12 ms of it is the two extra round trips and about 20 ms the handshake's
-own work. hoosh opens a new connection for each request. The [roadmap](roadmap.md) has reuse for
-buffered requests in 2.15.5, and for streams when sandhi can.
+On one machine a round trip is free, so none of the numbers above can show one that is not needed. `scripts/distance.py` puts
+a delay between hoosh and a stub provider, and between a client and hoosh, and counts them. It needs no root: it runs in a
+network namespace of its own (`unshare`, `tc`). Give it an older gateway as well, to compare.
+
+```bash
+scripts/distance.py build/hoosh older/hoosh --rtt 40
+```
+
+A request needs one round trip on a connection that is open, two on a new one over plain http, and three on a new one over TLS
+1.3, beside the handshake's own work (15 to 20 ms). In 2.15.4 each took one more, because the kernel held a request's body
+back until its head was acknowledged, and none found a connection open
+([ADR 024](../decisions/024-a-connection-is-kept-for-the-next-request.md)). Run it after any change to how hoosh connects or
+writes.
 
 ---
 

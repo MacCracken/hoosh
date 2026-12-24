@@ -7,10 +7,12 @@
 # budget; compression REWRITES content to shave tokens without changing meaning.
 #
 # Strategy: collapse runs of whitespace inside JSON string *values* to a single
-# space and trim leading/trailing (mirrors collapse_whitespace applied to each
-# message's content). JSON keys, structure, and non-whitespace escapes are
-# preserved; the whitespace escapes \n \t \r inside values are collapsed too
-# (they are whitespace in the decoded text the model sees). Opt-in via
+# space and trim leading/trailing. Every value of the messages that is a string
+# is one: a content, a part's text, and a tool call's arguments, in which two
+# spaces become one too. JSON keys, the strings of a list, structure, and
+# non-whitespace escapes are preserved; the whitespace escapes \n \t \r inside
+# values are collapsed too (they are whitespace in the decoded text the model
+# sees), but not those of JSON that is itself a string, written \\n. Opt-in via
 # [compression] in hoosh.cyml.
 
 var _compression_enabled = 0;
@@ -138,8 +140,29 @@ fn _compress_text(d, s, n) {
 # no longer relevant. This drops assistant messages carrying tool_calls (and
 # their matching tool-result messages) that fall before the last 3 such turns —
 # mirrors prune_stale_tool_pairs in rust-old/src/context/compression.rs.
+#
+# 2.15.5: the messages and their calls are read with turns.cyr. Through 2.15.4 an id was found as the bytes `"id":"`, so
+# with a space after the colon, as Python writes it, none was: the calls went and their results stayed, which OpenAI and
+# Anthropic refuse. A message with "tool_calls": null counted as a turn of calls, and a plain answer was dropped. And a
+# result went by its id alone, wherever it was: with ids that begin again in each round, the newest results went too.
 
 var _CMP_KEEP_RECENT = 3;
+
+# What the pruning notes of each message: where it begins and ends in the array, whether it is dropped, what it is, and
+# the id of the call that a result answers, a span.
+const PRN_AT   = 0;
+const PRN_END  = 8;
+const PRN_DROP = 16;
+const PRN_KIND = 24;
+const PRN_ID   = 32;
+const PRN_SIZE = 48;
+
+enum PruneKind {
+    PRN_OTHER  = 0;
+    PRN_CALLS  = 1;     # the assistant's, with tool calls
+    PRN_SAYS   = 2;     # the assistant's, without
+    PRN_RESULT = 3;
+}
 
 # First offset of needle in p[0..plen), or -1, for an empty one too. 2.15.4: the stdlib's searcher, which looks for the
 # needle's first byte a word at a time.
@@ -148,60 +171,20 @@ fn _cmp_substr(p, plen, needle, nlen) {
     return _mem_find(p, plen, needle, nlen);
 }
 
-# String field value (ptr,len) from object p[0..len), written to out[0..16), or 0 when absent; returns out. Skips
-# spaces. 2.11.2: into the caller's record, usually on its stack; through 2.11.1 each lookup, two per message, kept
-# 16 bytes on the heap.
-fn _cmp_str_field(p, len, key, keylen, out) {
-    var i = 0;
-    while (i + keylen + 2 < len) {
-        if (load8(p + i) == 34 && memeq(p + i + 1, key, keylen) == 1
-          && load8(p + i + 1 + keylen) == 34) {
-            var j = i + 2 + keylen;
-            while (j < len && (load8(p + j) == 32 || load8(p + j) == 58)) {
-                j = j + 1;
-            }
-            if (j < len && load8(p + j) == 34) {
-                var vs = j + 1;
-                j = _json_quote_at(p, len, j);
-                store64(out, p + vs);
-                store64(out + 8, j - vs);
-                return out;
-            }
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
-# True if span (ptr,len) byte-equals a "tool" role value.
-fn _cmp_is_role(field, role, rolelen) {
-    if (field == 0) { return 0; }
-    if (load64(field + 8) != rolelen) { return 0; }
-    if (memeq(load64(field), role, rolelen) == 1) { return 1; }
-    return 0;
-}
-
-# Collect each tool_calls[].id value (ptr,len) from an assistant object into out, a vec in `a`, with each span in `a`.
-# Returns 0, or -1 when `a` refuses (some ids are then missing).
+# The id of each tool call of the assistant's message objp[0..objl) into out, a vec in `a`, as a span in `a`: empty for
+# a call that has none. Returns 0, or -1 when `a` refuses (some ids are then missing).
 fn _cmp_collect_ids(a, objp, objl, out) {
-    var tc = _cmp_substr(objp, objl, "\"tool_calls\"", 12);
-    if (tc < 0) { return 0; }
-    var i = tc + 12;
-    while (i < objl && load8(objp + i) != 91) { i = i + 1; }
-    if (i >= objl) { return 0; }
-    var arrend = _json_span_end(objp, objl, i);
-    var j = i;
-    while (j < arrend) {
-        var at = _cmp_substr(objp + j, arrend - j, "\"id\":\"", 6);
-        if (at < 0) { return 0; }
-        var vs = j + at + 6;
-        var ve = _json_quote_at(objp, arrend, vs - 1);
+    var t[TURN_SIZE];
+    var call[CALL_SIZE];
+    turn_read(objp, objl, &t);
+    if (load64(&t + TURN_CALLS) < 0) { return 0; }
+    var i = call_next(&t, load64(&t + TURN_CALLS) + 1, &call);
+    while (i >= 0) {
         var idspan = alloc_via(a, 16);
         if (idspan == 0) { return 0 - 1; }
-        store64(idspan, objp + vs);
-        store64(idspan + 8, ve - vs);
+        memcpy(idspan, &call + CALL_ID, 16);
         if (vec_push_a(a, out, idspan) < 0) { return 0 - 1; }
-        j = ve + 1;
+        i = call_next(&t, i, &call);
     }
     return 0;
 }
@@ -224,8 +207,9 @@ fn _cmp_id_in(ids, ptr, len) {
 # (ptr,len); the original if nothing is pruned.
 fn prune_tool_pairs(msg_ptr, msg_len) { return prune_tool_pairs_a(default_alloc(), msg_ptr, msg_len); }
 
-# An array as the 16-byte (ptr, len) these functions answer with. For prune_tool_pairs_a, the original: nothing pruned,
-# or `a` refused part of the work (a span or id that could not be recorded must not drop a message).
+# An array as the 16-byte (ptr, len) these functions, and compact.cyr's, answer with. For prune_tool_pairs_a, the
+# original: nothing pruned, or `a` refused part of the work (a span or id that could not be recorded must not drop a
+# message).
 fn _cmp_span(a, msg_ptr, msg_len) {
     var orig = alloc_via(a, 16);
     if (orig == 0) { return 0; }
@@ -238,76 +222,70 @@ fn _cmp_span(a, msg_ptr, msg_len) {
 # array, which is never longer than the input and is read in place. Through 2.11.1 all of it stayed on the heap, with
 # a copy of every message kept.
 fn prune_tool_pairs_a(a, msg_ptr, msg_len) {
-    var spans = vec_new_a(a);   # each: (start, end, remove) 24 bytes
-    var tc_idx = vec_new_a(a);  # indices of assistant-with-tool_calls spans
-    if (spans == 0 || tc_idx == 0) { return _cmp_span(a, msg_ptr, msg_len); }
-    var fld[16];
-    var fld2[16];
-    var i = 0;
-    while (i < msg_len && load8(msg_ptr + i) != 91) { i = i + 1; }
-    i = i + 1;
-    while (i < msg_len) {
-        var ch = load8(msg_ptr + i);
-        if (ch == 32 || ch == 44 || ch == 10 || ch == 13 || ch == 9) {
-            i = i + 1;
-        } else {
-            if (ch != 123) {
-                i = msg_len;
-            } else {
-                var s = i;
-                var e = _json_span_end(msg_ptr, msg_len, i);
-                var span = alloc_via(a, 24);
-                if (span == 0) { return _cmp_span(a, msg_ptr, msg_len); }
-                store64(span, s);
-                store64(span + 8, e);
-                store64(span + 16, 0);
-                if (vec_push_a(a, spans, span) < 0) { return _cmp_span(a, msg_ptr, msg_len); }
-                var objp = msg_ptr + s;
-                var objl = e - s;
-                var role = _cmp_str_field(objp, objl, "role", 4, &fld);
-                if (_cmp_is_role(role, "assistant", 9) == 1) {
-                    if (_cmp_substr(objp, objl, "\"tool_calls\"", 12) >= 0) {
-                        if (vec_push_a(a, tc_idx, vec_len(spans) - 1) < 0) {
-                            return _cmp_span(a, msg_ptr, msg_len);
-                        }
-                    }
-                }
-                i = e;
+    var spans = vec_new_a(a);   # each message, PRN_SIZE bytes
+    var turns = vec_new_a(a);   # the ids of each turn with calls, a vec of spans
+    if (spans == 0 || turns == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+    var t[TURN_SIZE];
+    var total = 0;
+    var i = turns_open(msg_ptr, msg_len);
+    while (1 == 1) {
+        var e = turn_next(msg_ptr, msg_len, i, &t);
+        if (e < 0) { break; }
+        var span = alloc_via(a, PRN_SIZE);
+        if (span == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+        store64(span + PRN_AT, load64(&t + TURN_P) - msg_ptr);
+        store64(span + PRN_END, e);
+        store64(span + PRN_DROP, 0);
+        memcpy(span + PRN_ID, &t + TURN_ID, 16);
+        var kind = PRN_OTHER;
+        if (load64(&t + TURN_ROLE) == TR_TOOL) { kind = PRN_RESULT; }
+        if (load64(&t + TURN_ROLE) == TR_ASSISTANT) {
+            kind = PRN_SAYS;
+            if (load64(&t + TURN_CALLS) >= 0) {
+                kind = PRN_CALLS;
+                total = total + 1;
             }
         }
+        store64(span + PRN_KIND, kind);
+        if (vec_push_a(a, spans, span) < 0) { return _cmp_span(a, msg_ptr, msg_len); }
+        i = e;
     }
-    var total_tc = vec_len(tc_idx);
-    if (total_tc <= _CMP_KEEP_RECENT) { return _cmp_span(a, msg_ptr, msg_len); }
-    var stale_count = total_tc - _CMP_KEEP_RECENT;
-    var stale_ids = vec_new_a(a);
-    if (stale_ids == 0) { return _cmp_span(a, msg_ptr, msg_len); }
-    var k = 0;
-    while (k < stale_count) {
-        var sidx = vec_get(tc_idx, k);
-        var sp = vec_get(spans, sidx);
-        store64(sp + 16, 1);
-        if (_cmp_collect_ids(a, msg_ptr + load64(sp), load64(sp + 8) - load64(sp), stale_ids) < 0) {
-            return _cmp_span(a, msg_ptr, msg_len);
-        }
-        k = k + 1;
-    }
-    # Mark tool-result messages whose tool_call_id is stale.
+    if (total <= _CMP_KEEP_RECENT) { return _cmp_span(a, msg_ptr, msg_len); }
+    # As compact_messages_a: a list with something else in it goes on as it came, and whole.
+    i = _json_ws(msg_ptr, msg_len, i);
+    if (i >= msg_len || load8(msg_ptr + i) != 93) { return _cmp_span(a, msg_ptr, msg_len); }
+
+    # A result goes with the turn whose call it answers: the last one before it that has a call of its id, since a
+    # client may use an id again. One whose id no call has, or that has none, is taken to answer the message of the
+    # assistant's before it.
+    var stale_count = total - _CMP_KEEP_RECENT;
+    var near = 0 - 1;                 # the turn that the last message of the assistant's is, or -1 when it has no calls
     var n = vec_len(spans);
     var m = 0;
     while (m < n) {
-        var sp2 = vec_get(spans, m);
-        if (load64(sp2 + 16) == 0) {
-            var op = msg_ptr + load64(sp2);
-            var ol = load64(sp2 + 8) - load64(sp2);
-            var role2 = _cmp_str_field(op, ol, "role", 4, &fld);
-            if (_cmp_is_role(role2, "tool", 4) == 1) {
-                var tcid = _cmp_str_field(op, ol, "tool_call_id", 12, &fld2);
-                if (tcid != 0) {
-                    if (_cmp_id_in(stale_ids, load64(tcid), load64(tcid + 8)) == 1) {
-                        store64(sp2 + 16, 1);
-                    }
+        var sp = vec_get(spans, m);
+        if (load64(sp + PRN_KIND) == PRN_SAYS) { near = 0 - 1; }
+        if (load64(sp + PRN_KIND) == PRN_CALLS) {
+            var ids = vec_new_a(a);
+            if (ids == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+            if (_cmp_collect_ids(a, msg_ptr + load64(sp + PRN_AT), load64(sp + PRN_END) - load64(sp + PRN_AT), ids) < 0
+              || vec_push_a(a, turns, ids) < 0) {
+                return _cmp_span(a, msg_ptr, msg_len);
+            }
+            near = vec_len(turns) - 1;
+            store64(sp + PRN_DROP, near < stale_count);
+        }
+        if (load64(sp + PRN_KIND) == PRN_RESULT) {
+            var its = near;
+            var k = vec_len(turns);
+            while (k > 0) {
+                k = k - 1;
+                if (_cmp_id_in(vec_get(turns, k), load64(sp + PRN_ID), load64(sp + PRN_ID + 8)) == 1) {
+                    its = k;
+                    k = 0;
                 }
             }
+            store64(sp + PRN_DROP, its >= 0 && its < stale_count);
         }
         m = m + 1;
     }
@@ -318,19 +296,14 @@ fn prune_tool_pairs_a(a, msg_ptr, msg_len) {
     var q = 0;
     while (q < n) {
         var sp3 = vec_get(spans, q);
-        if (load64(sp3 + 16) == 0) {
+        if (load64(sp3 + PRN_DROP) == 0) {
             if (first == 0) { str_builder_add_byte(sb, 44); }
-            var ms = load64(sp3);
-            sb_add_bytes(sb, msg_ptr + ms, load64(sp3 + 8) - ms);
+            var ms = load64(sp3 + PRN_AT);
+            sb_add_bytes(sb, msg_ptr + ms, load64(sp3 + PRN_END) - ms);
             first = 0;
         }
         q = q + 1;
     }
     str_builder_add_byte(sb, 93);
-    var outp = sb_cstr(sb);
-    var r = alloc_via(a, 16);
-    if (r == 0) { return 0; }
-    store64(r, outp);
-    store64(r + 8, sb_len(sb));
-    return r;
+    return _cmp_span(a, sb_cstr(sb), sb_len(sb));
 }

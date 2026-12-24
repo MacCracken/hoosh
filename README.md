@@ -16,10 +16,10 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~27,000 lines / 61 files (+ 3 vendored distlib bundles) |
-| **Binary** | ~2.7 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
+| **Source** | ~29,000 lines / 61 files (+ 3 vendored distlib bundles) |
+| **Binary** | ~2.8 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 4616 assertions, 291 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 5479 assertions, 347 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 73 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -27,15 +27,14 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 
 ### Port comparison (Rust v1.3.0 → Cyrius)
 
-| | Rust | Cyrius | Ratio |
+| | Rust | Cyrius, at parity (2.5.11) | Cyrius now |
 |---|------|--------|-------|
-| Source | 22,956 lines / 58 files | ~15,600 lines / 38 files | **~1.5x fewer** |
-| Dependencies | 40+ crates | 0 third-party | **Zero third-party** |
+| Source | 22,956 lines / 58 files | ~11,070 lines / 32 files | ~29,000 lines / 61 files |
+| Dependencies | 40+ crates | 0 third-party | 0 third-party |
+| Binary | ~5.1 MB | — | ~2.8 MB |
 
-The Cyrius binary is now the smaller one (~2.8 MB vs ~5.1 MB), even though it
-statically links the whole stdlib plus three vendored AGNOS distlibs.
-`CYRIUS_DCE=1` does not shrink the file: it NOPs the ~1.1 MB of unreachable
-functions in place rather than removing them.
+It has grown past what it replaced: models and speech in its own process, the tool and reasoning shapes of each provider, spans, and the memory of a request. The
+binary links the whole stdlib and the AGNOS libraries, and has only what is used of them (`CYRIUS_DCE=1`).
 
 ---
 
@@ -56,18 +55,18 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Client bundle** | `dist/hoosh-client.cyr` for Cyrius programs: chat with tools, models, health (2.13.2, [below](#from-a-cyrius-program)) |
 | **Authentication** | Bearer token auth with constant-time comparison (HMAC-SHA256 via sigil) |
 | **Rate limiting** | Per-provider RPM limits |
-| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1) |
+| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1). Not carried: `stop`, `response_format`, `seed`, `n`, the penalties, `logit_bias`, `logprobs`, `top_logprobs` and `parallel_tool_calls`; a request that has one is served without it, and the log says so once for each model (2.15.5) |
 | **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes, to Gemini as its level or budget (2.13.2), and to Ollama as `think`, at a level the model has (2.14.0); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2), as does another server with Anthropic's API, such as DeepSeek's (2.13.4) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
 | **Token budgets** | Per-agent named pools with reserve/commit lifecycle |
-| **Data Loss Prevention** | PII/secret scanning (8 built-ins + `[[dlp_pattern]]` custom literals) with privacy-aware routing — Restricted blocked, Confidential forced local (opt-in `[dlp]`) |
+| **Data Loss Prevention** | PII/secret scanning (8 built-ins + `[[dlp_pattern]]` custom literals) with privacy-aware routing — Restricted blocked, Confidential forced local (opt-in `[dlp]`). Local is a provider of a local type at an `http://` address, or at an `https://` one on this machine or a private network (2.15.5) |
 | **Cost tracking** | Per-`(provider, base_url)` accumulation with token and request counts, cached tokens at their own rate (2.13.0); `GET /v1/costs`, audited reset |
 | **Prompt caching** | A top-level `"cache_control": {"type": "ephemeral"}` asks Anthropic and OpenRouter to keep the prompt; what any provider's cache had is in `usage.prompt_tokens_details` (2.13.0, [ADR 017](docs/decisions/017-prompt-caching-is-the-clients-to-ask-for.md)) |
 | **Observability** | Prometheus `/metrics` (incl. per-provider latency histograms), majra event bus + `GET /v1/events/recent`, W3C `traceparent` propagation, opt-in OpenTelemetry spans of each request, its attempts, waits and cache lookup (OTLP, JSON or protobuf), HMAC-SHA256 audit chain |
 | **Health checks & failover** | Background prober with a 3-strike circuit breaker; `router_select` routes around unhealthy backends. `GET /v1/health/providers` reports tracked state |
-| **Response caching** | Exact-key LRU cache with TTL expiry + opt-in semantic cache (embedding cosine similarity) + startup warming |
-| **Hot-reload** | `POST /v1/admin/reload` or `SIGHUP` — re-reads the config in place; a request beside it is checked by the old rules or the new ones, never by half of them (2.15.3) |
+| **Response caching** | Exact-key LRU cache with TTL expiry + opt-in semantic cache (embedding cosine similarity) + startup warming (without `[[auth]]` tokens only: with them, each token has cached answers of its own) |
+| **Hot-reload** | `POST /v1/admin/reload` or `SIGHUP` — re-reads the config in place; a request beside it is checked by the old rules or the new ones, never by half of them (2.15.3). A file that is refused changes nothing: the endpoint answers 500, and the log says why. Token pools keep what they have used (2.15.5) |
 | **Local-first** | Prefers on-device inference; remote APIs as fallback |
 
 ---
@@ -164,7 +163,8 @@ Response:
 ```
 
 `cost_micro_usd` (since 2.5.12) is integer micro-USD — the same figure hoosh accumulates into
-`/v1/costs`, returned by the same call, so summing per-response costs reconciles exactly.
+`/v1/costs`, returned by the same call, so summing the costs of the chats reconciles exactly. Embeddings are in `/v1/costs`
+too since 2.15.5: the tokens their provider reports, at the model's own price, or at 0 when it has none.
 `provider` is the **real serving route**, which can differ from what the model name suggests when
 DLP re-routes a confidential request to a local provider.
 
@@ -210,9 +210,9 @@ with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway
 | GET | `/api/tags` | List models, native Ollama-compatible shape |
 | POST | `/v1/chat/completions` | Inference (OpenAI-compatible) |
 | POST | `/v1/batch` | Concurrent batch inference — `{"requests":[…]}` → `{"results":[…]}`; add `"async":true` for a job id |
-| GET | `/v1/batch/{id}` | Async batch progress (status, completed/failed, results) |
-| POST | `/v1/batch/{id}/cancel` | Cancel an async batch (in-flight items finish) |
-| POST | `/v1/embeddings` | Embeddings (forwarded to Ollama) |
+| GET | `/v1/batch/{id}` | Async batch progress (status, completed/failed, results), for the token that posted it |
+| POST | `/v1/batch/{id}/cancel` | Cancel an async batch (in-flight items finish), likewise |
+| POST | `/v1/embeddings` | Embeddings, from Ollama or an OpenAI-compatible provider. The tokens are in `/metrics` and `/v1/costs`; no token budget is charged |
 | POST | `/v1/audio/speech` | Speech (OpenAI's shape), rendered in process by a `type = "svara"` route: `wav` or `pcm`, 24 kHz 16-bit mono (2.12.2) |
 | POST | `/v1/models/pull` | Pull a model (forwarded to Ollama `/api/pull`) |
 | POST | `/v1/models/delete` | Delete a model (forwarded to Ollama `/api/delete`) |
@@ -227,7 +227,7 @@ with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway
 | GET | `/v1/events/recent` | Recent provider events (health/inference/errors/rate-limit) |
 | GET | `/v1/tools/list` | List registered MCP tools (JSON-RPC 2.0, via bote) |
 | POST | `/v1/tools/call` | Invoke an MCP tool by name (MCP JSON-RPC body, via bote) |
-| GET | `/v1/queue/status` | Request queue status |
+| GET | `/v1/queue/status` | Request queue status. `queued` and `pending` are one count under two names; read `queued`, since 3.0.0 takes `pending` away |
 | GET | `/v1/hardware` | Detected accelerators |
 | GET | `/v1/hardware/telemetry` | Live per-device utilization/memory/temp + interconnect topology |
 | POST | `/v1/hardware/placement` | Model placement plan (fit, quantization, available VRAM) |
@@ -239,6 +239,9 @@ with it ([ADR 021](docs/decisions/021-a-client-bundle-behind-an-optional-gateway
 | GET | `/metrics` | Prometheus metrics (text format) |
 | POST | `/v1/admin/reload` | Hot-reload config (also on `SIGHUP`) |
 | OPTIONS | `*` | CORS preflight |
+
+**A request has a time to arrive in** (2.15.5): 5 seconds for its first byte, 30 for its head, and 30 plus one for each 64 KB for its body.
+One that takes longer, or ends early, is answered **408** and not run. A head over 64 KB is a **431**, a body over `max_body_bytes` a **413**.
 
 ---
 
@@ -328,7 +331,7 @@ adding one, reload (`POST /v1/admin/reload`).
 ## Testing
 
 ```bash
-# Run tests (4616 assertions across 291 groups, and 74 for the client bundle)
+# Run tests (5479 assertions across 347 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
@@ -336,7 +339,7 @@ cyrius test tests/client.tcyr
 cyrius bench tests/hoosh.bcyr
 ```
 
-`tests/hoosh.tcyr` includes 53 of the 59 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
+`tests/hoosh.tcyr` includes 55 of the 59 `src/lib` modules for real, and copies no `src/` code (since 2.9.22;
 `scripts/coverage.sh` lists them). `scripts/wire-smoke.py` runs a real gateway at stub providers and reads it as a
 strict client does. The suite covers: error/HTTP mapping, routing (4 strategies), token budgets,
 cache + cost, queue priority, health FSM, rate limiting, metrics, audit chain

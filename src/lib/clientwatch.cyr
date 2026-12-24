@@ -55,8 +55,8 @@ fn client_watch(cfd) {
     return _cw_set(w, cfd);
 }
 
-# A job runs inside another when a sync batch steals work while it waits (batch.cyr), so job_process puts the thread's
-# client aside in `keep` (CW_SIZE bytes) and back.
+# A job begins with nobody to look after, and leaves the thread as it found it: job_process puts the thread's client
+# aside in `keep` (CW_SIZE bytes) and back. On a serial backend one job may run inside another (wq.cyr).
 fn client_watch_put_aside(keep) {
     var w = thread_local_get(CW_SLOT);
     if (w == 0) { return _cw_set(keep, 0 - 1); }
@@ -138,7 +138,7 @@ fn client_sleep(ms) {
 
 # Up to `n` bytes of a provider's socket: how many, 0 at its end, or a negative error, which is also the answer when the
 # client left first and when the provider said nothing for HTTP_IO_TIMEOUT_S. With no client to look after it is a read,
-# and the socket's own timeout bounds it. Also native TLS's read (client_watch_tls), so it has that signature.
+# and the socket's own timeout bounds it.
 fn upstream_read(fd, buf, n) {
     var w = _cw();
     var quiet = 0;
@@ -157,10 +157,28 @@ fn upstream_read(fd, buf, n) {
     return 0;
 }
 
+# upstream_read for native TLS (client_watch_tls), which reads a record's five-byte head and then the rest.
+#
+# 2.15.5: it also has each connection send what it is given at once (TCP_NODELAY). sandhi writes a request's head and
+# its body apart, and without this the kernel holds the second back until the provider has acknowledged the first: a
+# round trip for every request, and on a connection that has been used before up to 40 ms more, since the provider's
+# kernel waits that long with an acknowledgement. sandhi does not say when it opens a connection. But the first record
+# that a server sends is of its handshake (type 22, its hello; in TLS 1.3 the only one), before any request goes.
+# The connection is closed for a program that a tool starts from then on, too: one that was kept open would be held by
+# that program for as long as it runs.
+fn upstream_read_tls(fd, buf, n) {
+    var got = upstream_read(fd, buf, n);
+    if (got > 0 && n == 5 && load8(buf) == 22) {
+        sock_set_nodelay(fd, 1);
+        sys_fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return got;
+}
+
 # Read every native TLS connection of the process through upstream_read. Once, at startup, before the first of them.
 # What the TLS layer loses with a transport of one's own (lib/tls_native_conn.cyr): it checks a connection's deadline
 # between reads and not inside one, where sandhi's SO_RCVTIMEO bounds it, and it cannot look for the alert behind a
 # write that failed, so a client certificate refused at that moment reads as a broken connection.
 fn client_watch_tls() {
-    return tls_native_set_transport(&upstream_read, 0, 0);
+    return tls_native_set_transport(&upstream_read_tls, 0, 0);
 }
