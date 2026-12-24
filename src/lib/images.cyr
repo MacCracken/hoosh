@@ -22,18 +22,19 @@
 # Requires: reqmem.cyr, jsonlite.cyr, turns.cyr (image_data), compression.cyr (_cmp_substr), sigil (sha256),
 # metadata.cyr, catalog.cyr, route.cyr.
 
-const IMAGES_MAX  = 256;       # in one request; any past it stay in the body
+const IMAGES_ROOM = 16;        # the table starts with room for as many, and doubles (3.0.1: 256 was all it took)
 const IMAGES_MIN  = 256;       # base64 shorter than this stays too: it costs nothing to read
 const IMAGE_TOKENS = 1600;     # what an image is taken to cost before the provider says: Anthropic's most for one
 
-# The table: how many, their bytes, the marker's letter, the buffer the finished body goes in and its size, then a
-# {pointer, length} for each.
+# The table: how many, their bytes, the marker's letter, the buffer the finished body goes in and its size, how many it
+# has room for, then a {pointer, length} for each.
 const IMGS_N      = 0;
 const IMGS_BYTES  = 8;
 const IMGS_LETTER = 16;
 const IMGS_OUT    = 24;
 const IMGS_OUTCAP = 32;
-const IMGS_ENT    = 40;
+const IMGS_ROOM   = 40;
+const IMGS_ENT    = 48;
 
 const IMG_MARK_LEN = 12;       # "hoosh-img-a:" and then the number
 
@@ -57,6 +58,23 @@ fn _is_base64(p, n) {
         i = i + 1;
     }
     return 1;
+}
+
+# `tab` with room for one more in it, or 0 when `a` refuses. A `tab` of 0 is a new one.
+fn _images_room(a, tab) {
+    var n = images_count(tab);
+    var room = IMAGES_ROOM;
+    if (tab != 0) {
+        room = load64(tab + IMGS_ROOM);
+        if (n < room) { return tab; }
+        room = room * 2;
+    }
+    var more = alloc_via(a, IMGS_ENT + room * 16);
+    if (more == 0) { return 0; }
+    if (tab == 0) { memset(more, 0, IMGS_ENT); }
+    else { memcpy(more, tab, IMGS_ENT + n * 16); }
+    store64(more + IMGS_ROOM, room);
+    return more;
 }
 
 # Every image of the body into a new table in `a`, or 0 when it has none to take.
@@ -83,13 +101,10 @@ fn _images_find(a, body, len) {
         var n = load64(&img + IMG_DATA + 8);
         if (n < IMAGES_MIN || memeq(load64(&img + IMG_MIME), "image", 5) == 0) { continue; }
         if (_is_base64(load64(&img + IMG_DATA), n) == 0) { continue; }
-        if (tab == 0) {
-            tab = alloc_via(a, IMGS_ENT + IMAGES_MAX * 16);
-            if (tab == 0) { return 0; }
-            memset(tab, 0, IMGS_ENT);
-        }
+        var roomy = _images_room(a, tab);
+        if (roomy == 0) { return tab; }              # the rest stay in the body
+        tab = roomy;
         var k = load64(tab + IMGS_N);
-        if (k == IMAGES_MAX) { return tab; }
         memcpy(tab + IMGS_ENT + k * 16, &img + IMG_DATA, 16);
         store64(tab + IMGS_N, k + 1);
         store64(tab + IMGS_BYTES, load64(tab + IMGS_BYTES) + n);
@@ -205,7 +220,7 @@ fn images_put_back(a, body, imgs) {
         if (i >= len) { break; }
         i = i + IMG_MARK_LEN;
         var k = 0;
-        while (i < len && load8(body + i) >= 48 && load8(body + i) <= 57 && k < IMAGES_MAX) {
+        while (i < len && load8(body + i) >= 48 && load8(body + i) <= 57 && k < n) {
             k = k * 10 + load8(body + i) - 48;
             i = i + 1;
         }

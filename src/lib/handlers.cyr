@@ -93,6 +93,12 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         return _resp_write(cfd, _resp_retry_after(_resp_err("429", "Too Many Requests", "rate limit exceeded", 0),
             hoosh_ratelimit_wait_s(erl)));
     }
+    var ollama = prov == PROV_OLLAMA && route_is_remote(route) == 0;
+    var want[EMB_SIZE];
+    if (ollama == 1) {
+        var bad = embed_wants(body_ptr, body_len, &want);
+        if (bad != 0) { return http_bad_request(cfd, bad); }
+    }
     var base = route_base_url(route);
     var st = 0;
     var rb = 0;
@@ -117,12 +123,16 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
         }
     } else {
         var resp = 0;
-        if (prov == PROV_OLLAMA) {
-            var osb = sb_room_a(a, load64(input + 8) + strlen(model) * 2 + 64);
+        if (ollama == 1) {
+            var osb = sb_room_a(a, load64(input + 8) + strlen(model) * 2 + 96);
             str_builder_add_cstr(osb, "{\"model\":\"");
             str_builder_add_cstr(osb, model);      # JSON text already (model_name_a)
             str_builder_add_cstr(osb, "\",\"input\":");
             _sb_add_span(osb, load64(input), load64(input + 8));
+            if (load64(&want + EMB_DIMS) > 0) {
+                str_builder_add_cstr(osb, ",\"dimensions\":");
+                str_builder_add_int(osb, load64(&want + EMB_DIMS));
+            }
             str_builder_add_cstr(osb, "}");
             var obl = sb_len(osb);
             resp = http_req_route(route, "POST", "/api/embed", sb_cstr(osb), obl);
@@ -146,7 +156,6 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
     forward_span_end(&fsp, route, model, good, 0);
     # 2.15.5: what the provider says it read, for /metrics, /v1/costs and the span; nothing when it does not say. No
     # token pool is charged for it.
-    var ollama = prov == PROV_OLLAMA && route_is_remote(route) == 0;
     var ptok = 0 - 1;
     if (good == 1) { ptok = embed_tokens(rb, rl, ollama); }
     request_span_end(&sp, "embeddings", route, model, 0, ptok, FIN_NONE, good, _unanswered_why());
@@ -160,7 +169,7 @@ fn handle_embeddings(cfd, body_ptr, body_len) {
             metrics_record(0, 0);
         }
         if (ollama == 1) {
-            var norm = _ollama_embed_to_openai(model, rb, rl);
+            var norm = _ollama_embed_to_openai(model, rb, rl, load64(&want + EMB_B64));
             if (norm == 0) {
                 return http_error(cfd, "502", "Bad Gateway", "embeddings backend returned no embeddings");
             }
@@ -1168,9 +1177,6 @@ fn _validate_chat(pairs, x) {
     return _req_messages_err(pairs, x);
 }
 
-# Upper bound on messages in one chat request (rust-old: handlers.rs).
-var MAX_MESSAGES = 256;
-
 # "temperature must be between 0.0 and 2.0, got 3.5" — the offending value, at body[at], is
 # echoed so a client can see what it actually sent (2.15.5: as it wrote it).
 # 2.11.2: these three messages are built in the request arena, as _resp_err, which copies them, is (ADR 013).
@@ -1197,18 +1203,6 @@ fn _pool_err(name) {
         str_builder_add_cstr(sb, "...");
     }
     str_builder_add_cstr(sb, "' does not exist");
-    return sb_cstr(sb);
-}
-
-# "Too many messages: 300 (max 256)"
-fn _count_err(label, got, max) {
-    var sb = sb_room_a(req_arena(), 64 + strlen(label));
-    str_builder_add_cstr(sb, label);
-    str_builder_add_cstr(sb, ": ");
-    str_builder_add_int(sb, got);
-    str_builder_add_cstr(sb, " (max ");
-    str_builder_add_int(sb, max);
-    str_builder_add_cstr(sb, ")");
     return sb_cstr(sb);
 }
 
@@ -1359,7 +1353,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         var ctxb[STREAM_CTX];
         var ctx = &ctxb;
         stream_ctx(ctx, cfd, model, route, oc);
-        var end = _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
+        var end = _remote_stream_counted(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
         # Ask again, buffered, but only when none of the answer has gone out, or it would be in the reply twice. Its
         # thinking may have (2.13.1): the buffered answer's is left out then, so nothing is there twice, and a model
         # that thinks is mostly thinking when a line is cut. The request that was cut is charged for what it had come to
@@ -1369,8 +1363,8 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
         # client asked for, unless it has read some thinking, which a second stream would have again.
         var rresult = 0;
         var again = 0;
-        var tries[8];
-        store64(&tries, 0);
+        var tries[TRIES_SIZE];
+        memset(&tries, 0, TRIES_SIZE);
         while ((end == STREAM_NONE || end == STREAM_CUT) && load64(ctx + 24) != SENT_ANSWER
           && again <= FWD_AGAIN_MAX) {
             if (end == STREAM_CUT) {
@@ -1386,7 +1380,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
             rresult = 0;
             again = again + 1;
             if (again <= FWD_AGAIN_MAX && load64(ctx + 24) == SENT_NONE) {
-                end = _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
+                end = _remote_stream_counted(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
             }
         }
         var served = SERVED_STREAM;
@@ -1395,6 +1389,7 @@ fn handle_chat_stream(cfd, route, model, msg_raw, msg_len, tools_raw, tools_len,
                 _stream_was_cut(cfd, model, oc);
             } elif (rresult != 0) {
                 served = SERVED_BUFFERED;
+                counts_suspect(route, model, gen, load64(ctx + 72));      # 3.0.1: why the stream may have been refused
                 var rtext = load64(rresult);
                 # 2.13.2: its thinking too, unless the client has had some from the stream that was cut
                 var rthink = load64(rresult + 8);
@@ -1537,7 +1532,7 @@ fn _embed_query_body(model, route, body_ptr, body_len) {
         rb = http_body(resp);
         rbl = http_body_len(resp);
         if (route_provider(route) == PROV_OLLAMA) {
-            var norm = _ollama_embed_to_openai(model, rb, rbl);
+            var norm = _ollama_embed_to_openai(model, rb, rbl, 0);
             if (norm == 0) { return 0; }
             rb = str_data(norm);
             rbl = str_len(norm);
@@ -1728,18 +1723,12 @@ fn _chat_prep(req, is_stream) {
         g_maxt = 0;
     }
 
-    # Message-count bounds. An empty array reaches a provider as a malformed
-    # request; an unbounded one is a cheap way to make hoosh do expensive work.
+    # An empty array reaches a provider as a malformed request. How many there may be is the body's limit alone (3.0.1):
+    # through 3.0.0 more than 256 were refused, before the compaction that is made for a long conversation could see it.
     var msg_raw = load64(x + RX_MSGS);
     var msg_raw_len = load64(x + RX_MSGS + 8);
-    var vmc = load64(x + RX_COUNT);
-    if (vmc == 0) {
+    if (load64(x + RX_COUNT) == 0) {
         store64(out + 8, _resp_err("400", "Bad Request", "messages array is empty", 0));
-        return out;
-    }
-    if (vmc > MAX_MESSAGES) {
-        store64(out + 8, _resp_err("400", "Bad Request",
-            _count_err("Too many messages", vmc, MAX_MESSAGES), 0));
         return out;
     }
 

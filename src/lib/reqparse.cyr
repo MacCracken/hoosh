@@ -48,8 +48,9 @@ const RX_TOOLS = 112;          # the `tools` array; an empty one is no tools
 const RX_DROPPED = 128;        # the settings it has that hoosh does not carry, a bit for each (2.15.5)
 const RX_SIZE  = 136;
 
-# OpenAI's settings for a chat that no body hoosh sends has in it. A client that sends one gets its answer without it,
-# so the log has to say so (provider.cyr dropped_note).
+# The settings of a chat that no body hoosh sends has in it: OpenAI's, and since 3.0.1 those that vLLM, llama.cpp and
+# others have added. A client that sends one gets its answer without it, so the log has to say so (provider.cyr
+# dropped_note). One that changes nothing of the answer (user, metadata, store, prompt_cache_key) is not among them.
 enum ReqDropped {
     RD_STOP = 0;
     RD_RESPONSE_FORMAT = 1;
@@ -61,7 +62,19 @@ enum ReqDropped {
     RD_LOGPROBS = 7;
     RD_TOP_LOGPROBS = 8;
     RD_PARALLEL = 9;           # parallel_tool_calls
-    REQ_DROPPED_N = 10;
+    RD_FUNCTIONS = 10;         # what `tools` was called before: its client is answered as if it had none
+    RD_FUNCTION_CALL = 11;     # and tool_choice
+    RD_SERVICE_TIER = 12;
+    RD_VERBOSITY = 13;
+    RD_WEB_SEARCH = 14;        # web_search_options
+    RD_MODALITIES = 15;
+    RD_AUDIO = 16;
+    RD_PREDICTION = 17;
+    RD_TOP_K = 18;
+    RD_MIN_P = 19;
+    RD_REPETITION = 20;        # repetition_penalty
+    RD_TEMPLATE = 21;          # chat_template_kwargs
+    REQ_DROPPED_N = 22;
 }
 
 fn req_dropped_name(k) {
@@ -74,26 +87,69 @@ fn req_dropped_name(k) {
     if (k == RD_LOGIT_BIAS) { return "logit_bias"; }
     if (k == RD_LOGPROBS) { return "logprobs"; }
     if (k == RD_TOP_LOGPROBS) { return "top_logprobs"; }
-    return "parallel_tool_calls";
+    if (k == RD_PARALLEL) { return "parallel_tool_calls"; }
+    if (k == RD_FUNCTIONS) { return "functions"; }
+    if (k == RD_FUNCTION_CALL) { return "function_call"; }
+    if (k == RD_SERVICE_TIER) { return "service_tier"; }
+    if (k == RD_VERBOSITY) { return "verbosity"; }
+    if (k == RD_WEB_SEARCH) { return "web_search_options"; }
+    if (k == RD_MODALITIES) { return "modalities"; }
+    if (k == RD_AUDIO) { return "audio"; }
+    if (k == RD_PREDICTION) { return "prediction"; }
+    if (k == RD_TOP_K) { return "top_k"; }
+    if (k == RD_MIN_P) { return "min_p"; }
+    if (k == RD_REPETITION) { return "repetition_penalty"; }
+    return "chat_template_kwargs";
 }
 
-# Which of those p[0..n) is, or -1. No two are of one length but the first and the third.
+# Which of those p[0..n) is, or -1. By its length, and by its first letter where two have the same.
 fn _req_dropped(p, n) {
+    if (n == 0) { return 0 - 1; }
     var k = 0 - 1;
+    var c = load8(p);
     if (n == 4) {
         k = RD_STOP;
         if (load8(p + 1) == 'e') { k = RD_SEED; }
     }
     elif (n == 1) { k = RD_COUNT; }
+    elif (n == 5) {
+        k = RD_TOP_K;
+        if (c == 'm') { k = RD_MIN_P; }
+        if (c == 'a') { k = RD_AUDIO; }
+    }
     elif (n == 8) { k = RD_LOGPROBS; }
-    elif (n == 10) { k = RD_LOGIT_BIAS; }
-    elif (n == 12) { k = RD_TOP_LOGPROBS; }
+    elif (n == 9) {
+        k = RD_FUNCTIONS;
+        if (c == 'v') { k = RD_VERBOSITY; }
+    }
+    elif (n == 10) {
+        k = RD_LOGIT_BIAS;
+        if (c == 'm') { k = RD_MODALITIES; }
+        if (c == 'p') { k = RD_PREDICTION; }
+    }
+    elif (n == 12) {
+        k = RD_TOP_LOGPROBS;
+        if (c == 's') { k = RD_SERVICE_TIER; }
+    }
+    elif (n == 13) { k = RD_FUNCTION_CALL; }
     elif (n == 15) { k = RD_RESPONSE_FORMAT; }
     elif (n == 16) { k = RD_PRESENCE; }
     elif (n == 17) { k = RD_FREQUENCY; }
+    elif (n == 18) {
+        k = RD_REPETITION;
+        if (c == 'w') { k = RD_WEB_SEARCH; }
+    }
     elif (n == 19) { k = RD_PARALLEL; }
+    elif (n == 20) { k = RD_TEMPLATE; }
     if (k < 0 || memeq(p, req_dropped_name(k), n) == 0) { return 0 - 1; }
     return k;
+}
+
+# 1 when the string at body[v] is `word`.
+fn _req_word_is(body, len, v, word) {
+    var n = strlen(word);
+    return v + n + 2 <= len && load8(body + v) == 34 && memeq(body + v + 1, word, n) == 1
+    && load8(body + v + 1 + n) == 34;
 }
 
 # 1 when the value at body[v] asks for something: not null, and not what the provider does without being told.
@@ -101,11 +157,24 @@ fn _req_dropped_asks(body, len, v, k) {
     if (v >= len || load8(body + v) == 'n') { return 0; }
     if (k == RD_SEED) { return 1; }                                          # 0 is a seed like any other
     if (k == RD_PARALLEL) { return load8(body + v) != 't'; }
-    if (k == RD_COUNT) { return _req_num_milli(body, len, v) != 1000; }
-    if (k == RD_PRESENCE || k == RD_FREQUENCY) { return _req_num_milli(body, len, v) != 0; }
+    if (k == RD_COUNT || k == RD_REPETITION) { return _req_num_milli(body, len, v) != 1000; }
+    if (k == RD_PRESENCE || k == RD_FREQUENCY || k == RD_MIN_P) { return _req_num_milli(body, len, v) != 0; }
+    if (k == RD_TOP_K) { return _req_num_milli(body, len, v) > 0; }          # 0 and -1 are "all of them"
     if (k == RD_RESPONSE_FORMAT) {
         var t = _json_own_value(body, len, v, "type", 4);
-        if (t >= 0 && t + 6 <= len && memeq(body + t, "\"text\"", 6) == 1) { return 0; }
+        if (t >= 0 && _req_word_is(body, len, t, "text") == 1) { return 0; }
+    }
+    if (k == RD_MODALITIES) {
+        var m = _json_ws(body, len, v + 1);
+        if (_req_word_is(body, len, m, "text") == 1) {                       # ["text"] and nothing more
+            m = _json_ws(body, len, m + 6);
+            if (m < len && load8(body + m) == 93) { return 0; }
+        }
+    }
+    if (k == RD_SERVICE_TIER && _req_word_is(body, len, v, "auto") == 1) { return 0; }
+    if (k == RD_VERBOSITY && _req_word_is(body, len, v, "medium") == 1) { return 0; }
+    if (k == RD_FUNCTION_CALL && (_req_word_is(body, len, v, "auto") == 1 || _req_word_is(body, len, v, "none") == 1)) {
+        return 0;                                                            # `functions` says it
     }
     return _says_nothing(body, len, v) == 0;
 }

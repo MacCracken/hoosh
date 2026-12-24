@@ -54,10 +54,35 @@ fn retry_delay_ms(cfg, attempt) {
     return delay + (ns % (spread + 1));
 }
 
-# Wait before the attempt after `attempt`, 0 once the client has left. 2.15.0: under a span of its own (span.cyr).
-fn _retry_wait(cfg, attempt) {
-    if (client_gone() == 1) { return 0; }
+# What a request has used of its retries, which one that is put right and asked again goes on with: the attempts, and
+# the ms it waited because a provider said so.
+const TRIES_USED   = 0;
+const TRIES_WAITED = 8;
+const TRIES_SIZE   = 16;
+
+# The wait before the attempt after `attempt`, in ms, or -1 when there is to be none. 3.0.1: no shorter than the
+# provider's Retry-After. A worker is held for as long, so a request has max_delay_ms for all such waits together. One
+# that does not fit ends it, and the client gets the refusal at once, with the header in it, and not after attempts that
+# the provider has said it will refuse. A little is added to it, as to every wait, or all who were refused at once would
+# be back at once.
+fn retry_wait_ms(cfg, attempt, tries, now) {
     var ms = retry_delay_ms(cfg, attempt);
+    var after = provider_err_retry_ms(now);
+    if (after <= ms) { return ms; }
+    var waited = load64(tries + TRIES_WAITED) + after;
+    if (waited > retry_cap(cfg)) { return 0 - 1; }
+    store64(tries + TRIES_WAITED, waited);
+    var spread = retry_base(cfg) * retry_jitter(cfg) / 100;
+    if (spread <= 0) { return after; }
+    return after + clock_now_ns() % (spread + 1);
+}
+
+# Wait before the attempt after `attempt`, 0 when there is to be none: the client has left, or the provider wants a
+# longer wait than hoosh makes. 2.15.0: under a span of its own (span.cyr).
+fn _retry_wait(cfg, attempt, tries) {
+    if (client_gone() == 1) { return 0; }
+    var ms = retry_wait_ms(cfg, attempt, tries, clock_epoch_secs());
+    if (ms < 0) { return 0; }
     var sp[SPAN_SIZE];
     span_child(&sp);
     span_int(&sp, "delay_ms", ms);
@@ -69,8 +94,8 @@ fn _retry_wait(cfg, attempt) {
 # Retry provider_forward with backoff.
 # Returns result pointer (same as provider_forward) or 0.
 fn retry_forward(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen) {
-    var tries[8];
-    store64(&tries, 0);
+    var tries[TRIES_SIZE];
+    memset(&tries, 0, TRIES_SIZE);
     var again = 0;
     # 2.12.5: refused over one parameter, which the options now have right: no wait, and no attempt used.
     while (again <= FWD_AGAIN_MAX) {
@@ -82,11 +107,11 @@ fn retry_forward(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen)
 }
 
 # retry_forward that answers FWD_AGAIN when it has put the request right, for the caller to send it (2.13.1, a remote
-# stream). tries[0] is the attempts used so far, 0 at first: one client's request has max_retries of them, however often
-# it is put right.
+# stream). `tries` is TRIES_SIZE bytes, 0 at first: one client's request has max_retries attempts, however often it is
+# put right.
 fn retry_forward_again(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len, gen, tries) {
     var max = retry_max(cfg);
-    var attempt = load64(tries);
+    var attempt = load64(tries + TRIES_USED);
     var sp[SPAN_SIZE];                     # 2.15.0: each time a provider is asked is a span
     while (attempt <= max) {
         if (client_gone() == 1) { return 0; }        # 2.13.2: nothing is asked for a client that has left
@@ -101,9 +126,9 @@ fn retry_forward_again(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len
         if (result == FWD_PERMANENT) { return 0; }
         if (result != 0) { return result; }
         if (attempt >= max) { return 0; }
-        if (_retry_wait(cfg, attempt) == 0) { return 0; }
+        if (_retry_wait(cfg, attempt, tries) == 0) { return 0; }
         attempt = attempt + 1;
-        store64(tries, attempt);
+        store64(tries + TRIES_USED, attempt);
     }
     return 0;
 }
@@ -119,6 +144,8 @@ fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_le
     var max = retry_max(cfg);
     var attempt = 0;
     var again = 0;
+    var tries[TRIES_SIZE];
+    memset(&tries, 0, TRIES_SIZE);
     while (attempt <= max) {
         if (client_gone() == 1) { return 0 - 1; }     # 2.13.2: as in retry_forward_again
         span_child(sp);
@@ -133,7 +160,7 @@ fn retry_forward_stream(cfg, route, model, msg_raw, msg_len, tools_raw, tools_le
             continue;
         }
         if (attempt >= max) { return 0 - 1; }
-        if (_retry_wait(cfg, attempt) == 0) { return 0 - 1; }
+        if (_retry_wait(cfg, attempt, &tries) == 0) { return 0 - 1; }
         attempt = attempt + 1;
     }
     return 0 - 1;

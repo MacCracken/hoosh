@@ -87,6 +87,8 @@ Read 2026-12-23, for 3.0.0:
 
 - **Anthropic**, *Pricing*: Claude Opus 5.6 and Sonnet 5.6, with their cache rates. <https://platform.claude.com/docs/en/about-claude/pricing>
 - **Google**, *Pricing* and *Deprecations*: which names a newer model answers, and the rates of Gemini 3.6 to 3.8 Flash from 2027-01-01.
+  `gemini_signs` goes by the first too (3.0.1): `gemini-2.5-pro` is `gemini-3.8-flash` and `gemini-2.5-flash` is `gemini-3.5-flash-lite` since
+  2026-12-01, and `gemini-2.5-flash-lite` is itself. The *Changelog* of 2026-11-02 has the check of `thought_signature` among what breaks.
   <https://aistudio.google.com/docs/pricing>, <https://ai.google.dev/gemini-api/docs/deprecations>
 - **OpenAI**, *Deprecations*: `gpt-4o`, `gpt-4.1` and their minis go on 2027-01-14. <https://developers.openai.com/api/docs/deprecations>
 
@@ -134,6 +136,28 @@ Read 2026-12-23, for 3.0.0:
   `streamGenerateContent`, was asked of Google itself on 2026-12-23, with a key that is none. So was
   `FunctionDeclaration.parametersJsonSchema` (`gemini.cyr`), which takes the JSON Schema that `parameters` refuses.
   <https://github.com/googleapis/googleapis/blob/master/google/ai/generativelanguage/v1beta/generative_service.proto>
+
+## A stream's own token counts — `src/lib/provider.cyr` (`_counts_wanted`)
+
+Read on 2026-12-23. Each of these takes `stream_options: {"include_usage": true}` and sends a last chunk with `usage` for it:
+
+- **vLLM**: `stream_options: StreamOptions | None` in `vllm/entrypoints/openai/chat_completion/protocol.py`, refused where `stream` is not set.
+  <https://github.com/vllm-project/vllm>
+- **llama.cpp**: "server : include usage statistics only when user request them", <https://github.com/ggml-org/llama.cpp/pull/16052>. Seen in a
+  copy of `tools/server/server-task.cpp`, not in the repository itself.
+- **LM Studio**: its API changelog, 0.3.18, <https://lmstudio.ai/docs/developer/api-changelog>. **LocalAI**: `StreamOptions` in
+  `core/schema/openai.go`, <https://github.com/mudler/LocalAI>.
+- **Groq**: its API reference, "Only set this when you set `stream: true`", <https://console.groq.com/docs/api-reference>. **xAI**: *Cost tracking*,
+  <https://docs.x.ai/developers/cost-tracking>.
+
+Not asked:
+
+- **OpenRouter**, *Usage accounting*: the field is deprecated and does nothing, and usage is in the last chunk always.
+  <https://openrouter.ai/docs/use-cases/usage-accounting>
+- **Mistral** has had the counts in its streams since 2024, <https://docs.mistral.ai/resources/release-notes/2024-01-16-token-usage-in-streaming-requests>,
+  and refused the field with a 422 (`extra_forbidden`), <https://github.com/griptape-ai/griptape/issues/1322>. What an older server of the others
+  says of it is not known, so no words are read: a stream refused with a 400 or a 422 is asked for once more without the field
+  (`counts_doubted`).
 
 ## Thinking on Ollama — `src/lib/provider.cyr`, `src/lib/catalog.cyr`
 

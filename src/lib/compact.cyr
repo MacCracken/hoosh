@@ -84,14 +84,32 @@ fn context_token_limit(ctx_window) {
 # The system's message is written first when it is older than what is kept, and stays where it is among that. And what
 # is kept begins with the user's word: _cmp_ask.
 
-# The messages the table below has room for, which is handlers.cyr's MAX_MESSAGES, the most a request may have. A
-# longer list goes on as it came.
-var MAX_MSG_OFFSETS = 256;
-# A message in the table: where it begins and ends in the array, and its role (TR_*).
+# A message in the table: where it begins and ends in the array, its role (TR_*), and what _cmp_ask needs of it: the
+# last of the user's before it, or -1, and the first from it on that is not the system's.
+#
+# 3.0.1: the table has room for CMP_ROOM messages, and for more when that is too few (_cmp_more). Through 3.0.0 a
+# request had 256 at most, so a conversation long enough to be compacted by its count alone was refused before it could
+# be. With no such limit everything here reads the list once: what takes a turn of the list for each message would have
+# a worker for minutes, with as many small ones as 8 MiB have room for.
 const CMP_AT   = 0;
 const CMP_END  = 8;
 const CMP_ROLE = 16;
-const CMP_SIZE = 24;
+const CMP_USER = 24;
+const CMP_SAID = 32;
+const CMP_SIZE = 40;
+var CMP_ROOM = 256;
+
+# The room to have when `count` messages have come in the first `read` bytes of `len`: as many as there will be when the
+# rest are like them, and an eighth more. Twice as many at the least. By doubling alone, the tables that were too small
+# take as much of the arena as the last one, which is 200 MB for the most messages that 8 MiB hold.
+fn _cmp_more(count, read, len) {
+    var room = count * 2;
+    if (read <= 0) { return room; }
+    var likely = count * len / read;
+    likely = likely + likely / 8;
+    if (likely > room) { return likely; }
+    return room;
+}
 
 fn compact_messages(msg_ptr, msg_len, max_tokens, cpt_x10) {
     return compact_messages_a(default_alloc(), msg_ptr, msg_len, max_tokens, cpt_x10);
@@ -107,19 +125,30 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     var est = estimate_tokens(msg_ptr, msg_len, ratio);
     if (est <= max_tokens) { return _cmp_span(a, msg_ptr, msg_len); }       # already fits
 
-    var table = alloc_via(a, MAX_MSG_OFFSETS * CMP_SIZE);
+    var room = CMP_ROOM;
+    var table = alloc_via(a, room * CMP_SIZE);
     if (table == 0) { return _cmp_span(a, msg_ptr, msg_len); }
     var count = 0;
+    var user = 0 - 1;                 # the user's last message so far
     var sys = 0 - 1;                  # the system's message: the first of that role
     var t[TURN_SIZE];
     var i = turns_open(msg_ptr, msg_len);
-    while (count < MAX_MSG_OFFSETS) {
+    while (1 == 1) {
         var e = turn_next(msg_ptr, msg_len, i, &t);
         if (e < 0) { break; }
+        if (count == room) {
+            room = _cmp_more(count, i, msg_len);
+            var more = alloc_via(a, room * CMP_SIZE);
+            if (more == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+            mem_copy_words(more, table, count * CMP_SIZE);
+            table = more;
+        }
         var m = table + count * CMP_SIZE;
         store64(m + CMP_AT, load64(&t + TURN_P) - msg_ptr);
         store64(m + CMP_END, e);
         store64(m + CMP_ROLE, load64(&t + TURN_ROLE));
+        store64(m + CMP_USER, user);
+        if (load64(&t + TURN_ROLE) == TR_USER) { user = count; }
         if (sys < 0 && load64(&t + TURN_ROLE) == TR_SYSTEM) { sys = count; }
         count = count + 1;
         i = e;
@@ -127,6 +156,14 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
     # What did not get to the list's end has something in it that is no message: it goes on as it came, and whole.
     i = _json_ws(msg_ptr, msg_len, i);
     if (i >= msg_len || load8(msg_ptr + i) != 93) { return _cmp_span(a, msg_ptr, msg_len); }
+
+    i = count - 1;
+    var said = count;
+    while (i >= 0) {
+        if (load64(table + i * CMP_SIZE + CMP_ROLE) != TR_SYSTEM) { said = i; }
+        store64(table + i * CMP_SIZE + CMP_SAID, said);
+        i = i - 1;
+    }
 
     # Budget: max chars = max_tokens * chars/token (ratio is scaled by 10)
     var budget = max_tokens * ratio / 10;
@@ -239,12 +276,10 @@ fn _cmp_from(table, count, sys, k, msg_len) {
 # and results, so what was kept of it was rounds alone: the model no longer had its task, and Gemini takes no
 # conversation that begins with a call.
 fn _cmp_ask(table, count, k) {
-    var i = k;
-    while (i < count && load64(table + i * CMP_SIZE + CMP_ROLE) == TR_SYSTEM) { i = i + 1; }
+    if (k >= count) { return 0 - 1; }
+    var i = load64(table + k * CMP_SIZE + CMP_SAID);
     if (i >= count || load64(table + i * CMP_SIZE + CMP_ROLE) != TR_ASSISTANT) { return 0 - 1; }
-    i = k - 1;
-    while (i >= 0 && load64(table + i * CMP_SIZE + CMP_ROLE) != TR_USER) { i = i - 1; }
-    return i;
+    return load64(table + k * CMP_SIZE + CMP_USER);
 }
 
 # The length of the i-th message of the table.

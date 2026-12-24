@@ -353,7 +353,10 @@ fn catalog_start() {
         # wq.cyr: on a serial backend a timer thread would never return.
         if (THREADS_CONCURRENT != 0) {
             _cat_timer_on = 1;
-            thread_create(&_cat_timer_thread, 0);
+            if (thread_create(&_cat_timer_thread, 0) == 0) {           # 3.0.1
+                _cat_timer_on = 0;
+                hlog_warn("catalog: no thread for the timer: the lists of models are not fetched again");
+            }
         }
     }
     return 0;

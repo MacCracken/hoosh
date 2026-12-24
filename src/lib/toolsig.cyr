@@ -21,7 +21,7 @@
 #
 # Requires: lib/thread.cyr (mutex), keep.cyr, reqmem.cyr.
 
-const TOOLSIG_MAX = 1024;
+const TOOLSIG_MAX = 8192;           # 3.0.1: 1024 before, which one long conversation can have by itself
 const TOOLSIG_LONGEST = 262144;     # longer than this is not kept
 const TOOLSIG_ID_LONGEST = 1024;    # nor is a call with a longer id
 const TOOLSIG_PIECES = 16384;       # 32 MB, for all of them together
@@ -38,18 +38,20 @@ enum ToolSigKind {
 
 # An entry: a hash of the kind and the id (0: the entry is free), the kind, when it was last used, then three
 # {address, length}: the id, Gemini's own id for the call when hoosh's does not have it in it, and the signature or the
-# reasoning, whose address is its first piece's.
+# reasoning, whose address is its first piece's. Then the next entry of its row (_toolsig_row).
 const TS_HASH = 0;
 const TS_KIND = 8;
 const TS_USED = 16;
 const TS_ID   = 24;
 const TS_GID  = 40;
 const TS_SIG  = 56;
-const TS_SIZE = 72;
+const TS_NEXT = 72;
+const TS_SIZE = 80;
 
 var _toolsig_lock = 0;
 var _toolsig_pool = 0;              # the ids
 var _toolsig_tab = 0;
+var _toolsig_rows = 0;              # TOOLSIG_MAX lists of entries, by hash (3.0.1: each lookup went through them all)
 var _toolsig_tick = 0;              # goes up with every use
 var _toolsig_free = 0;              # the free pieces, a list
 var _toolsig_free_n = 0;
@@ -57,9 +59,10 @@ var _toolsig_made = 0;              # pieces ever allocated: never past TOOLSIG_
 
 fn toolsig_init() {
     if (_toolsig_tab != 0) { return 0; }
-    var tab = alloc(TOOLSIG_MAX * TS_SIZE);
+    var tab = alloc(TOOLSIG_MAX * (TS_SIZE + 8));
     if (tab == 0) { return 0; }
-    memset(tab, 0, TOOLSIG_MAX * TS_SIZE);
+    memset(tab, 0, TOOLSIG_MAX * (TS_SIZE + 8));
+    _toolsig_rows = tab + TOOLSIG_MAX * TS_SIZE;
     _toolsig_pool = keep_pool_new();
     _toolsig_lock = mutex_new();
     _toolsig_tab = tab;
@@ -75,6 +78,24 @@ fn _toolsig_hash(kind, id, n) {
     }
     if (h == 0) { return 1; }
     return h;
+}
+
+# Where the first entry of the row of the hash `h` is written.
+fn _toolsig_row(h) { return _toolsig_rows + ((h ^ (h >> 17)) & (TOOLSIG_MAX - 1)) * 8; }
+
+# The entry out of its row, if it is in one, and into that of `h`, when it is not 0.
+fn _toolsig_move(e, h) {
+    if (load64(e + TS_HASH) != 0) {
+        var at = _toolsig_row(load64(e + TS_HASH));
+        while (load64(at) != e) { at = load64(at) + TS_NEXT; }
+        store64(at, load64(e + TS_NEXT));
+    }
+    store64(e + TS_HASH, h);
+    if (h == 0) { return 0; }
+    var row = _toolsig_row(h);
+    store64(e + TS_NEXT, load64(row));
+    store64(row, e);
+    return 0;
 }
 
 # The bytes p[0..n) into the entry's {address, length} at `at`, over what was there: an id.
@@ -124,7 +145,7 @@ fn _toolsig_clear(e) {
     _toolsig_drop(e);
     _toolsig_set(e + TS_ID, 0, 0);
     _toolsig_set(e + TS_GID, 0, 0);
-    store64(e + TS_HASH, 0);
+    _toolsig_move(e, 0);
     store64(e + TS_USED, 0);
     return 0;
 }
@@ -172,13 +193,12 @@ fn _toolsig_fill(e, p, n) {
 
 fn _toolsig_find(kind, id, n) {
     var h = _toolsig_hash(kind, id, n);
-    var i = 0;
-    while (i < TOOLSIG_MAX) {
-        var e = _toolsig_tab + i * TS_SIZE;
+    var e = load64(_toolsig_row(h));
+    while (e != 0) {
         if (load64(e + TS_HASH) == h && load64(e + TS_KIND) == kind && load64(e + TS_ID + 8) == n) {
             if (memeq(load64(e + TS_ID), id, n) == 1) { return e; }
         }
-        i = i + 1;
+        e = load64(e + TS_NEXT);
     }
     return 0;
 }
@@ -201,7 +221,7 @@ fn toolsig_put(kind, id, idl, gid, sig) {
     var e = _toolsig_find(kind, id, idl);
     if (e == 0) { e = _toolsig_oldest(0, 0); }
     _toolsig_drop(e);
-    store64(e + TS_HASH, _toolsig_hash(kind, id, idl));
+    _toolsig_move(e, _toolsig_hash(kind, id, idl));
     store64(e + TS_KIND, kind);
     _toolsig_set(e + TS_ID, id, idl);
     _toolsig_set(e + TS_GID, load64(gid), load64(gid + 8));
@@ -213,12 +233,15 @@ fn toolsig_put(kind, id, idl, gid, sig) {
 
 # What was kept for the call `id` of this kind, copied into `a`: the spans `gid` and `sig`, each with length 0 when
 # there is none. Returns 1 when the call is known. The copy is made under the lock: a new call may take the entry the
-# moment it is released.
+# moment it is released. `sig` is 0 for one who needs only the id (3.0.1): a signature may be 256 KB, and a request can
+# name one call as often as it has room for.
 fn toolsig_get(a, kind, id, idl, gid, sig) {
     store64(gid, 0);
     store64(gid + 8, 0);
-    store64(sig, 0);
-    store64(sig + 8, 0);
+    if (sig != 0) {
+        store64(sig, 0);
+        store64(sig + 8, 0);
+    }
     if (_toolsig_tab == 0 || idl <= 0) { return 0; }
     mutex_lock(_toolsig_lock);
     var e = _toolsig_find(kind, id, idl);
@@ -232,7 +255,7 @@ fn toolsig_get(a, kind, id, idl, gid, sig) {
                 store64(gid + 8, n);
             }
         }
-        _toolsig_copy(a, e, sig);
+        if (sig != 0) { _toolsig_copy(a, e, sig); }
     }
     mutex_unlock(_toolsig_lock);
     return e != 0;

@@ -171,36 +171,29 @@ fn _cmp_substr(p, plen, needle, nlen) {
     return _mem_find(p, plen, needle, nlen);
 }
 
-# The id of each tool call of the assistant's message objp[0..objl) into out, a vec in `a`, as a span in `a`: empty for
-# a call that has none. Returns 0, or -1 when `a` refuses (some ids are then missing).
-fn _cmp_collect_ids(a, objp, objl, out) {
+# Note in `whose`, a map from an id to the turn whose call has it, that turn `k`, the message objp[0..objl), has a call
+# of each of its ids: an empty one for a call that has none. The last turn with an id is the one that the map has.
+# Returns 0, or -1 when `a` refuses (some ids are then missing).
+fn _cmp_note_ids(a, objp, objl, whose, k) {
     var t[TURN_SIZE];
     var call[CALL_SIZE];
     turn_read(objp, objl, &t);
     if (load64(&t + TURN_CALLS) < 0) { return 0; }
     var i = call_next(&t, load64(&t + TURN_CALLS) + 1, &call);
     while (i >= 0) {
-        var idspan = alloc_via(a, 16);
-        if (idspan == 0) { return 0 - 1; }
-        memcpy(idspan, &call + CALL_ID, 16);
-        if (vec_push_a(a, out, idspan) < 0) { return 0 - 1; }
+        if (_span_map_set(a, whose, &call + CALL_ID, k) < 0) { return 0 - 1; }
         i = call_next(&t, i, &call);
     }
     return 0;
 }
 
-# True if (ptr,len) matches any id span in the vec.
-fn _cmp_id_in(ids, ptr, len) {
-    var n = vec_len(ids);
-    var i = 0;
-    while (i < n) {
-        var e = vec_get(ids, i);
-        if (load64(e + 8) == len) {
-            if (memeq(load64(e), ptr, len) == 1) { return 1; }
-        }
-        i = i + 1;
-    }
-    return 0;
+# m[span] = v, in the arena `a` that the map is of. A span is laid out as the stdlib's Str, which such a map has for its
+# keys, and is copied: the map keeps the key's address. Returns 0, or -1 when `a` refuses.
+fn _span_map_set(a, m, span, v) {
+    var key = alloc_via(a, 16);
+    if (key == 0) { return 0 - 1; }
+    memcpy(key, span, 16);
+    return map_set_a(a, m, key, v);
 }
 
 # Prune stale tool-call/result pairs from a messages array. Returns a 16-byte
@@ -220,11 +213,12 @@ fn _cmp_span(a, msg_ptr, msg_len) {
 
 # prune_tool_pairs in `a` (2.11.2, ADR 013: the chat path's request arena): its span table, id list and the rebuilt
 # array, which is never longer than the input and is read in place. Through 2.11.1 all of it stayed on the heap, with
-# a copy of every message kept.
+# a copy of every message kept. 3.0.1: the turn that a result belongs to is looked up. Every turn before it was read for
+# its id, which is no work for the 256 messages that a request could have, and minutes of it for all that 8 MiB hold.
 fn prune_tool_pairs_a(a, msg_ptr, msg_len) {
-    var spans = vec_new_a(a);   # each message, PRN_SIZE bytes
-    var turns = vec_new_a(a);   # the ids of each turn with calls, a vec of spans
-    if (spans == 0 || turns == 0) { return _cmp_span(a, msg_ptr, msg_len); }
+    var spans = vec_new_a(a);         # each message, PRN_SIZE bytes
+    var whose = map_new_str_a(a);     # the turn that has the call of an id: the first with calls is 0
+    if (spans == 0 || whose == 0) { return _cmp_span(a, msg_ptr, msg_len); }
     var t[TURN_SIZE];
     var total = 0;
     var i = turns_open(msg_ptr, msg_len);
@@ -261,30 +255,22 @@ fn prune_tool_pairs_a(a, msg_ptr, msg_len) {
     var stale_count = total - _CMP_KEEP_RECENT;
     var near = 0 - 1;                 # the turn that the last message of the assistant's is, or -1 when it has no calls
     var n = vec_len(spans);
+    var turns = 0;
     var m = 0;
     while (m < n) {
         var sp = vec_get(spans, m);
         if (load64(sp + PRN_KIND) == PRN_SAYS) { near = 0 - 1; }
         if (load64(sp + PRN_KIND) == PRN_CALLS) {
-            var ids = vec_new_a(a);
-            if (ids == 0) { return _cmp_span(a, msg_ptr, msg_len); }
-            if (_cmp_collect_ids(a, msg_ptr + load64(sp + PRN_AT), load64(sp + PRN_END) - load64(sp + PRN_AT), ids) < 0
-              || vec_push_a(a, turns, ids) < 0) {
+            var at = load64(sp + PRN_AT);
+            if (_cmp_note_ids(a, msg_ptr + at, load64(sp + PRN_END) - at, whose, turns) < 0) {
                 return _cmp_span(a, msg_ptr, msg_len);
             }
-            near = vec_len(turns) - 1;
+            near = turns;
+            turns = turns + 1;
             store64(sp + PRN_DROP, near < stale_count);
         }
         if (load64(sp + PRN_KIND) == PRN_RESULT) {
-            var its = near;
-            var k = vec_len(turns);
-            while (k > 0) {
-                k = k - 1;
-                if (_cmp_id_in(vec_get(turns, k), load64(sp + PRN_ID), load64(sp + PRN_ID + 8)) == 1) {
-                    its = k;
-                    k = 0;
-                }
-            }
+            var its = map_get_or(whose, sp + PRN_ID, near);
             store64(sp + PRN_DROP, its >= 0 && its < stale_count);
         }
         m = m + 1;

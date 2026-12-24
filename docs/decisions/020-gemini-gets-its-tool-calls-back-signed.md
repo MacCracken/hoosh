@@ -19,16 +19,17 @@ beside it, and a request that has the call without it is a 400. OpenAI's shape h
 2. **The signature goes to the client on the call,** as `extra_content.google.thought_signature`, the name Google's own
    OpenAI-compatible endpoint has for it. A client that returns its messages whole returns it. It is taken off again
    before a request to anyone but Google.
-3. **hoosh keeps the last 1024 calls' signatures too,** by the call's id, which every client has to return
+3. **hoosh keeps the last 8192 calls' signatures too** (1024 before 3.0.1), by the call's id, which every client has to return
    (`src/lib/toolsig.cyr`). Many clients rebuild a message from the id, the name and the arguments.
 4. **A call with a signature in neither place** (hoosh restarted, or another model made the call) goes with the value Google
-   documents for a call its model did not make, `skip_thought_signature_validator`.
+   documents for a call its model did not make, `skip_thought_signature_validator`. That is for Gemini 3 and later, and since
+   3.0.1 for `gemini-2.5-pro` and `gemini-2.5-flash`, which Google answers with one of those since 2026-12-01.
 5. **A call's id holds Gemini's own:** `gm_` and then the id Gemini gave, since the call and its result must both name it.
    Where Gemini gives none, hoosh makes one.
 
 ## Consequences
 
-- The signatures are up to 32 KB each, so 32 MB at most. They are opaque, kept in memory only, and go into nothing but a
+- The signatures are up to 32 KB each, and 32 MB of them are kept at most. They are opaque, kept in memory only, and go into nothing but a
   request to Gemini. They are not in the logs, the events or the audit chain.
 - Two hoosh instances behind one address share no memory of signatures. A client that drops `extra_content` and reaches the
   other one gets the value of point 4: the call is accepted, and the model thinks it over again.

@@ -882,65 +882,55 @@ fn cmd_infer_remote(url, model, prompt, stream) {
     }
     var failed = 0;
     var done = 0;
-    var acc = 0;
+    var cap = 65536;
+    var acc = 0;                 # the bytes in buf: the events not yet read, from the start of a line
+    var seen = 0;                # those of them that have no line end
     while (1 == 1) {
-        var n = sys_read(fd, buf + acc, 65536 - acc - 1);
+        # 3.0.1: an event longer than the buffer has one of twice the size. It was dropped at 60,000 bytes, and its text
+        # was missing from an answer that ended well.
+        if (acc == cap - 1) {
+            var longer = 0;
+            if (cap < REMOTE_MAX_BYTES * 2) { longer = alloc(cap * 2); }
+            if (longer == 0) {
+                println("");
+                println("error: an event of the stream is too long");
+                failed = 1;
+                break;
+            }
+            mem_copy_words(longer, buf, acc);
+            buf = longer;
+            cap = cap * 2;
+        }
+        var n = sys_read(fd, buf + acc, cap - acc - 1);
         if (n <= 0) { break; }
         acc = acc + n;
         store8(buf + acc, 0);
-        # Always rescan from 0 and carry the unconsumed tail forward.
-        #
-        # This used to start the scan at the PRE-READ fill level, so a `data: `
-        # marker delivered by an earlier read was never re-tested, and the
-        # `acc > 60000` reset discarded a partial frame outright. That is not a
-        # rare split: an event was three writes through 2.15.4, and a read that
-        # returned exactly the 6-byte "data: " was the expected case, on which
-        # `while (i + 6 < acc)` would not even run. Against a fast local
-        # gateway the CLI could print almost nothing.
-        var consumed = 0;
-        var i = 0;
-        while (i + 6 <= acc) {
-            if (memeq(buf + i, "data: ", 6) == 1) {
-                var j = i + 6;
-                var start = j;
-                while (j < acc && load8(buf + j) != 10) { j = j + 1; }
-                if (j >= acc) {
-                    # Frame is incomplete — keep it for the next read.
-                    i = acc;
-                }
-                else {
-                    var flen = j - start;
-                    if (flen >= 6 && memeq(buf + start, "[DONE]", 6) == 1) {
+        var line = 0;
+        while (seen < acc) {
+            if (load8(buf + seen) == 10) {
+                var at = buf + line + 6;
+                var len = seen - line - 6;
+                if (len > 0 && memeq(buf + line, "data: ", 6) == 1) {
+                    if (len >= 6 && memeq(at, "[DONE]", 6) == 1) {
                         done = 1;
-                    } elif (flen > 0) {
-                        var piece = ollama_extract_text(buf + start, flen);
-                        _cli_reply(piece);
-                        if (_own_error(buf + start, flen) >= 0) {
+                    } else {
+                        _cli_reply(ollama_extract_text(at, len));
+                        if (_own_error(at, len) >= 0) {
                             println("");
-                            sys_write(1, buf + start, flen);
+                            sys_write(1, at, len);
                             failed = 1;
                         }
                     }
-                    i = j + 1;
-                    consumed = i;
                 }
+                line = seen + 1;
             }
-            else { i = i + 1; }
+            seen = seen + 1;
         }
-        # Slide the unconsumed tail down rather than dropping it.
-        if (consumed > 0) {
-            var rem = acc - consumed;
-            var k = 0;
-            while (k < rem) {
-                store8(buf + k, load8(buf + consumed + k));
-                k = k + 1;
-            }
-            acc = rem;
-            store8(buf + acc, 0);
+        if (line > 0) {
+            memmove(buf, buf + line, acc - line);
+            acc = acc - line;
+            seen = acc;
         }
-        # A single frame larger than the buffer cannot be completed; drop it
-        # rather than wedging with acc pinned at the ceiling.
-        if (acc > 60000) { acc = 0; }
     }
     sock_close(fd);
     println("");
@@ -1078,7 +1068,12 @@ fn signals_init() {
         hlog_warn("signal: signalfd unavailable; Ctrl-C will terminate abruptly");
         return 0;
     }
-    thread_create(&_sig_thread, 0);
+    if (thread_create(&_sig_thread, 0) == 0) {              # 3.0.1: nor may they be when nobody reads them
+        sys_sigprocmask(SIG_UNBLOCK, mask, 0);
+        sys_close(_sigfd);
+        _sigfd = 0 - 1;
+        hlog_warn("signal: no thread to read signals; Ctrl-C will terminate abruptly");
+    }
     #endif
     return 0;
 }

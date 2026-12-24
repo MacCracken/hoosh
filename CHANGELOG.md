@@ -5,6 +5,73 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] — 2026-12-23
+
+**Wrong answers.** What a client was refused, or got wrong, or was not told. No config needs a change.
+
+### Fixed: what a client is answered
+
+- **A chat may have as many messages as fit in a body.** More than 256 were a 400, "Too many messages", which came before the compaction that is
+  made for a long conversation. The body's limit of 8 MiB is the only one now. An agent that stopped short of 256 for hoosh's sake need not.
+  What had been made for so many has room for all of them too: a request's images, of which the first 256 were set aside and the rest
+  were taken for text, and the signatures of tool calls that hoosh keeps for a client that drops them, 8192 and not 1024.
+- **A query string changes nothing.** `/v1/models?limit=20` and `/v1/health?x=1` were a 404, and so was a chat whose client adds an `api-version`.
+- **Embeddings from a plain-http Ollama have the length that was asked for.** `dimensions` was left out of the request without a word, so a client got
+  384 numbers for its 64. `encoding_format: "base64"`, which OpenAI's clients ask for by themselves, is answered with base64, the same
+  bytes that Ollama's own OpenAI endpoint gives. A `dimensions` that is no length is refused, and so is a format that there is not.
+- **A chat waits as long as its provider asks.** hoosh's own retry did not read `Retry-After`, and used up its attempts within seconds. All such waits
+  of one request together are held to `[[retry]] max_delay_ms`. A longer one ends the retries, and the client gets the 429 with its
+  `Retry-After` at once.
+- **Gemini 2.5 Pro and 2.5 Flash take the tool calls of another model.** Google answers both names with a newer model since 2026-12-01, and that one
+  refuses a call without a signature. hoosh sent it none.
+- **`hoosh infer --stream` prints an event of any length** up to 8 MB. One of more than 60,000 bytes was dropped, and the answer ended well.
+
+### Fixed: what is counted
+
+- **A stream's tokens are the provider's own count** at vLLM, llama.cpp, LM Studio, LocalAI, Groq and xAI too. hoosh asked for them only at OpenAI,
+  DeepSeek and a remote Ollama. For the others the usage, the cost and the token pool went by an estimate, and a client that asked for
+  the counts got none. When a server refuses such a stream, hoosh finds out whether it was for the field, by asking without it, and
+  remembers that for the model. OpenRouter and Mistral send them unasked.
+
+### Fixed: what an operator is told
+
+- **A gateway that can start no worker says so and ends.** It took every connection and answered none, where a limit on memory or threads was too
+  low. With some of its workers it serves, and the log says how many. The signal thread, the clock and the timers are looked at too: without
+  a clock thread the cache's age and the rate limits stood still, and without the health thread no provider was asked again whether it is up.
+- **The log names 12 more settings that hoosh does not carry,** beside the ten of 2.15.5: `functions` and `function_call`, whose client lost its tools
+  without a word, `service_tier`, `verbosity`, `web_search_options`, `modalities`, `audio`, `prediction`, `top_k`, `min_p`, `repetition_penalty` and
+  `chat_template_kwargs`.
+
+### Security
+
+- **A `/` in a model's name stays in it.** In a request to Google it began another part of the path, so a name with `../` in it was another path on
+  Google's host, asked with the operator's key. The path still ended in `:generateContent`, and only a client that may use the gateway could
+  send one.
+- **A tool call's kept signature goes into a request once.** One that named the same call 200,000 times had it copied as often, up to 256 KB
+  each, and the worker that ran out of memory over it was gone.
+
+### Internal
+
+- **What reads the messages reads each of them once.** Compaction, the pruning of old tool results, and the names of Gemini's results each went through the
+  list again for every message. A chat of 140,000 messages is answered in 0.3 s, in the shape of whichever provider.
+- **A provider that is silent for 300 seconds is known by either of sandhi's words for it,** on a stream as on a buffered request. sandhi 1.14.11, which
+  comes with cyrius 6.8, uses the other one.
+- **Tested at a real Ollama 0.40.24:** `dimensions`, base64, a stream's counts, and a chat of 1,001 messages.
+
+### Benchmarks
+
+**3.0.1 costs what 3.0.0 did.** 75 rows, two of them new. They were run in turn with 3.0.0's five times each, on an idle machine, and are compared
+by their fastest runs. The median is where it was, and 65 are within 3%.
+
+- **A whole request** takes the same processor time: `/v1/health` 33 µs (33), `/v1/models` 87 µs (88), a chat 128 µs (128). These are medians of
+  nine rounds against a local stub.
+- **New:** `compact_240_messages` and `prune_80_calls`, a conversation of the length that 3.0.0 still took: 93 µs (94 in 3.0.0) and 195 µs (191).
+- **Slower:** `image_1mb_to_anthropic`, 2.57 ms (2.17). The function that takes the time is the same to the byte and lies elsewhere in the program.
+  Moved by a few bytes, in this very source, it takes 2.16 to 2.18 ms in four places of six. `req_index_short`, 425 ns (403), and
+  `trace_begin_child`, 404 ns (380), of which the first has 12 more settings to know.
+- **`benchmarks.md` marks more than that:** `metadata_lookup_live_catalog` 303 ns and `cost_record_live_catalog` 396 ns. It is one run, and eight others
+  gave 208 to 247 and 292 to 324.
+
 ## [3.0.0] — 2026-12-23
 
 **Closed where it was open by default, and plain about what it refuses.** Any web page in the operator's browser could chat on the operator's keys; a

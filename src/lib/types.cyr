@@ -1,7 +1,7 @@
 # types.cyr — enums, error codes, provider types for hoosh
 # All shared constants and type definitions.
 
-var HOOSH_VERSION = "3.0.0";
+var HOOSH_VERSION = "3.0.1";
 
 # ================================================================
 # Provider types
@@ -181,6 +181,7 @@ enum GenFix {
     GEN_FIX_THINK_ON  = 64;  # Ollama takes `think` for the model as true or false, and no level (2.14.0)
     GEN_FIX_RESPONSES = 128; # the request goes to /v1/responses (2.14.1, responses.cyr)
     GEN_FIX_NO_ITEMS  = 256; # ... and it refused the reasoning of an earlier call
+    GEN_FIX_NO_COUNTS = 512; # the stream was refused, and goes without stream_options (3.0.1, counts_doubted)
 }
 
 enum GenCache {
@@ -217,6 +218,11 @@ fn gen_set_effort_name(g, name) { if (g != 0) { store64(g + 32, name); } return 
 fn gen_set_usage(g, on) { if (g != 0) { store64(g + 40, on); } return 0; }
 fn gen_set_cache(g, mode) { if (g != 0) { store64(g + 56, mode); } return 0; }
 fn gen_add_fix(g, bit) { if (g != 0) { store64(g + 48, load64(g + 48) | bit); } return 0; }
+
+fn gen_drop_fix(g, bit) {
+    if (gen_has_fix(g, bit) == 1) { store64(g + 48, load64(g + 48) - bit); }
+    return 0;
+}
 
 fn gen_has_fix(g, bit) {
     if (g == 0) { return 0; }

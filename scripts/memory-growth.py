@@ -44,7 +44,7 @@ long (default 60) and different from the last, so shabda converts and svara rend
 
 2.14.1: --responses N sends each chat with a tool and an earlier call of it, to an `openai` route with
 `responses = true`; the fake answers on /v1/responses with N bytes of sealed reasoning and another call, whose 1000 bytes
-of arguments come in one piece. 1100 go first, so that hoosh's memory of calls (1024 of them) is full. Use it with
+of arguments come in one piece. 8300 go first, so that hoosh's memory of calls (8192 of them) is full. Use it with
 --cache-max. --tool-args N has the fake of --provider anthropic stream a call with N bytes of arguments in one piece.
 
 2.15.2: --sweep asks every endpoint in turn, 100 times each on one gateway, and prints what each request kept by
@@ -498,7 +498,7 @@ if __name__ == "__main__":
     FakeOllama.tool_args = args.tool_args
     FakeOllama.semantic = args.semantic
     if args.responses:
-        args.provider, args.prefill, FakeOllama.sealed = "openai", max(args.prefill, 1100), args.responses
+        args.provider, args.prefill, FakeOllama.sealed = "openai", max(args.prefill, 8300), args.responses
     FakeOllama.provider = args.provider
     FakeOllama.tags = args.tags
     FakeOllama.chunks = args.chunks

@@ -50,6 +50,26 @@ fn wq_init() {
     return _wq != 0;
 }
 
+# 3.0.1: `up` of `want` workers are there. Through 3.0.0 nobody looked, so a gateway with none of them, where a limit on
+# memory or on processes was too low, took every connection and answered none. 0 when there is one to serve with.
+fn pool_started(up, want) {
+    if (up == want) { return 0; }
+    var hdr[SB_HDR];
+    var line[160];
+    var sb = sb_on(&hdr, &line, 160);
+    str_builder_add_cstr(sb, "only ");
+    str_builder_add_int(sb, up);
+    str_builder_add_cstr(sb, " of ");
+    str_builder_add_int(sb, want);
+    str_builder_add_cstr(sb, " workers could be started: is there a limit on this process's memory or threads?");
+    if (up == 0) {
+        hlog_error(sb_cstr(sb));
+        return 0 - 1;
+    }
+    hlog_warn(sb_cstr(sb));
+    return 0;
+}
+
 # Enqueue a job if the ring has room. Returns 1 when queued, 0 when full.
 fn wq_try_push(job) {
     atomic_fetch_add(&_wq_open, 1);

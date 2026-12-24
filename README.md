@@ -16,11 +16,11 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | Metric | Value |
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
-| **Source** | ~29,900 lines / 63 files (+ 3 vendored distlib bundles) |
+| **Source** | ~30,300 lines / 63 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.8 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 5938 assertions, 352 groups, and 74 for the client bundle; 0 failures |
-| **Benchmarks** | 73 operations |
+| **Tests** | 6020 assertions, 360 groups, and 74 for the client bundle; 0 failures |
+| **Benchmarks** | 75 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
 | **API** | OpenAI-compatible `/v1/chat/completions`, `/v1/embeddings`, `/v1/audio/speech` |
@@ -29,7 +29,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 
 | | Rust | Cyrius, at parity (2.5.11) | Cyrius now |
 |---|------|--------|-------|
-| Source | 22,956 lines / 58 files | ~11,070 lines / 32 files | ~29,900 lines / 63 files |
+| Source | 22,956 lines / 58 files | ~11,070 lines / 32 files | ~30,300 lines / 63 files |
 | Dependencies | 40+ crates | 0 third-party | 0 third-party |
 | Binary | ~5.1 MB | — | ~2.8 MB |
 
@@ -56,8 +56,8 @@ hoosh is the **inference backend** — it routes, caches, rate-limits, and budge
 | **Who may call** | Bearer tokens, compared in constant time. A web page only when `[server] cors_origins` names it, and other machines only when `[auth]` says who (3.0.0, [ADR 025](docs/decisions/025-who-may-call-the-gateway.md)) |
 | **A config that is checked** | An unknown section, key or value refuses the file, and all faults are named at once; `hoosh info -c <file>` says so without starting (3.0.0, [ADR 026](docs/decisions/026-the-config-is-the-file.md)) |
 | **Errors that say whose they are** | A provider's 400, 404, 408, 413, 422 and 429 keep their status, with its `Retry-After`; its 5xx, and what it says of hoosh's own key or credit, are a 502. Every error body has `message`, `type` and `code` (3.0.0) |
-| **Rate limiting** | Per-provider RPM limits |
-| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1). Not carried: `stop`, `response_format`, `seed`, `n`, the penalties, `logit_bias`, `logprobs`, `top_logprobs` and `parallel_tool_calls`; a request that has one is served without it, and the log says so once for each model (2.15.5) |
+| **Rate limiting** | Per-provider RPM limits. A provider's own `Retry-After` is waited for, up to `[[retry]] max_delay_ms`; a longer one goes to the client (3.0.1) |
+| **Sampling controls** | `temperature`, `top_p`, `max_tokens` (or `max_completion_tokens`) forwarded and range-validated; clamped to the model's ceiling and the provider's `max_tokens_limit`; a `temperature` or `top_p` the model refuses is left out, and the log says so once for each model, up to 64 lines (2.13.1). Not carried: `stop`, `response_format`, `seed`, `n`, the penalties, `logit_bias`, `logprobs`, `top_logprobs`, `parallel_tool_calls`, the old `functions`, and what other servers have added (`top_k`, `min_p` and their like); a request that has one is served without it, and the log says so once for each model (2.15.5, the last two 3.0.1) |
 | **Thinking** | `reasoning_effort` goes to Claude and to OpenAI-compatible reasoning models in the form each takes, to Gemini as its level or budget (2.13.2), and to Ollama as `think`, at a level the model has (2.14.0); what a model thinks streams as `delta.reasoning_content` beside `delta.content`, from any provider that sends it (2.13.1), and is in a buffered reply's `message.reasoning_content`; a client can send it back on every assistant message, and each provider gets it in the form it takes (2.13.2), as does another server with Anthropic's API, such as DeepSeek's (2.13.4) |
 | **Hardware planning** | ai-hwaccel placement, available-VRAM accounting, what-if `POST /v1/hardware/simulate`, live `GET /v1/hardware/telemetry` |
 | **Graceful lifecycle** | Clean shutdown on `SIGINT`/`SIGTERM` with in-flight drain; loopback-only bind by default |
@@ -193,7 +193,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "3.0.0"
+tag = "3.0.1"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -219,7 +219,7 @@ path that is not here a **404**. `HEAD` goes wherever `GET` does. Every error bo
 | POST | `/v1/batch` | Concurrent batch inference — `{"requests":[…]}` → `{"results":[…]}`; add `"async":true` for a job id |
 | GET | `/v1/batch/{id}` | Async batch progress (status, completed/failed, results), for the token that posted it |
 | POST | `/v1/batch/{id}/cancel` | Cancel an async batch (in-flight items finish), likewise |
-| POST | `/v1/embeddings` | Embeddings, from Ollama or an OpenAI-compatible provider. The tokens are in `/metrics` and `/v1/costs`; no token budget is charged |
+| POST | `/v1/embeddings` | Embeddings, from Ollama or an OpenAI-compatible provider, with `dimensions` and `encoding_format` (Ollama's too since 3.0.1). The tokens are in `/metrics` and `/v1/costs`; no token budget is charged |
 | POST | `/v1/audio/speech` | Speech (OpenAI's shape), rendered in process by a `type = "svara"` route: `wav` or `pcm`, 24 kHz 16-bit mono (2.12.2) |
 | POST | `/v1/models/pull` | Pull a model (forwarded to Ollama `/api/pull`) |
 | POST | `/v1/models/delete` | Delete a model (forwarded to Ollama `/api/delete`) |
@@ -344,11 +344,11 @@ adding one, reload (`POST /v1/admin/reload`).
 ## Testing
 
 ```bash
-# Run tests (5938 assertions across 352 groups, and 74 for the client bundle)
+# Run tests (6020 assertions across 360 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 
-# Run benchmarks (73 operations)
+# Run benchmarks (75 operations)
 cyrius bench tests/hoosh.bcyr
 ```
 

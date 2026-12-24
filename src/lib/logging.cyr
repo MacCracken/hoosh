@@ -38,8 +38,8 @@ fn coarse_clock_start() {
     if (THREADS_CONCURRENT == 0) { return 0; }
     if (_coarse_started == 1) { return 0; }
     _coarse_now_ms = clock_now_ms();
-    _coarse_started = 1;
-    thread_create(&_coarse_clock_thread, 0);
+    # 3.0.1: with no ticker the time would stand still, and with it the cache's TTL and every rate limit.
+    if (thread_create(&_coarse_clock_thread, 0) != 0) { _coarse_started = 1; }
     return 0;
 }
 

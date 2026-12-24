@@ -143,6 +143,10 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             refused; a secret with a line end, or none; what a reply that failed took, and what Grok thought, is counted;
             warming's prompt as it was written; pool names; a rate limit over a reload; answers and streams in chunks of
             any size; a refusal that comes early; two requests on one connection; a provider or a collector that is slow.
+  wrong     (3.0.1) what was refused or answered wrong through 3.0.0: 140,000 messages in a chat, in every provider's shape and in
+            seconds; a stream's own counts, from servers that have them and one that refuses the field; a query string; a
+            provider's Retry-After; `../` in a model's name; an embedding's length and format from Ollama; `infer --stream` with a
+            long event; the old `functions` in the log; and a gateway that may start no thread.
   tentib    (2.14.0) temperature and top_p on a tentib route, on a model file whose tokens have known probabilities:
             how often each comes is its probability, buffered and streamed, and without either the reply is greedy.
 
@@ -151,6 +155,7 @@ Exits non-zero when a check failed. No network beyond 127.0.0.1.
 Usage: scripts/wire-smoke.py [build/hoosh [run ...]], for example `wire-smoke.py build/hoosh gone ends` for those two.
 """
 import atexit
+import base64
 import collections
 import http.client
 import http.server
@@ -7077,6 +7082,231 @@ def found_probes(binary, port):
         many.shutdown()
 
 
+class CountsStub(http.server.BaseHTTPRequestHandler):
+    """An OpenAI-shaped server that counts a stream's tokens when it is asked to. By what is in the model's name: "old", "mute"
+    and "echo" know no such field and refuse it in three ways, "whole" streams to nobody, "picky" streams no tools, "warm" takes no
+    temperature and says so with the request in Python's spelling, and "schema" refuses all with a word of the client's. Its
+    other paths are Ollama's /api/embed, Claude's and Gemini's. `asked` is what it was sent, `slow` the 429s it still has to
+    give, with their Retry-After."""
+    protocol_version = "HTTP/1.0"
+    asked, slow = [], []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def answer(self, code, out, ctype="application/json", **heads):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(out)))
+        for k, v in heads.items():
+            self.send_header(k.replace("_", "-"), v)
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        b = json.loads(raw)
+        CountsStub.asked.append((time.time(), self.path, b))
+        if CountsStub.slow:
+            code, wait = CountsStub.slow.pop(0)
+            return self.answer(code, b'{"error":{"message":"slow down"}}', Retry_After=wait)
+        model, stream = b.get("model", ""), b.get("stream")
+        if self.path == "/api/embed":
+            n = b.get("dimensions", 5)
+            return self.answer(200, json.dumps({"embeddings": [[(i + 1) / 7 * (-1) ** i for i in range(n)] for _ in b["input"]],
+                                                "prompt_eval_count": 4}).encode())
+        if self.path.startswith("/api/"):
+            return self.answer(200, json.dumps({"message": {"role": "assistant", "content": "fine"}, "done": True, "done_reason": "stop",
+                                                "prompt_eval_count": 9, "eval_count": 1}).encode())
+        if self.path.startswith("/v1beta/"):
+            return self.answer(200, json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": "fine"}]}, "finishReason": "STOP"}],
+                                                "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 1}}).encode())
+        if self.path == "/v1/messages":
+            return self.answer(200, json.dumps({"content": [{"type": "text", "text": "fine"}], "stop_reason": "end_turn",
+                                                "usage": {"input_tokens": 9, "output_tokens": 1}}).encode())
+        if stream and "whole" in model:
+            return self.answer(400, b'{"error":{"message":"no streams here"}}')
+        if "old" in model and "stream_options" in b:
+            return self.answer(422, json.dumps({"detail": [{"type": "extra_forbidden", "loc": ["body", "stream_options"], "msg": "Extra inputs are not permitted",
+                                                            "input": b["stream_options"]}]}).encode())
+        no = None
+        if "stream_options" in b and ("mute" in model or "echo" in model):
+            no = "bad request" if "mute" in model else f'invalid: {{"stream_options": ["unknown field"]}} {"." * 600}'
+        elif "picky" in model and stream and b.get("tools"):
+            no = "tools cannot be streamed"
+        elif "warm" in model and "temperature" in b:
+            no = f"Unsupported parameter: 'temperature' is not supported with this model. {({k: v for k, v in b.items() if k != 'messages'})}"
+        elif "schema" in model:
+            no = "Invalid schema for function 'include_usage': stream_options"
+        if no is not None:
+            return self.answer(400, json.dumps({"error": {"message": no}}).encode())
+        usage = {"prompt_tokens": 4321, "completion_tokens": 765, "total_tokens": 5086}
+        if not stream:
+            return self.answer(200, json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "fine"}, "finish_reason": "stop"}],
+                                                "usage": usage}).encode())
+        text = "long " * 30000 if "big" in model else "fine"
+        events = [{"choices": [{"index": 0, "delta": {"content": text}}]}, {"choices": [{"index": 0, "delta": {"content": "."}}]},
+                  {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+        if (b.get("stream_options") or {}).get("include_usage"):
+            events.append({"choices": [], "usage": usage})
+        self.answer(200, "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n", "text/event-stream")
+
+
+def run_wrong(binary):
+    """3.0.1: what a client was refused, or was answered wrong, or not told, through 3.0.0."""
+    print("wrong")
+    asked, slow = CountsStub.asked, CountsStub.slow
+    asked.clear()
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        stub, tls = serve(CountsStub), serve(CountsStub, pem)
+        port, far = stub.server_address[1], f'"https://127.0.0.1:{tls.server_address[1]}"\ntls_pinned_certs = "{pem}.crt"'
+
+        def route(kind, models, url=None):
+            return f'[[providers]]\ntype = "{kind}"\nbase_url = {url or chr(34) + f"http://127.0.0.1:{port}" + chr(34)}\nmodels = ["{models}"]\ncatalog = "static"\n\n'
+        gw = Gateway(binary, "[cache]\nenabled = false\n\n[[retry]]\nmax_retries = 2\nbase_delay_ms = 10\nmax_delay_ms = 3000\n\n"
+                     + route("vllm", "v-*") + route("ollama", "o-*") + route("anthropic", "claude-*") + route("google", "gemini-*") + route("google", "..*")
+                     + route("groq", "far-*", far) + route("mistral", "mist-*"))
+
+        def go(model, stream=False, **more):
+            asked.clear()
+            t0 = time.time()
+            code, heads, raw = gw.ask("POST", "/v1/chat/completions", {"model": model, "stream": stream, "messages": [{"role": "user", "content": "hi"}], **more})
+            return code, heads, raw, time.time() - t0
+
+        def usage(raw):
+            got = [e["usage"] for e in map(strict, re.findall(rb"^data: (\{.*)$", raw, re.M)) if e.get("usage")]
+            return [(u["prompt_tokens"], u["completion_tokens"]) for u in got]
+        try:
+            # as many messages as fit in a body, to each shape; no call of a result is known in the last of them
+            pair = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
+            call = [{"role": "assistant", "content": None, "tool_calls": [{"id": "c%d", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c%d", "content": "r"}]
+            lost = [call[0], {"role": "tool", "tool_call_id": "nope", "content": "r"}]
+            for what, turns, n in (("words", pair, 70000), ("calls and results", call, 30000), ("results of no call", lost, 30000)):
+                text = ",".join(json.dumps(t, separators=(",", ":")) for t in turns)
+                one = b"".join(b"," + text.replace("%d", str(i)).encode() for i in range(n))
+                took = []
+                for model in ("v-1", "o-1", "claude-haiku-4-5", "gemini-2.5-flash-lite", "gemini-3.8-flash"):
+                    asked.clear()
+                    t0 = time.time()
+                    code, raw = gw.raw("/v1/chat/completions", b'{"model":"' + model.encode() + b'","messages":[{"role":"user","content":"go"}' + one + b"]}")
+                    took.append(time.time() - t0)
+                    check(code == 200 and b"fine" in raw and len(asked) == 1, f"{2 * n + 1} messages, {what}, to {model}: answered ({code} {raw[:90] if code != 200 else ''})")
+                check(max(took) < 10, f"and none of them holds a worker for long ({', '.join(f'{t:.1f}' for t in took)} s)")
+            shots = [t for i in range(300) for t in ({"role": "user", "content": [{"type": "text", "text": f"shot {i}"}, {"type": "image_url", "image_url": {
+                "url": "data:image/png;base64," + base64.b64encode(random.Random(i).randbytes(9000)).decode()}}]}, {"role": "assistant", "content": "ok"})]
+            asked.clear()
+            code, raw = gw.req("/v1/chat/completions", {"model": "claude-haiku-4-5", "messages": shots})
+            sent = asked[-1][2]["messages"] if asked else []
+            same = [p["source"]["data"] for m in sent if m["role"] == "user" for p in m["content"] if p["type"] == "image"] == [m["content"][1]["image_url"]["url"][22:] for m in shots[::2]]
+            check(code == 200 and len(sent) == 600 and same, f"600 messages with 300 images: all of them, each in its place ({code}, {len(sent)})")
+
+            # a stream's counts, from a server that has them, one that does not know the field, and one that refuses for another reason
+            for how, pre in (("http", "v-"), ("https", "far-")):
+                for model, sent, want in (("new", [True], [(4321, 765)]), ("new", [True], [(4321, 765)]), ("old", None, None), ("old", None, None), ("old", [False], [])):
+                    code, _, raw, _ = go(pre + model, True, stream_options={"include_usage": True})
+                    got = ["stream_options" in b for _, _, b in asked if b.get("stream")]
+                    check(code == 200 and (sent is None or got == sent) and (want is None or [u for u in usage(raw) if u == (4321, 765)] == want),
+                          f"counts over {how}, a server that is {model}: asked for them {got}, told {usage(raw)}")
+                    if want is None:
+                        check(b"fine" in raw, "counts: a server that refuses the field still answers that very request")
+                # what was refused, asked for again and learned goes by what the server does, not by what it says
+                for model in ("mute", "echo"):
+                    seen = []
+                    for _ in range(2 + (how == "https")):
+                        code, _, raw, _ = go(pre + model, True)
+                        seen.append((code, b"fine" in raw, ["stream_options" in b for _, _, b in asked]))
+                    check(seen == [(200, True, [True, False])] * (len(seen) - 1) + [(200, True, [False])], f"counts over {how}, refused in other words ({model}): streamed without the field ({seen})")
+                full, tool = {"stream_options": {"include_usage": True}}, {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+                code, _, raw, _ = go(pre + "picky", True, tools=[tool], **full)
+                check((code == 200 and b"fine" in raw) == (how == "https"), f"counts over {how}: tools that the server does not stream are answered whole where they were before ({code})")
+                go(pre + "picky", True, tools=[tool], **full)
+                check(how == "http" or [("stream_options" in b, b["stream"]) for _, _, b in asked] == [(True, True), (False, True), (False, False)],
+                      f"counts over {how}: ... and the second time it is the stream without the field first ({len(asked)} requests)")
+                go(pre + "warm", True, temperature=0.5, **full)
+                check(code != 200 or len(asked) <= 3, f"counts over {how}: a refusal that hoosh knows costs no more requests ({len(asked)})")
+                go(pre + "whole", True, **full)
+                for model in ("picky", "warm"):
+                    code, _, raw, _ = go(pre + model, True, **full)
+                    check(code == 200 and (4321, 765) in usage(raw), f"counts over {how}: a stream refused for another reason ({model}) takes them from nobody ({usage(raw)})")
+                go(pre + "whole", True)
+                check([bool(b.get("stream")) and "stream_options" in b for _, _, b in asked][:1] == [True], f"counts over {how}: a server that streams nothing teaches nothing")
+                code, _, raw, _ = go(pre + "schema", False)
+                check(code == 400 and len(asked) == 1, f"counts over {how}: a refusal with the field's name in it, of a chat that had no such field, is asked for once ({len(asked)})")
+            gw2 = Gateway(binary, "[cache]\nenabled = false\n\n" + route("mistral", "*"))
+            code, _ = gw2.req("/v1/chat/completions", {"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+            check(code == 200 and "stream_options" not in asked[-1][2], "counts: Mistral, which sends them unasked, is not asked")
+            gw2.stop()
+
+            for path in ("/v1/models?limit=20", "/v1/health?x=1", "/v1/models/catalog?"):
+                check(gw.ask("GET", path)[0] == 200, f"GET {path}: the query changes nothing")
+            check(gw.ask("POST", "/v1/chat/completions?api-version=1", {"model": "v-1", "messages": [{"role": "user", "content": "hi"}]})[0] == 200, "POST with a query: answered")
+
+            for stream in (False, True):
+                for model in ("v-1", "far-1"):
+                    how = f"{model}, {'streamed' if stream else 'buffered'}"
+                    slow[:] = [(429, "1")] + ([(429, "1")] if stream and model == "far-1" else [])
+                    code, _, raw, took = go(model, stream)
+                    check(code == 200 and b"fine" in raw and took >= 1 and len(asked) >= 2, f"Retry-After: 1 is waited for ({how}: {code}, {len(asked)} requests, {took:.2f} s)")
+                    slow[:] = [(429, "30")] * 9
+                    code, heads, raw, took = go(model, stream)
+                    left = len(slow)
+                    slow.clear()
+                    told = heads.get("Retry-After") == "30" and code == 429 if not stream else b"slow down" in raw
+                    check(told and took < 1 and 9 - left == (2 if stream and model == "far-1" else 1), f"one longer than hoosh waits ends it, and is passed on ({how}: {code}, {9 - left} requests, {took:.2f} s)")
+
+            go("../../v1/files")
+            check(len(asked) == 1 and asked[0][1] == "/v1beta/models/..%2F..%2Fv1%2Ffiles:generateContent", f"a model's name stays one part of Google's path ({[p for _, p, _ in asked]})")
+            go("gemini-2.5-flash", messages=[{"role": "user", "content": "go"}, dict(call[0]), dict(call[1])])
+            check("skip_thought_signature_validator" in json.dumps(asked[-1][2]), "gemini-2.5-flash, which a newer model answers: its call goes with a signature")
+
+            for more, n in (({}, 5), ({"dimensions": 3}, 3), ({"dimensions": 8, "encoding_format": "base64"}, 8), ({"encoding_format": "float", "dimensions": None}, 5)):
+                code, raw = gw.req("/v1/embeddings", {"model": "o-e", "input": ["a", "b"], **more})
+                vecs = [d["embedding"] for d in (strict(raw) or {}).get("data", [])]
+                b64 = more.get("encoding_format") == "base64"
+                if b64:
+                    vecs = [list(struct.unpack(f"<{n}f", base64.b64decode(v))) if isinstance(v, str) and len(base64.b64decode(v)) == 4 * n else v for v in vecs]
+                want = [(i + 1) / 7 * (-1) ** i for i in range(n)]
+                if b64:
+                    want = list(struct.unpack(f"<{n}f", struct.pack(f"<{n}f", *want)))
+                check(code == 200 and vecs == [want] * 2, f"embeddings from Ollama with {more}: {n} numbers each ({code} {str(vecs)[:80]})")
+            for more in ({"dimensions": 0}, {"dimensions": "3"}, {"encoding_format": "int8"}):
+                check(gw.req("/v1/embeddings", {"model": "o-e", "input": "a", **more})[0] == 400, f"and with {more}: refused")
+
+            p = subprocess.run([binary, "infer", "--server", gw.url, "--stream", "v-big", "--", "hi"], capture_output=True, timeout=20)
+            check(p.returncode == 0 and p.stdout.strip() == b"long " * 30000 + b".", f"infer --stream: an event of {5 * 30000} bytes is printed ({p.returncode}, {len(p.stdout)} bytes)")
+
+            go("v-1", functions=[{"name": "f"}], function_call="auto", top_k=5)
+            gw.log.flush()
+            with open(gw.log.name) as f:
+                check("v-1 is asked without what hoosh does not carry: functions, top_k" in f.read(), "the log says that the old `functions` are left out")
+        finally:
+            gw.stop()
+            stub.shutdown()
+            tls.shutdown()
+
+    # a gateway that is allowed no thread, or too few of them
+    if shutil.which("prlimit") and os.geteuid() != 0:
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = os.path.join(folder, "hoosh.cyml")
+            with open(cfg, "w") as f:
+                f.write("[server]\nhealth_check_interval_secs = 0\n\n" + '[[providers]]\ntype = "vllm"\nbase_url = "http://127.0.0.1:9"\nmodels = ["*"]\n')
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                free = s.getsockname()[1]
+            p = subprocess.Popen(["prlimit", "--nproc=1", binary, "serve", "-p", str(free), "-c", cfg], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                out, _ = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out = b"still there " + p.communicate()[0]
+            check(p.returncode == 1 and b"0 of 16 workers" in out, f"a gateway that can start no worker says so and ends ({p.returncode} {out[-160:]})")
+
+
 if __name__ == "__main__":
     bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/hoosh"
     if bin_path in ("-h", "--help"):
@@ -7145,6 +7375,7 @@ if __name__ == "__main__":
     run_prices(bin_path)
     run_refresh(bin_path)
     run_found(bin_path)
+    run_wrong(bin_path)
     if FAILS:
         print(f"\n{len(FAILS)} failed:")
         for f in FAILS:

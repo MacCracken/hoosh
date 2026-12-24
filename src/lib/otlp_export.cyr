@@ -173,6 +173,9 @@ fn otlp_init() {
     if (_otlp_started == 1) { return 0; }
     if (otlp_ring_init() != 0) { return 0; }
     _otlp_started = 1;
-    thread_create(&_otlp_exporter_thread, 0);
+    if (thread_create(&_otlp_exporter_thread, 0) == 0) {               # 3.0.1: said, and tried again by the next reload
+        _otlp_started = 0;
+        hlog_warn("telemetry: no thread for the exporter: spans are not exported");
+    }
     return 0;
 }

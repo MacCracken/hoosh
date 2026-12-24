@@ -35,10 +35,14 @@ fn gemini_version(model) {
 }
 
 # 1 for a Gemini that signs its tool calls and refuses one that comes back without: 3 and later. A name with no number
-# is taken for a new one; a signature sent to a model that does not ask for it is let be.
+# is taken for a new one; a signature sent to a model that does not ask for it is let be. 3.0.1: and two older names,
+# which Google has answered with a newer model since 2026-12-01 (docs/sources.md): 2.5 Pro with 3.8 Flash, 2.5 Flash
+# with 3.5 Flash-Lite. 2.5 Flash-Lite is still itself.
 fn gemini_signs(model) {
     var v = gemini_version(model);
-    return v == 0 || v >= 300;
+    if (v == 0 || v >= 300) { return 1; }
+    if (_cat_prefix(model, "models/") == 1) { model = model + 7; }
+    return streq(model, "gemini-2.5-pro") == 1 || streq(model, "gemini-2.5-flash") == 1;
 }
 
 # The thinking levels a model takes, a bit for each of GEM_LEVELS' words (ai.google.dev, "Gemini thinking", read
@@ -166,25 +170,9 @@ fn _sb_add_gemini_choice(sb, gen) {
 
 # ── the conversation ──
 
-# The calls made so far, latest first: a result names only the call's id, and Gemini wants the function's name on it.
-# A record: the one before it, then two spans, the id and the name.
-const GC_PREV = 0;
-const GC_ID   = 8;
-const GC_NAME = 24;
-const GC_SIZE = 40;
-
-fn _gemini_call_named(calls, id, out) {
-    while (calls != 0) {
-        if (load64(calls + GC_ID + 8) == load64(id + 8)) {
-            if (memeq(load64(calls + GC_ID), load64(id), load64(id + 8)) == 1) {
-                memcpy(out, calls + GC_NAME, 16);
-                return 1;
-            }
-        }
-        calls = load64(calls + GC_PREV);
-    }
-    return 0;
-}
+# `calls` below is the calls made so far, a map from the id to the function's name, a span: a result names only the
+# call's id, and Gemini wants the function's name on it. The latest call of an id is the one it is of. 3.0.1: a map,
+# for it was a list, read from its end for each result (compression.cyr _span_map_set).
 
 # "id":".." with Gemini's own id for the call hoosh named `id`, when there is one: it is in hoosh's (gemini_call_id), or
 # kept (`gid`, toolsig.cyr). Both the call and its result have it, or neither does.
@@ -232,8 +220,9 @@ fn _gemini_list_parts(sb, t, n, texts) {
 }
 
 # An assistant's calls, as functionCall parts after the `n` already there. Each goes with its signature: the client's
-# own copy, else the one hoosh kept. A model that asks for one gets, on the first call of a message with neither, the
-# value Google gives for a call that some other model made. Returns the head of `calls` with these on it.
+# own copy, else the one hoosh kept, which one conversation gets once (3.0.1). A model that asks for one gets, on the
+# first call of a message with neither, the value Google gives for a call that some other model made. They are noted in
+# `calls`. Returns how many there were.
 fn _gemini_calls(a, sb, t, n, model, calls) {
     var call[CALL_SIZE];
     var gid[16];
@@ -243,8 +232,11 @@ fn _gemini_calls(a, sb, t, n, model, calls) {
     while (i >= 0) {
         if (load64(&call + CALL_NAME + 8) > 0) {
             var id = &call + CALL_ID;
-            toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, &kept);
             var sig = &call + CALL_SIG;
+            var want = &kept;
+            store64(&kept + 8, 0);
+            if (load64(sig + 8) > 0 || (calls != 0 && map_get(calls, id) != 0)) { want = 0; }
+            toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, want);
             if (load64(sig + 8) == 0) { sig = &kept; }
             if (n + some > 0) { str_builder_putc(sb, ','); }
             str_builder_add_cstr(sb, "{\"functionCall\":{");
@@ -263,17 +255,15 @@ fn _gemini_calls(a, sb, t, n, model, calls) {
             }
             str_builder_putc(sb, '}');
             some = some + 1;
-            var rec = alloc_via(a, GC_SIZE);
-            if (rec != 0) {
-                store64(rec + GC_PREV, calls);
-                memcpy(rec + GC_ID, id, 16);
-                memcpy(rec + GC_NAME, &call + CALL_NAME, 16);
-                calls = rec;
+            var name = alloc_via(a, 16);
+            if (name != 0) {
+                memcpy(name, &call + CALL_NAME, 16);
+                if (calls != 0) { _span_map_set(a, calls, id, name); }
             }
         }
         i = call_next(t, i, &call);
     }
-    return calls;
+    return some;
 }
 
 # What a tool answered, as a functionResponse part. A result of a call that is not in the conversation keeps the name
@@ -281,11 +271,13 @@ fn _gemini_calls(a, sb, t, n, model, calls) {
 fn _gemini_result(a, sb, t, calls) {
     var id = t + TURN_ID;
     var gid[16];
-    var kept[16];
     var name[16];
-    toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, &kept);
+    toolsig_get(a, TOOLSIG_GEMINI, load64(id), load64(id + 8), &gid, 0);
     memcpy(&name, t + TURN_NAME, 16);
-    _gemini_call_named(calls, id, &name);
+    if (calls != 0) {
+        var named = map_get(calls, id);
+        if (named != 0) { memcpy(&name, named, 16); }
+    }
     str_builder_add_cstr(sb, "{\"functionResponse\":{");
     _sb_add_gemini_id(sb, id, &gid);
     str_builder_add_cstr(sb, "\"name\":\"");
@@ -298,7 +290,7 @@ fn _gemini_result(a, sb, t, calls) {
 }
 
 # A user's or an assistant's message as one content, or nothing at all when there is nothing in it Gemini can be told.
-# Returns the calls made so far, with this message's.
+# Its calls are noted in `calls`.
 fn _gemini_message(a, sb, t, first, model, calls) {
     var from = sb_len(sb);
     if (first == 0) { str_builder_putc(sb, ','); }
@@ -318,16 +310,14 @@ fn _gemini_message(a, sb, t, first, model, calls) {
         n = 1;
     }
     if (load64(t + TURN_ROLE) == TR_ASSISTANT && load64(t + TURN_CALLS) >= 0) {
-        var had = calls;
-        calls = _gemini_calls(a, sb, t, n, model, calls);
-        if (calls != had) { n = n + 1; }
+        n = n + _gemini_calls(a, sb, t, n, model, calls);
     }
     if (n == 0) {
         store64(sb + 8, from);               # nothing was said: as if it had not been written
-        return calls;
+        return 0;
     }
     str_builder_add_cstr(sb, "]}");
-    return calls;
+    return 0;
 }
 
 # A :generateContent body from the client's messages, in the request arena.
@@ -346,7 +336,7 @@ fn _build_gemini_body_a(a, model, messages_raw, messages_len, tools_raw, tools_l
     var pics = 0;                      # the images of the results being answered
     var pics_n = 0;
     var results = 0;                   # their content is open
-    var calls = 0;
+    var calls = map_new_str_a(a);
     var t[TURN_SIZE];
     str_builder_putc(sb, '[');
     var i = turn_next(messages_raw, messages_len, turns_open(messages_raw, messages_len), &t);
@@ -373,7 +363,7 @@ fn _build_gemini_body_a(a, model, messages_raw, messages_len, tools_raw, tools_l
                 pics_n = _gemini_results_end(sb, pics, pics_n);
                 results = 0;
             }
-            calls = _gemini_message(a, sb, &t, sb_len(sb) == 1, model, calls);
+            _gemini_message(a, sb, &t, sb_len(sb) == 1, model, calls);
         }
         i = turn_next(messages_raw, messages_len, i, &t);
     }

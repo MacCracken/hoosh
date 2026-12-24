@@ -7,7 +7,7 @@
 - **Type**: Single-binary Cyrius project (server, port 8088)
 - **License**: GPL-3.0-only
 - **Toolchain**: Cyrius (pinned in `cyrius.cyml`, currently 6.7.24)
-- **Version**: SemVer 3.0.0 stable
+- **Version**: SemVer 3.0.1 stable
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
 - **Standards**: First-Party Standards — `docs/development/first-party/first-party-standards.md` in the agnosticos checkout (`../agnosticos`); it is not on GitHub

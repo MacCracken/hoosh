@@ -54,8 +54,9 @@ fn _sse_stop(cfd, model, finish, usage) {
 #   +0 cfd   +8 model   +16 provider   +24 what of the reply has gone out, SENT_*   +32 the stream's outcome
 #   (outcome.cyr, 2.8.0)   +40 the tool calls sent so far, but for Anthropic's (2.13.2)   +48 1 while a local stream's
 #   event is one named `error` (2.13.4)   +56 what a /v1/responses stream has given so far (responses.cyr RS_*), 0 for
-#   any other (2.14.1)   +64 the route's key, or 0: what the provider says goes on without it (2.15.5)
-const STREAM_CTX = 72;
+#   any other (2.14.1)   +64 the route's key, or 0: what the provider says goes on without it (2.15.5)   +72 the status
+#   that a remote provider answered the last stream with, or 0 (3.0.1)   +80 when its last event came, or it was asked
+const STREAM_CTX = 88;
 enum StreamSent {
     SENT_NONE    = 0;
     SENT_THOUGHT = 1;     # only thinking (2.13.1)
@@ -72,6 +73,8 @@ fn stream_ctx(ctx, cfd, model, route, oc) {
     store64(ctx + 48, 0);
     store64(ctx + 56, 0);
     store64(ctx + 64, route_api_key(route));
+    store64(ctx + 72, 0);
+    store64(ctx + 80, 0);
     return 0;
 }
 
@@ -541,6 +544,7 @@ fn _stream_done(ctx, r) {
 # SSE event callback for incremental remote streaming (sandhi_http_stream contract: return nonzero to continue, 0 to
 # stop), with a STREAM_CTX.
 fn _remote_stream_cb(ctx, ev) {
+    store64(ctx + 80, clock_now_ms());
     var data = sandhi_sse_event_data(ev);
     if (data == 0) { return 1; }
     var dlen = strlen(data);
@@ -588,14 +592,17 @@ fn _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen,
     # stream kept ~6.4 MB resident on the never-freeing heap (measured: 16 → 592 MB over 90 streams).
     # The callback copies what it keeps (text, tool fields, usage) out of sandhi's event buffers, and
     # sres is read here, before a later remote call resets the arena.
-    var t0 = clock_now_ms();
+    store64(ctx + 80, clock_now_ms());
     var sres = sandhi_http_stream_opts_a(_remote_arena(), surl, "POST", hdrs, sbody, strlen(sbody),
       &_remote_stream_cb, ctx, _remote_stream_opts(route));
+    store64(ctx + 72, sandhi_stream_status(sres));
     if (outcome_finish(load64(ctx + 32)) != FIN_NONE || sandhi_stream_stopped(sres) == 1) { return STREAM_WHOLE; }
     var end = _stream_unfinished(sandhi_stream_events(sres) > 0);
-    var ms = clock_now_ms() - t0;
-    if ((end == STREAM_NONE || end == STREAM_CUT) && sandhi_stream_err(sres) == SANDHI_ERR_TIMEOUT
-      && ms >= REMOTE_READ_MS) {
+    # 3.0.1: by _remote_lost's rule, as a buffered request. It was by SANDHI_ERR_TIMEOUT alone, and sandhi 1.14.11 calls
+    # the same silence a CONNECT. That is its word for a line that broke too, so the time is since the last event.
+    var ms = clock_now_ms() - load64(ctx + 80);
+    if ((end == STREAM_NONE || end == STREAM_CUT)
+      && _remote_lost(sandhi_stream_err(sres), 0, ms) == HTTP_LOST_SILENT) {
         _forward_lost(HTTP_LOST_SILENT, ms);
     }
     return end;
@@ -607,6 +614,18 @@ fn _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, ge
     span_child(&sp);
     var end = _remote_stream_run(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
     stream_span_end(&sp, route, model, load64(ctx + 32), end);
+    return end;
+}
+
+# The same, and once more without stream_options when the provider refused it and is suspected of not knowing them
+# (3.0.1, provider.cyr counts_suspect). When it takes that one, it is so. Else the next has them again.
+fn _remote_stream_counted(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx) {
+    var end = _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
+    if (end != STREAM_NONE || counts_suspected(route, model) == 0) { return end; }
+    if (counts_doubted(route, model, gen, load64(ctx + 72)) == 0) { return end; }
+    end = _remote_stream_asked(route, model, msg_raw, msg_len, tools_raw, tools_len, gen, ctx);
+    if (load64(ctx + 72) == 200) { counts_learned(route, model, gen); }
+    else { gen_drop_fix(gen, GEN_FIX_NO_COUNTS); }
     return end;
 }
 

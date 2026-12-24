@@ -20,13 +20,69 @@ fn _sb_add_span(sb, ptr, len) {
     return sb_add_bytes(sb, ptr, len);
 }
 
+# The JSON array p[0..n) of numbers as OpenAI's encoding_format "base64" has it: a string, the base64 of a little-endian
+# 32-bit float for each. Returns 0, or -1 when `a` refuses.
+fn _sb_add_floats_b64(a, sb, p, n) {
+    var raw = alloc_via(a, n * 2 + 8);           # a number and its comma are two bytes at least, for a float's four
+    if (raw == 0) { return 0 - 1; }
+    var at = 0;
+    var i = _json_ws(p, n, 1);
+    while (i < n && load8(p + i) != 93) {
+        var from = i;
+        while (i < n && load8(p + i) != 44 && load8(p + i) != 93) { i = i + 1; }
+        if (i > from) {                          # two commas with nothing between them are no number, and have no room
+            store32(raw + at, f32_parse_n(p + from, i - from));
+            at = at + 4;
+        }
+        if (i < n && load8(p + i) == 44) { i = _json_ws(p, n, i + 1); }
+    }
+    var text = bayan_base64_encode_a(a, raw, at);
+    if (text == 0) { return 0 - 1; }
+    str_builder_add_cstr(sb, "\"");
+    str_builder_add_cstr(sb, text);
+    str_builder_add_cstr(sb, "\"");
+    return 0;
+}
+
+# What an embeddings request asks of the vectors (3.0.1). For a plain-http Ollama hoosh writes the request itself, and
+# through 3.0.0 it left both of these out: a client got vectors of another length than it had asked for.
+const EMB_DIMS = 0;        # `dimensions`, or 0 for none
+const EMB_B64  = 8;        # 1 for encoding_format "base64"
+const EMB_SIZE = 16;
+
+# Read them into `out`. Returns 0, or what is wrong with them.
+fn embed_wants(p, len, out) {
+    store64(out + EMB_DIMS, 0);
+    store64(out + EMB_B64, 0);
+    var at = _json_body_at(p, len);
+    var v = _json_own_value(p, len, at, "dimensions", 10);
+    if (v >= 0 && v < len && load8(p + v) != 'n') {
+        var n = 0;
+        while (v < len && n < 0x10000000 && load8(p + v) >= 48 && load8(p + v) <= 57) {
+            n = n * 10 + load8(p + v) - 48;
+            v = v + 1;
+        }
+        v = _json_ws(p, len, v);
+        if (n == 0 || v >= len || (load8(p + v) != 44 && load8(p + v) != 125)) {
+            return "dimensions must be a whole number above 0";
+        }
+        store64(out + EMB_DIMS, n);
+    }
+    v = _json_own_value(p, len, at, "encoding_format", 15);
+    if (v < 0 || v >= len || load8(p + v) == 'n') { return 0; }
+    if (v + 8 <= len && memeq(p + v, "\"base64\"", 8) == 1) { store64(out + EMB_B64, 1); return 0; }
+    if (v + 7 <= len && memeq(p + v, "\"float\"", 7) == 1) { return 0; }
+    return "encoding_format must be \"float\" or \"base64\"";
+}
+
 # Ollama's /api/embed answer, {"embeddings":[[...],...],"prompt_eval_count":N},
 # as an OpenAI {"object":"list","data":[{"object":"embedding","index":i,...}]}.
 # Returns 0 when the answer has no embeddings array. Moved from handlers.cyr in 2.9.22 (the tests had a copy);
 # /v1/embeddings and the semantic cache's query embedding both use it.
 # 2.11.2 (ADR 013): built in the request arena, with room for the answer it reshapes, and written or parsed before the
 # thread's next job; through 2.11.1 each normalized answer, vectors and all, stayed on the heap.
-fn _ollama_embed_to_openai(model, rb, rl) {
+# 3.0.1: with `b64` = 1 each vector is OpenAI's "base64", which Ollama's endpoint does not have.
+fn _ollama_embed_to_openai(model, rb, rl, b64) {
     var spanb[16];
     var span = &spanb;
     if (_json_raw_value(rb, rl, "embeddings", 10, span) == 0) { return 0; }
@@ -47,7 +103,9 @@ fn _ollama_embed_to_openai(model, rb, rl) {
             str_builder_add_cstr(sb, "{\"object\":\"embedding\",\"index\":");
             str_builder_add_int(sb, idx);
             str_builder_add_cstr(sb, ",\"embedding\":");
-            _sb_add_span(sb, p + i, e - i);
+            if (b64 == 1) {
+                if (_sb_add_floats_b64(a, sb, p + i, e - i) < 0) { return 0; }
+            } else { _sb_add_span(sb, p + i, e - i); }
             str_builder_add_cstr(sb, "}");
             idx = idx + 1;
             i = e;
@@ -150,17 +208,80 @@ fn _effort_goes(route, model, gen) {
     return catalog_reasoning_ok(provider_name(route_provider(route)), model) | gen_has_fix(gen, GEN_FIX_EFFORT);
 }
 
+# ── a stream's own token counts (2.8.0; 3.0.1: of every server that says how to ask for them) ──
+# An OpenAI-shaped server sends a stream's counts to a client that sets stream_options.include_usage. Without them the
+# usage, the cost and the token pool go by an estimate, and a client that asked for the counts gets none.
+#
+# Sent to those that document it (docs/sources.md). Not to OpenRouter and Mistral, whose streams have them unasked: the
+# one says that the field does nothing, and the other has refused it.
+
+fn _counts_wanted(prov) {
+    return prov == PROV_OPENAI || prov == PROV_DEEPSEEK || prov == PROV_OLLAMA || prov == PROV_VLLM
+    || prov == PROV_LLAMACPP || prov == PROV_LMSTUDIO || prov == PROV_LOCALAI || prov == PROV_GROQ
+    || prov == PROV_GROK;
+}
+
+# The models whose server refused it (3.0.1), as _learned_key has them. A table of its own: a model's name is the
+# client's to choose, and those that fill _sampling_no must not have every stream here be refused once.
+var _counts_no[64];
+# ... and those of a remote server that refused a stream and then answered the same request whole (counts_suspect).
+var _counts_odd[64];
+
+# 1 when a stream of this model is asked for its counts.
+fn _counts_go(route, model, gen) {
+    if (_counts_wanted(route_provider(route)) == 0 || gen_has_fix(gen, GEN_FIX_NO_COUNTS) == 1) { return 0; }
+    if (route_base_url(route) == 0) { return 1; }                # the tests' own
+    return _sampling_tab_has(&_counts_no, _learned_key(route, model, "counts")) == 0;
+}
+
+# 1 when a stream that was refused with `st` had the field and may have been refused for it. No words are read for this:
+# few servers say it alike, a refusal can repeat a client's own words, and sandhi leaves that of a remote stream unread.
+fn _counts_maybe(route, model, gen, st) {
+    if (gen == 0 || (st != 400 && st != 422)) { return 0; }
+    if (route_provider(route) == PROV_OLLAMA && route_is_remote(route) == 0) { return 0; }       # /api/chat has none
+    if (_counts_go(route, model, gen) == 0 || on_responses(route, model, gen) == 1) { return 0; }
+    # OpenAI has the field, and so has a server with OpenAI's rule on tools beside reasoning
+    return url_is_openai(route_base_url(route)) == 0 && gen_has_fix(gen, GEN_FIX_TOOLS_OFF) == 0;
+}
+
+# ... then the stream is to be asked for once more, without it.
+fn counts_doubted(route, model, gen, st) {
+    if (_counts_maybe(route, model, gen, st) == 0) { return 0; }
+    gen_add_fix(gen, GEN_FIX_NO_COUNTS);
+    return 1;
+}
+
+# A remote stream was refused with `st`, and the same request was then answered whole, which has no such field. It is
+# that, or this server does not stream such a request. The model's next stream that is refused tells: it is asked for
+# without the field first (relay.cyr _remote_stream_counted). Not before there is this much reason, for a refusal is
+# mostly over something else, which the whole request learns.
+fn counts_suspect(route, model, gen, st) {
+    if (_counts_maybe(route, model, gen, st) == 0) { return 0; }
+    return _sampling_tab_add(&_counts_odd, _learned_key(route, model, "counts"));
+}
+
+fn counts_suspected(route, model) {
+    return _sampling_tab_has(&_counts_odd, _learned_key(route, model, "counts"));
+}
+
+# ... and the server took the same stream without it, so the field was the reason: the model's later streams go without
+# it at once.
+fn counts_learned(route, model, gen) {
+    if (gen_has_fix(gen, GEN_FIX_NO_COUNTS) == 0) { return 0; }
+    if (_sampling_tab_add(&_counts_no, _learned_key(route, model, "counts")) == 0) { return 0; }
+    _sampling_note(model, "is refused with stream_options: its streams are counted by an estimate");
+    return 1;
+}
+
 # 2.8.0: what an OpenAI-compatible route's body adds for this model (catalog.cyr): the client's reasoning_effort
-# when the model takes it, and stream_options.include_usage on an OpenAI / DeepSeek stream. Never on Ollama's
+# when the model takes it, and stream_options.include_usage on a stream (_counts_go). Never on Ollama's
 # native /api/chat, which takes neither (its `think` is _sb_add_ollama_think's); its OpenAI-shaped endpoint takes both,
 # and a remote stream is asked there.
 fn _sb_add_openai_extras(sb, route, model, gen, stream) {
     var prov = route_provider(route);
     if (prov == PROV_OLLAMA && (stream == 0 || route_is_remote(route) == 0)) { return 0; }
     var usage = 0;
-    if (stream == 1) {
-        if (prov == PROV_OPENAI || prov == PROV_DEEPSEEK || prov == PROV_OLLAMA) { usage = 1; }
-    }
+    if (stream == 1) { usage = _counts_go(route, model, gen); }
     var word = gen_effort_name(gen);
     var goes = _effort_goes(route, model, gen);
     if (prov == PROV_OLLAMA) {
@@ -315,8 +436,8 @@ fn dropped_note(model, dropped) {
     if (dropped == 0) { return 0; }
     if (_sampling_tab_add(&_dropped_said, hash_str(model) * 31 + dropped) == 0) { return 0; }
     var hdr[SB_HDR];
-    var line[384];
-    var sb = sb_on(&hdr, &line, 384);
+    var line[512];
+    var sb = sb_on(&hdr, &line, 512);
     str_builder_add_cstr(sb, "chat: ");
     var n = strlen(model);
     if (n > 64) { n = 64; }
@@ -1534,14 +1655,16 @@ fn extract_gemini_tokens(body, blen) {
 }
 
 # A model's name in a URL's path (2.13.4). It is the client's: a `?` in it began a query, and a space ends the path in
-# the request line hoosh writes to an http server itself.
+# the request line hoosh writes to an http server itself. 3.0.1: a `/` too, for one with "../" in it was another path on
+# the provider's host, asked with the operator's key.
 fn _sb_add_path(sb, s) {
     var hex = "0123456789ABCDEF";
     var i = 0;
     var c = load8(s) & 255;
     while (c != 0) {
-        # "  #  %  <  >  ?  \ and whatever is not printable ASCII
-        if (c <= 32 || c >= 127 || c == 34 || c == 35 || c == 37 || c == 60 || c == 62 || c == 63 || c == 92) {
+        # "  #  %  /  <  >  ?  \ and whatever is not printable ASCII
+        if (c <= 32 || c >= 127 || c == 34 || c == 35 || c == 37 || c == 47 || c == 60 || c == 62 || c == 63
+          || c == 92) {
             str_builder_putc(sb, 37);
             str_builder_putc(sb, load8(hex + c / 16));
             str_builder_putc(sb, load8(hex + c % 16));
@@ -2199,12 +2322,17 @@ fn provider_forward_stream(route, model, messages_raw, messages_len, tools_raw, 
         var elen = 0;
         if (ebuf != 0) { elen = stream_refusal_body(fd, hdr_buf, skip, ebuf, REFUSAL_MAX); }
         _provider_err_capture(route, sst, ebuf, elen);
+        provider_err_retry(_head_value_a(req_arena(), hdr_buf, skip, _head_line(hdr_buf, skip, 0, "retry-after:", 12)));
         sys_close(fd);
         if (openai_refusal_fix(route, model, gen, tools_kind(tools_raw, tools_len, gen)) == 1) { return FWD_AGAIN; }
+        # 3.0.1: after the refusals that have known words, and not for one that is about something else
+        if (streq(upstream_code(sst, provider_last_error_msg(), 0), "invalid_request") == 1
+          && counts_doubted(route, model, gen, sst) == 1) { return FWD_AGAIN; }
         hlog_warn(provider_err_log_line());
         # 2.10.2: a 4xx that is not 408/429 fails the same on every attempt, as in provider_forward.
         if (status_retryable(sst) == 0) { return FWD_PERMANENT; }
         return 0 - 1;
     }
+    counts_learned(route, model, gen);
     return fd;
 }

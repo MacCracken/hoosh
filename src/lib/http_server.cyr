@@ -426,13 +426,14 @@ fn _resp_write(cfd, r) {
 # The request line's path, a cstr in `a`, or 0 when the line has none. 2.11.2: the connection job passes its request
 # arena (reqmem.cyr; ADR 013's first item), since nothing keeps the path past the answer: the route chain compares it,
 # the request log line copies it, and the batch handlers read an id out of it. Through 2.11.1 it was a heap copy.
+# 3.0.1: without its query, which no endpoint reads. Through 3.0.0 "/v1/models?limit=20" was a 404.
 fn http_parse_path_a(a, buf, len) {
     var i = 0;
     while (i < len && load8(buf + i) != 32) { i = i + 1; }
     i = i + 1;
     if (i >= len) { return 0; }
     var start = i;
-    while (i < len && load8(buf + i) != 32 && load8(buf + i) != 10 && load8(buf + i) != 13) {
+    while (i < len && load8(buf + i) != 32 && load8(buf + i) != 10 && load8(buf + i) != 13 && load8(buf + i) != '?') {
         i = i + 1;
     }
     var path = alloc_via(a, i - start + 1);

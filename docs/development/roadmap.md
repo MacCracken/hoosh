@@ -8,7 +8,7 @@
 
 | | Release | What it is |
 |---|---|---|
-| **Now** | [3.0.0](../../CHANGELOG.md) | built and measured; not tagged yet |
+| **Now** | [3.0.1](../../CHANGELOG.md) | wrong answers |
 | **Next** | [3.0.x](#30x--fixes-that-break-nobody) | fixes that break nobody |
 | **Then** | [3.1.0](#310--structured-output) | structured output: `response_format`, `stop` |
 | | [3.2.0](#320--long-agent-turns) | long agent turns: signed thinking, and a word when something was left out |
@@ -27,25 +27,6 @@
 ---
 
 ## 3.0.x — fixes that break nobody
-
-### 3.0.1 — wrong answers
-
-- **A chat of more than 256 messages** is refused before the compaction that would shorten it (`MAX_MESSAGES`, `MAX_MSG_OFFSETS`). thoth and
-  agnosai both stop at 240 because of it. The body limit is bound enough. *S*
-- **A stream's token counts** are asked for from OpenAI, DeepSeek and a remote Ollama only. For the others usage, cost and pool are
-  estimates. It is the one thing thoth's roadmap waits for from hoosh. A server that refuses the field must be asked again without it, so
-  that rule comes first (`openai_refusal_fix`). *S*
-- **A query string makes every path a 404:** `/v1/models?limit=20`, `/v1/health?x=1`. *S*
-- **A provider's `Retry-After`** is not read by hoosh's own retry, which uses up its attempts within seconds. *S*
-- **A `/` in a model's name** reaches another path on Google's host, with the operator's key. *S*
-- **`dimensions` and `encoding_format`** are dropped when embeddings go to a plain-http Ollama, so a client gets vectors of another length. *S*
-- **A stream's silence** is known by one of sandhi's error codes, and sandhi 1.14.11 gives another. It must be right before the cyrius pin
-  moves, or a silent provider is asked again and paid again (`relay.cyr`; `provider.cyr` takes both codes already). *S*
-- **A worker that did not start** is not noticed: `pool_start` drops `thread_create`'s answer. *S*
-- **Gemini names that Google answers with a newer model** are still written to in the 2.5 form. The signature's placeholder can go to every
-  Gemini model; whether `thinkingLevel` must replace `thinkingBudget` takes a key to find out. *S*
-- **Smaller:** `hoosh infer --stream` loses an event over 60,000 bytes; the log names ten dropped fields, and not the old `functions`, whose
-  client loses its tools without a word.
 
 ### 3.0.2 — storage on, and still quick
 
@@ -124,7 +105,7 @@ What another repository has to do first. *Then* is hoosh's part.
 ### cyrius 6.8.x: waits for the maintainer's word
 
 cyrius 6.8.1 is out. **hoosh stays on 6.7.24 until the maintainer says otherwise.** hoosh built with 6.8.1 in a scratch copy for x86_64,
-aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which [3.0.1](#301--wrong-answers) mends. What the move brings:
+aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 has mended. What the move brings:
 
 - **More than one request at a time on AGNOS,** with timers, health probes and span export. thoth waits for it. *Then:* the workers' stack
   size, an accept loop that rests, the wire test on the kernel, and [ADR 011](../decisions/011-multithreaded-accept-loop.md)'s serial
@@ -154,6 +135,12 @@ aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which [3.0.1
 | **tentib** | the 2-bit store as public API | an opt-in for large models: a quarter of the memory, at 2.1 times the decode time once its first item is done and 8.1 before | planned for 1.5.x |
 | **tentib** | model handles | more than one tentib route, and no memory kept by a model that was replaced | collected for its 2.0.0 |
 | **bote** | a handler ABI that passes an allocator, then szál's handlers | the request arena in the tool path | its 4.0; none planned |
+
+### Takes a key to find out
+
+- **Whether Google still takes `thinkingBudget` for `gemini-2.5-pro` and `gemini-2.5-flash`.** It answers both names with a newer model since
+  2026-12-01, and names `thinkingLevel` in the budget's place among what breaks. *Then:* the level for those two names
+  (`_sb_add_gemini_config` in `src/lib/gemini.cyr`). *S*
 
 ### Waits for a decision above hoosh
 
@@ -191,6 +178,7 @@ Each waits for somebody who needs it. A name in brackets is who comes nearest.
 - **Fields that hoosh does not carry.** The log names what a client sent, which says who needs which.
   - **`seed`, the penalties, `logit_bias`, `logprobs`, `top_logprobs`, and OpenAI's `service_tier` and `verbosity`.** `n` will not come:
     newer models refuse it.
+  - **`top_k`, `min_p` and `chat_template_kwargs`** for vLLM and llama.cpp.
   - **On OpenAI's `/v1/responses`** ([ADR 022](../decisions/022-tools-beside-reasoning-go-to-openais-responses-api.md)): the reasoning of a
     reply without a tool call, OpenAI's built-in tools, custom tools, and background mode.
   - **`arguments` that is already an object,** which is not OpenAI's shape. It goes to Ollama as it is and to Anthropic as `{}`, with a line
@@ -211,7 +199,7 @@ Each waits for somebody who needs it. A name in brackets is who comes nearest.
 - **The threaded hardware detector,** if startup time matters to somebody: it saves about 1 ms on the development machine, and since
   ai-hwaccel 2.5 it runs the vendor tools one at a time anyway. Two endpoints depend on the order of the devices and have to stop first
   (`_hw_detect` in `src/lib/hardware.cyr` says which).
-- **`tests/hoosh.tcyr` and `hoosh.bcyr` split by topic,** if one file of 5938 assertions gets in somebody's way.
+- **`tests/hoosh.tcyr` and `hoosh.bcyr` split by topic,** if one file of 6020 assertions gets in somebody's way.
 
 ---
 

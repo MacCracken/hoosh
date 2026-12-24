@@ -1495,8 +1495,8 @@ fn catalog_effort_nearest(list, word) {
 }
 
 # Append the extras to an OpenAI-compatible body, each led by a comma: reasoning_effort (the client's own word) when
-# the model takes it, and stream_options.include_usage on a stream whose provider documents it (OpenAI, DeepSeek) —
-# without it those providers send no usage on a stream, and hoosh metered the stream by its admission estimate.
+# the model takes it, and stream_options.include_usage on a stream whose provider documents it (provider.cyr
+# _counts_go).
 fn catalog_add_openai_extras(sb, word, reasoning_ok, include_usage) {
     if (reasoning_ok == 1 && word != 0) {
         str_builder_add_cstr(sb, ",\"reasoning_effort\":\"");

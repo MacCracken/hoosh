@@ -278,14 +278,19 @@ fn _responses_phase(model, calls, out) {
 }
 
 # What came before the call `call` in the reply it is from, as the span `out`, a JSON array: the client's own copy, else
-# the one hoosh kept. Length 0 when it is in neither.
-fn _responses_items(a, call, out) {
+# the one hoosh kept. Length 0 when it is in neither, and when the conversation had what was kept before, for another
+# call of that id, as `given` has it (3.0.1).
+fn _responses_items(a, call, given, out) {
     var gid[16];
     if (load64(call + CALL_ITEMS + 8) > 2) {
         memcpy(out, call + CALL_ITEMS, 16);
         return 0;
     }
+    store64(out, 0);
+    store64(out + 8, 0);
+    if (given == 0 || map_get(given, call + CALL_ID) != 0) { return 0; }
     toolsig_get(a, TOOLSIG_OPENAI, load64(call + CALL_ID), load64(call + CALL_ID + 8), &gid, out);
+    if (load64(out + 8) > 0) { _span_map_set(a, given, call + CALL_ID, 1); }
     return 0;
 }
 
@@ -305,7 +310,7 @@ fn _responses_args(sb, call) {
 
 # An assistant's message: its text, and its calls, each after what came before it. The text goes where the reply had it,
 # or before the calls where that is not known: a reasoning item has to be followed by what it led to.
-fn _responses_assistant(a, sb, t, model, gen) {
+fn _responses_assistant(a, sb, t, model, gen, given) {
     var phase[16];
     if (load64(t + TURN_CALLS) < 0) {
         _responses_phase(model, 0, &phase);
@@ -326,7 +331,7 @@ fn _responses_assistant(a, sb, t, model, gen) {
     var k = 0;
     i = call_next(t, load64(t + TURN_CALLS) + 1, &call);
     while (i >= 0) {
-        _responses_items(a, &call, items + k * 16);
+        _responses_items(a, &call, given, items + k * 16);
         if (_cmp_substr(load64(items + k * 16), load64(items + k * 16 + 8), "\"message\"", 9) >= 0) { said = 0; }
         k = k + 1;
         i = call_next(t, i, &call);
@@ -375,6 +380,7 @@ fn _responses_assistant(a, sb, t, model, gen) {
 # The client's messages as `input`'s items.
 fn _responses_input(a, sb, raw, len, model, gen) {
     var t[TURN_SIZE];
+    var given = map_new_str_a(a);      # the calls whose kept reasoning is in it
     str_builder_putc(sb, '[');
     var i = turn_next(raw, len, turns_open(raw, len), &t);
     while (i >= 0) {
@@ -382,7 +388,7 @@ fn _responses_input(a, sb, raw, len, model, gen) {
         if (role == TR_SYSTEM) {
             _responses_said(sb, &t, "system", 0);
         } elif (role == TR_ASSISTANT) {
-            _responses_assistant(a, sb, &t, model, gen);
+            _responses_assistant(a, sb, &t, model, gen, given);
         } elif (role == TR_TOOL) {
             _sb_sep(sb);
             str_builder_add_cstr(sb, "{\"type\":\"function_call_output\",\"call_id\":");

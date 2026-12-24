@@ -655,6 +655,42 @@ fn provider_err_retry(v) {
     return n;
 }
 
+# `n` digits at p, as a number, or -1.
+fn _digits_at(p, n) {
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+# The ms from `now` (seconds since 1970) until the last provider's Retry-After is over, 0 for none and for a date that
+# is past or is no date. 3.0.1: hoosh's own retry waits for it (retry.cyr).
+fn provider_err_retry_ms(now) {
+    var e = _pe();
+    if (e == 0) { return 0; }
+    var v = e + PE_RETRY;
+    var n = strlen(v);
+    if (n == 0) { return 0; }
+    if (n <= 7) { return _digits_at(v, n) * 1000; }
+    var months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    var m = 0;
+    while (m < 12 && memeq(months + m * 3, v + 8, 3) == 0) { m = m + 1; }
+    var d = _digits_at(v + 5, 2);
+    var y = _digits_at(v + 12, 4);
+    var hh = _digits_at(v + 17, 2);
+    var mm = _digits_at(v + 20, 2);
+    var ss = _digits_at(v + 23, 2);
+    if (m == 12 || d < 1 || d > 31 || y < 1970 || hh < 0 || mm < 0 || ss < 0) { return 0; }
+    var left = _chrono_days_from_civil(y, m + 1, d) * 86400 + hh * 3600 + mm * 60 + ss - now;
+    if (left <= 0) { return 0; }
+    return left * 1000;
+}
+
 # What the last forward's failure is answered with: a descriptor in the request arena.
 fn provider_err_resp() {
     var e = _pe();

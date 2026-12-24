@@ -1369,6 +1369,45 @@ fn main() {
     }
     bench_batch_stop(b, 100);
     bench_report(b);
+
+    # 3.0.1: a long conversation, compacted to a quarter and pruned of its old tool results: 80 rounds of a question, a call
+    # and its result, 240 messages. Each read the list again for every message.
+    var cv_sb = str_builder_new();
+    str_builder_add_cstr(cv_sb, "[");
+    var cv_i = 0;
+    while (cv_i < 80) {
+        if (cv_i > 0) { str_builder_add_cstr(cv_sb, ","); }
+        str_builder_add_cstr(cv_sb, "{\"role\":\"user\",\"content\":\"look at the next file and say what is in it\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_");
+        str_builder_add_int(cv_sb, cv_i);
+        str_builder_add_cstr(cv_sb, "\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_");
+        str_builder_add_int(cv_sb, cv_i);
+        str_builder_add_cstr(cv_sb, "\",\"content\":\"the words that were in the file, one after another\"}");
+        cv_i = cv_i + 1;
+    }
+    str_builder_add_cstr(cv_sb, "]");
+    var cv = _b_s(sb_cstr(cv_sb));
+    var cv_n = sb_len(cv_sb);
+    context_configure(1, 80, 10);
+    b = bench_new("compact_240_messages");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        compact_messages_a(ra, cv, cv_n, cv_n / 16, CHARS_PER_TOKEN_X10);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
+    b = bench_new("prune_80_calls");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 5000) {
+        req_arena_begin();
+        prune_tool_pairs_a(ra, cv, cv_n);
+        i = i + 1;
+    }
+    bench_batch_stop(b, 5000);
+    bench_report(b);
     req_arena_begin();
 
     println("");

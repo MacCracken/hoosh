@@ -176,6 +176,7 @@ fn health_start() {
         return 0;
     }
     if (thread_create(&_health_thread, 0) == 0) {
+        hlog_warn("health: the prober's thread could not be started: no provider is asked again whether it is up");
         if (_health_interval_s > 0) { health_sweep(); }
         return 0;
     }

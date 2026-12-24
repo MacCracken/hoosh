@@ -94,7 +94,9 @@ health_check_interval_secs = 30
 # Provider retry with jittered exponential backoff. Permanent failures (a 4xx
 # other than 408/429) are not retried, nor a provider that said nothing for
 # 300 s, nor an answer that is too long. jitter_factor spreads a thundering herd:
-# the delay lands in [delay, delay + delay*jitter_factor].
+# the delay lands in [delay, delay + delay*jitter_factor]. A provider's own
+# Retry-After is waited for, and max_delay_ms is the most that a request spends
+# on such waits; a longer one goes to the client with the refusal.
 # [[retry]]
 # max_retries = 3
 # base_delay_ms = 500
