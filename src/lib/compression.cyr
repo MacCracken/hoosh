@@ -60,7 +60,7 @@ fn compress_ws_json_a(a, ptr, len) {
         o = o + 1;
         if (prev == 58) { o = o + _compress_text(out + o, ptr + i + 1, n); }
         else {
-            mem_copy_words(out + o, ptr + i + 1, n);        # a key, or a string of a list
+            memcpy(out + o, ptr + i + 1, n);        # a key, or a string of a list
             o = o + n;
         }
         if (q < len) {

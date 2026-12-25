@@ -161,3 +161,8 @@ id of the attempt that asked it. They go out as OTLP/JSON or as protobuf, over c
 A text in a span is 1 KB at most; a client's model name of some megabytes was copied whole. An embeddings request has its tokens in its span
 and in `/metrics`. An export has a deadline of 10 to 30 seconds: a collector that took the connection and said nothing ended the export of
 spans for good. A batch that is given up is lost, and the log says so.
+
+## Update (3.0.2): what else majra is called for
+
+majra's `ratelimit_new` and `ratelimit_check` are not dead code, as decision 2 has it, since 2.12.1: szál's HTTP, DNS and port tools
+([ADR 005](005-mcp-via-bote.md)) are limited through them. hoosh's own have been `hoosh_ratelimit_*` since 2.5.11, so the names no longer collide.

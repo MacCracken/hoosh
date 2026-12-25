@@ -403,7 +403,7 @@ fn _resp_keep(pool, r) {
     store64(k + 16, k + 40);
     store64(k + 24, n);
     store64(k + 32, 0);
-    if (n > 0) { mem_copy_words(k + 40, load64(r + 16), n); }
+    if (n > 0) { memcpy(k + 40, load64(r + 16), n); }
     store8(k + 40 + n, 0);
     return k;
 }

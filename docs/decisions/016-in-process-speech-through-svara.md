@@ -8,7 +8,8 @@
 > decisions (its ADRs 0014 to 0017: the closed Rosenberg pulse, formants that keep ringing as they move, tone, one
 > plosive and one trill), and a reply can be a few percent longer or shorter. hoosh's plan, crossfade and reply format
 > did not change, and the suite holds them to the new svara as it did to the old. A 60-byte request keeps 33.8 KB (62.6
-> KB in 2.12.2). hisab no longer declares sakshi, so `cyrius deps` has no warning to ignore.
+> KB in 2.12.2). hisab no longer declares sakshi, so `cyrius deps` has no warning to ignore. Since then hisab went to
+> 3.6.0, and in 3.0.2 goonj to 2.4.0, naad to 2.3.6 and varna to 2.7.0. Fifteen texts in each voice are 3.0.1's to the byte.
 
 > **Update (2.15.2):** no lock, and no copies. shabda 3.2.0 converts on any number of threads at once, each into its own allocator, and
 > svara has rendered on as many as share no context since 3.6.5. So decision 5's lock is left for building the engine, and requests are

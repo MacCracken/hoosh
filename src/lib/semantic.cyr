@@ -122,10 +122,10 @@ fn semantic_insert_model(key, vec_ptr, n, model) {
     store64(e + 16, n);
     store64(e + 24, 0);
     store64(e + 32, _sem_mag(vec_ptr, n));
-    mem_copy_words(e + SEM_ENTRY, vec_ptr, n * 8);
+    memcpy(e + SEM_ENTRY, vec_ptr, n * 8);
     if (model != 0) {
         store64(e + 24, e + SEM_ENTRY + n * 8);
-        mem_copy_words(e + SEM_ENTRY + n * 8, model, mlen);
+        memcpy(e + SEM_ENTRY + n * 8, model, mlen);
     }
     vec_push(_sem_entries, e);
     return 0;

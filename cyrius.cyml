@@ -46,10 +46,14 @@ stdlib = ["string", "fmt", "alloc", "vec", "str", "io", "fs", "args", "hashmap",
 # bundle (cyrius deps vendors dist/ai-hwaccel.cyr → lib/ai-hwaccel.cyr,
 # included from src/main.cyr). Cyrius does not resolve transitive deps,
 # so ai-hwaccel's own stdlib needs are already covered by [deps] above.
+# One name collides: 2.6.0's private `_hex_digit` reads a digit, and lib/patra.cyr's, which writes one, is the same name.
+# The build warns, and ai-hwaccel's wins, as the later one. patra needs its own only where it writes JSON lines
+# (`jsonl_append_obj`, `patra_json_build`), which nothing here calls: src/lib/storage.cyr uses its tables. Do not start
+# to before one of the two is renamed: a control character would be written as bytes that are no JSON.
 [deps.ai-hwaccel]
 optional = true
 git = "https://github.com/MacCracken/ai-hwaccel"
-tag = "2.5.6"
+tag = "2.6.0"
 modules = ["dist/ai-hwaccel.cyr"]
 
 # In-process ternary (1.58-bit) inference (2.11.0, ADR 014): tentib's library bundle (1.4.0 since 2.11.1:
@@ -68,12 +72,12 @@ modules = ["dist/tentib.cyr"]
 
 # The command line (2.12.0, ADR 015): cmdit's single-file bundle, the AGNOS CLI parser. It has no git sub-deps, and
 # its `# Requires` block names only stdlib leaves listed above (args, alloc, string, io). Its names are `cmdit_*`,
-# `CMDIT_*` and `_cmdit_*`, and none collides with hoosh, its vendored bundles or its stdlib set (checked
-# 2026-11-11). src/lib/cli.cyr builds hoosh's handles on it.
+# `CMDIT_*` and `_cmdit_*`, and none collides with hoosh, its vendored bundles or its stdlib set (1.5.3: the
+# build names no duplicate of them). src/lib/cli.cyr builds hoosh's handles on it.
 [deps.cmdit]
 optional = true
 git = "https://github.com/MacCracken/cmdit"
-tag = "1.5.1"
+tag = "1.5.3"
 modules = ["dist/cmdit.cyr"]
 
 # Speech (2.12.2, ADR 016): POST /v1/audio/speech is served in this process by src/lib/svara_local.cyr, through
@@ -93,13 +97,13 @@ modules = ["dist/hisab.cyr"]
 [deps.goonj]
 optional = true
 git = "https://github.com/MacCracken/goonj.git"
-tag = "2.3.2"
+tag = "2.4.0"
 modules = ["dist/goonj.cyr"]
 
 [deps.naad]
 optional = true
 git = "https://github.com/MacCracken/naad.git"
-tag = "2.3.5"
+tag = "2.3.6"
 modules = ["dist/naad.cyr"]
 
 [deps.svara]
@@ -111,7 +115,7 @@ modules = ["dist/svara.cyr"]
 [deps.varna]
 optional = true
 git = "https://github.com/MacCracken/varna.git"
-tag = "2.6.0"
+tag = "2.7.0"
 modules = ["dist/varna.cyr"]
 
 [deps.shabdakosh]
@@ -152,14 +156,16 @@ modules = ["dist/shabda.cyr"]
 # header for the pinned bote tag) and include it from src/main.cyr. Re-sync
 # with `./scripts/sync-bote.sh <tag>`.
 #
-# majra (2.13.0) — provider event bus pubsub — is vendored the same way at
+# majra (2.13.1) — provider event bus pubsub, and the rate limiter behind
+# szál's network tools — is vendored the same way at
 # src/vendor/majra.cyr (self-contained dist/majra.cyr; its `# Requires` block
 # names only stdlib leaves listed above, so the includes are no-ops; majra
 # ships no pubsub-only profile, so this is its smallest bundle). Re-sync by
 # fetching dist/majra.cyr at the new tag. majra still exports
 # ratelimit_new/ratelimit_check, which is why src/lib/ratelimit.cyr names its
 # own hoosh_ratelimit_* — no function names overlap.
-# Powers src/lib/events.cyr.
+# Powers src/lib/events.cyr, and through src/vendor/szal-mcp.cyr the limits of
+# its HTTP, DNS and port tools.
 #
 # szál's MCP tools (2.12.1) are vendored the same way, at src/vendor/szal-mcp.cyr: szál 2.3.3's `[lib.mcp]` profile
 # (since 2.12.3; it builds for AGNOS too), 54 tools with no bote-core, majra, ai-hwaccel or stdlib inside. Its

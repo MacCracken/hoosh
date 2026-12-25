@@ -22,12 +22,12 @@ That shape had defects no single fix could remove:
 - **Exit codes did not separate kinds of failure.** A usage error and a failed command both exited 1.
 
 cmdit is the AGNOS CLI parser (agnosticos `planning/cmdit.md`, the 2026-06-25 ecosystem CLI review). It is
-getopt-long with verb dispatch, and its API has been frozen since 1.0.0. 1.5.1 pins cyrius 6.7.18, hoosh's pin, and
+getopt-long with verb dispatch, and its API has been frozen since 1.0.0. 1.5.1 pinned cyrius 6.7.18, hoosh's pin then, and
 its bundle has no git sub-deps and no name in common with hoosh's compile set.
 
 ## Decision
 
-1. **hoosh's command line is a cmdit verb tool** (`[deps.cmdit]`, tag 1.5.1). Its handles:
+1. **hoosh's command line is a cmdit verb tool** (`[deps.cmdit]`, tag 1.5.1 then, 1.5.3 since 3.0.2). Its handles:
    - **global:** `-c/--config`, and the auto `-h/--help` and `-V/--version`;
    - **verbs:** `serve`, `models`, `health`, `infer`, `info`, `help` and `version`, plus `bench`, hidden from help,
      the command list and completions (`cmdit_verb_hidden`);

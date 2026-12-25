@@ -19,7 +19,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 | **Source** | ~30,300 lines / 63 files (+ 3 vendored distlib bundles) |
 | **Binary** | ~2.8 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
-| **Tests** | 6020 assertions, 360 groups, and 74 for the client bundle; 0 failures |
+| **Tests** | 6096 assertions, 362 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 75 operations |
 | **Fuzz targets** | 6 |
 | **Providers** | 19 (9 local, 2 in-process, 8 remote) |
@@ -193,7 +193,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "3.0.1"
+tag = "3.0.2"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -344,7 +344,7 @@ adding one, reload (`POST /v1/admin/reload`).
 ## Testing
 
 ```bash
-# Run tests (6020 assertions across 360 groups, and 74 for the client bundle)
+# Run tests (6096 assertions across 362 groups, and 74 for the client bundle)
 cyrius test tests/hoosh.tcyr
 cyrius test tests/client.tcyr
 

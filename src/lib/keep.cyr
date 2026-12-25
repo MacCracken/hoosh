@@ -14,7 +14,7 @@
 # - In the tests a free fills the block with 0xA5 (KEEP_POISON), so a reader that kept a pointer to it reads poison
 #   and fails an assertion, instead of passing on stale bytes; reqmem.cyr does the same for the request arena.
 #
-# Requires: lib/alloc.cyr (alloc), lib/string.cyr (memset), reqmem.cyr (mem_copy_words).
+# Requires: lib/alloc.cyr (alloc), lib/string.cyr (memset, memcpy).
 
 var KEEP_NCLASS = 89;    # 32 << 22 = 128 MiB is class 88. 2.15.2: it was 1 MiB, less than a batch may hold
 var KEEP_POISON = 0;     # the tests set 1: a free fills the block with 0xA5
@@ -92,7 +92,7 @@ fn keep_free(pool, p) {
 fn keep_mem(pool, src, n) {
     var p = keep_alloc(pool, n + 1);
     if (p == 0) { return 0; }
-    if (n > 0) { mem_copy_words(p, src, n); }
+    if (n > 0) { memcpy(p, src, n); }
     store8(p + n, 0);
     return p;
 }

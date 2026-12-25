@@ -119,10 +119,11 @@ fn retry_forward_again(cfg, route, model, msg_raw, msg_len, tools_raw, tools_len
         var result = provider_forward(
           route, model, msg_raw, msg_len, tools_raw, tools_len, gen);
         forward_span_end(&sp, route, model, result != 0 && result != FWD_PERMANENT && result != FWD_AGAIN, 0);
-        # 2.5.3: a permanent failure (4xx that is not 408/429) is returned as
-        # FWD_PERMANENT and ends the loop immediately — retrying a 400/401/404
-        # cannot change the answer, and the old unconditional loop spent the
-        # whole backoff schedule (up to ~30 s) proving that.
+        # 2.5.3: a permanent failure (4xx that is not 408/429, or a code such as
+        # that of a quota that is used up) is returned as FWD_PERMANENT and ends
+        # the loop immediately — retrying a 400/401/404 cannot change the
+        # answer, and the old unconditional loop spent the whole backoff
+        # schedule (up to ~30 s) proving that.
         if (result == FWD_PERMANENT) { return 0; }
         if (result != 0) { return result; }
         if (attempt >= max) { return 0; }

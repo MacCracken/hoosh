@@ -5,6 +5,81 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.2] — 2026-12-24
+
+**A quota that is used up is asked for once, and a capital letter no longer hides an embedder.** Two reports from agnosai, newer dependencies, and two
+hardware answers that no longer stay in memory. No config needs a change.
+
+### Fixed
+
+- **A quota that is used up is asked for once.** OpenAI answers 429 for two things: a rate, which passes, and money that is used up, which does not
+  (`insufficient_quota`). hoosh told the client which it was, and asked again for both. With the default `[[retry]]` the client now has its
+  answer in 0.1 s or less, where it took 3.7 to 4.9 s and four requests. It is the same answer. A stream over TLS is asked for twice, where it
+  was five times: sandhi keeps the reason of a refused stream to itself, so hoosh asks once more for the whole reply, which tells. A 429
+  for a rate is asked for again as before
+  ([issue](docs/development/issues/archived/2026-12-24-agnosai-a-used-up-quota-is-asked-for-four-times.md)).
+- **So are a chat that is too long and a key that is wrong, where only the provider's code says so.** A 400 or a 401 ended the tries already. In a
+  200 that has an `error`, or a 5xx, such a refusal was asked for with every backoff. Now the codes `context_length_exceeded` and
+  `invalid_api_key`, and Google's `API_KEY_INVALID`, end the tries as `insufficient_quota` does, whatever the status is.
+  **`invalid_api_key` is also `upstream_auth_failed` to the client** under every status. Its word went by the status before: `upstream_error` for a
+  200 or a 500, and for a 400 whose message hoosh did not know the client's own `invalid_request`. That 400 is a 502 now, as Google's for
+  a wrong key is.
+- **A word in `code` beside the `error` at the top of a 200 counts as one in the error does,** as in
+  `{"error":"no money","code":"insufficient_quota"}`. That one and `context_length_exceeded` were read there under every other status and in a
+  stream. In a whole reply with the status 200 they were lost: the client was told `upstream_error`, after every backoff. `invalid_api_key` is
+  read there too. A number beside the `error` is not, as before: a 200 with `{"error":"no money","code":402}` is still an `upstream_error`,
+  after every backoff, where the same number in the error is `insufficient_quota`, asked for once.
+- **A stream's 400 or 422 with one of these codes is asked for once** over plain HTTP. A server that hoosh asks for a stream's token counts was sent
+  it a second time without that field, in case it had refused the field, unless hoosh knew the words of its message. One whose code says
+  nothing of the kind still is.
+- **What a model is for no longer depends on the capitals in its id.** `embed`, `whisper` and the ten other words that mark a model that takes no chat
+  were looked for as they are spelt here, so `Qwen/Qwen3-Embedding-0.6B` was in the catalog as if nothing were known of it. **Such a model now leaves
+  the catalog** where it came from an OpenAI-compatible provider's list, as `qwen3-embedding-0.6b` always did. One that has a `[[models]]` block, or
+  whose provider has not answered, is in it with its `kind`, and `/v1/cost/recommend` no longer names it for a chat. `/v1/models` lists it
+  as before, and requests for it go where they went. A model that does chat and has such a word in its id is put back by a
+  `[[models]]` block with `kind = "chat"`
+  ([issue](docs/development/issues/archived/2026-12-24-agnosai-the-kind-of-a-model-depends-on-its-ids-capitals.md)).
+- **A placement and a price list keep nothing in memory.** `POST /v1/hardware/placement` kept 1.5 to 1.9 KB for each request, and
+  `/v1/hardware/cost` 3 KB, for good. ai-hwaccel's planner and price list take an allocator since its 2.5.7, and hoosh gives them the
+  request's ([ADR 013](docs/decisions/013-request-memory.md#what-is-left-is-a-librarys)). The answers are the same bytes, and a
+  price list for which no memory is left is a 503. `simulate` still keeps 184 bytes for each device it is asked to add, and `model-format` 208.
+
+### Dependencies
+
+`lib/` and `cyrius.lock` were made again from nothing.
+
+- **majra 2.13.1,** vendored. 2.13.0 gave memory back twice on cyrius 6.7.21 and newer when one of its lists or maps grew, and two later owners then
+  shared it. **hoosh was not affected:** it uses majra for its event bus, and szál's network tools use its rate limiter. The lists and
+  maps of both grow on the heap that never gives memory back. A list of 40 nodes from majra's heartbeat, built with 6.7.24, had two sizes
+  of memory handed out twice with 2.13.0, and none with 2.13.1.
+- **ai-hwaccel 2.6.0.** Looking for hardware no longer wakes a graphics card that is asleep. `/v1/hardware/telemetry` has `null` for the use and the
+  temperature of an AMD card that is. Groq's cards are found, and Samsung's and MediaTek's accelerators under their right names. A host on AGNOS
+  has the memory it has, where it was always told as 16 GiB, and its GPU. An empty `AI_HWACCEL_DATA_DIR` counts as none. All of this is by its
+  changelog; on the development machine every hardware endpoint answers as in 3.0.1. The build has one more `duplicate fn` warning, for a
+  private name that ai-hwaccel shares with patra: `cyrius.cyml` says why it does no harm here.
+- **cmdit 1.5.3.** The command line answers as before, in help, in errors and in exit codes.
+- **goonj 2.4.0** and **naad 2.3.6,** which go with hisab 3.6.0, and **varna 2.7.0,** which has more English vowels and Unicode's own ranges for its
+  scripts. Speech is the same to the byte as in 3.0.1: 15 texts, in three voices and both formats. naad's filter and noise cost less a sample.
+  Its compressor no longer reads memory that may have been given back, and hoosh's speech has none.
+
+### Internal
+
+- **hoosh's own word-at-a-time copy is gone.** The stdlib's `memcpy` has gone by words since cyrius 6.7.19, and is as fast.
+- **Both workflows download the toolchain's installer first, and then run it.** They piped `curl` into `sh`, and a download that fails is then an empty
+  script, which succeeds.
+
+### Benchmarks
+
+**No row costs over 1% more than in 3.0.1.** 75 rows, none new. The machine was busy with other work all along, so they are not compared by time but by the
+processor's count of a row's instructions: three runs of each version, in turn, the fewest of each. Three rows that look up a live catalog or list
+200 models are counted differently from run to run, by up to a quarter, and had 15 more runs of each. The median is where it was, 69 are within 1%,
+and the other six are lower.
+
+- **Fewer:** `cli_parse_serve`, by 48%, which is cmdit's; `event_publish_ring`, by 4%; `toolsig_keep_and_return_20k`, by 3%; `speech_render_sentence`, by
+  2%, which is naad's; `semantic_keep_768`, by 2%; and `compact_240_messages`, by 1%.
+- **`benchmarks.md` and `bench-history.csv` end with 3.0.1's run.** The suite was run for this release too. Its times on that machine were 2 to 30
+  times those, which is the other work's doing, so they are left out.
+
 ## [3.0.1] — 2026-12-23
 
 **Wrong answers.** What a client was refused, or got wrong, or was not told. No config needs a change.

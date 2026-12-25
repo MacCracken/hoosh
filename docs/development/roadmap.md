@@ -8,7 +8,7 @@
 
 | | Release | What it is |
 |---|---|---|
-| **Now** | [3.0.1](../../CHANGELOG.md) | wrong answers |
+| **Now** | [3.0.2](../../CHANGELOG.md) | a spent quota asked for once, and newer dependencies |
 | **Next** | [3.0.x](#30x--fixes-that-break-nobody) | fixes that break nobody |
 | **Then** | [3.1.0](#310--structured-output) | structured output: `response_format`, `stop` |
 | | [3.2.0](#320--long-agent-turns) | long agent turns: signed thinking, and a word when something was left out |
@@ -22,13 +22,14 @@
 - **A patch changes nothing a client relies on, a minor adds, a major takes away.** What would break a client after 3.0.0 waits for 4.0.0.
 - **Nothing here waits for a gate.** When one opens, its item gets a release on the line that is current then.
 - Sizes: **S** a sitting, **M** several modules or a design to settle, **L** every provider's shape.
-- Everything below was checked against the source of hoosh and of the repositories it names on 2026-12-23.
+- Everything below was checked against the source of hoosh and of the repositories it names on 2026-12-23, and [open upstream](#open-upstream)
+  again on 2026-12-25.
 
 ---
 
 ## 3.0.x — fixes that break nobody
 
-### 3.0.2 — storage on, and still quick
+### 3.0.3 — storage on, and still quick
 
 Only a gateway with `[[storage]]` or `[audit]` notices.
 
@@ -36,7 +37,7 @@ Only a gateway with `[[storage]]` or `[audit]` notices.
   settle: how much a crash may lose, and AGNOS, which has no second thread to write with. *M*
 - **`GET /v1/audit` verifies outside the lock,** and a start reads the newest `max_entries` rows, not all of them. *M*
 
-### 3.0.3 — what is tested and shipped
+### 3.0.4 — what is tested and shipped
 
 - **aarch64 in CI:** a cross-build with the unit suite and the wire test under qemu. tentib's workflow has the job to copy. *S*
 - **aarch64 and AGNOS binaries in each release,** once CI runs them. The AGNOS one is built today and thrown away, and the AGNOS image needs
@@ -104,7 +105,7 @@ What another repository has to do first. *Then* is hoosh's part.
 
 ### cyrius 6.8.x: waits for the maintainer's word
 
-cyrius 6.8.1 is out. **hoosh stays on 6.7.24 until the maintainer says otherwise.** hoosh built with 6.8.1 in a scratch copy for x86_64,
+cyrius 6.8.3 is out. **hoosh stays on 6.7.24 until the maintainer says otherwise.** hoosh built with 6.8.1 in a scratch copy for x86_64,
 aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 has mended. What the move brings:
 
 - **More than one request at a time on AGNOS,** with timers, health probes and span export. thoth waits for it. *Then:* the workers' stack
@@ -112,6 +113,10 @@ aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 
   addendum taken back.
 - **Providers with a short-lived or IP-address certificate** from Let's Encrypt, which hoosh cannot reach today.
 - **sandhi 1.14.11:** a kept connection that still holds bytes of the last answer is not used again.
+- **Streamed chats over a kept TLS connection:** two round trips and a handshake less, 100 ms at a distance of 40
+  ([ADR 024](../decisions/024-a-connection-is-kept-for-the-next-request.md)). sandhi 1.14.12 has all three things that hoosh asked for, and comes with
+  cyrius 6.8.2: a stream uses a pool, every connection has `TCP_NODELAY`, and a failure says whether it was a kept connection's. *Then:* the
+  pool in the stream's options, and the second try that goes by the clock goes by that word.
 - **A cheaper lock on x86.**
 - *To tell operators:* a private provider with an RSA certificate below 2,048 bits is refused from then on.
 
@@ -119,9 +124,8 @@ aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 
 
 | Upstream | Waits for | Then | State |
 |---|---|---|---|
-| **sandhi** | stream verbs that take a connection from a pool; a single write or `TCP_NODELAY` for a request; a word on whether a failed one was on a kept connection | streamed chats over a kept TLS connection: two round trips and a handshake less, 100 ms at a distance of 40 ([ADR 024](../decisions/024-a-connection-is-kept-for-the-next-request.md)) | filed 2026-12-23; not on its roadmap |
 | **svara** | a context that can be used again, and a render that its sink can stop | one context for each worker, and hoosh's copy of the render loop goes | filed 2026-12-23 |
-| **ai-hwaccel** | a planner and a cost table that take an allocator | the request arena ([ADR 013](../decisions/013-request-memory.md#done-in-2152-every-other-endpoint)) | filed 2026-12-23 |
+| **ai-hwaccel** | a device's profile and a model's metadata that take an allocator, as its planner does since 2.5.7; another name for its private `_hex_digit`, which hides patra's | the request arena for `simulate` and `model-format`, which keep 184 and 208 bytes ([ADR 013](../decisions/013-request-memory.md#what-is-left-is-a-librarys)); the warning goes from `cyrius.cyml` and the build | not asked for yet |
 | **szál** | a child that closes the descriptors and resets the signal mask it inherits | a new vendored bundle | filed 2026-12-23 |
 | **cyrius** | RSA client keys, and the whole chain, for mutual TLS | the limit leaves the documents ([ADR 004](../decisions/004-auth-and-security.md)) | open there since 2026-10-08, no version |
 
@@ -199,7 +203,7 @@ Each waits for somebody who needs it. A name in brackets is who comes nearest.
 - **The threaded hardware detector,** if startup time matters to somebody: it saves about 1 ms on the development machine, and since
   ai-hwaccel 2.5 it runs the vendor tools one at a time anyway. Two endpoints depend on the order of the devices and have to stop first
   (`_hw_detect` in `src/lib/hardware.cyr` says which).
-- **`tests/hoosh.tcyr` and `hoosh.bcyr` split by topic,** if one file of 6020 assertions gets in somebody's way.
+- **`tests/hoosh.tcyr` and `hoosh.bcyr` split by topic,** if one file of 6096 assertions gets in somebody's way.
 
 ---
 

@@ -216,7 +216,9 @@ releases:
 <a id="what-is-left-is-a-librarys"></a>
 
 - **What is left is a library's** (the same bytes at 2.15.4):
-  - **ai-hwaccel:** the rest of the hardware rows. Its planner and its cost table allocate on the heap.
+  - **ai-hwaccel:** 184 bytes for each device that `simulate` adds, and 208 for `model-format`: a device's profile and a model's metadata.
+    Its planner and its cost table were on the heap too. They take an allocator since its 2.5.7, and hoosh gives them the request arena
+    since 3.0.2: `placement` keeps nothing, where the same sweep of 3.0.1 found 1,544 to 1,920 bytes, and `cost` nothing, for 2,984.
   - **svara:** speech's 5,440 bytes, whatever the length: a synthesis context and its filters. `svara_synthctx_save` and `_restore`
     keep a voice's state; they do not clear it.
   - **An MCP tool's own allocations** ([ADR 005](005-mcp-via-bote.md)): `szal_math_eval` keeps about 1.6 KB a call, and bote keeps its
@@ -315,5 +317,5 @@ made. It stays an option for later, behind an audit of every lazy initialization
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
   recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.15.5 (the closeout
-  audit), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  audit), 3.0.2 (the planner and the price list), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
 - ADR 011 (the worker pool and its jobs).

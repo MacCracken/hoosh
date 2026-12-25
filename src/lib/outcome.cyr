@@ -555,7 +555,7 @@ fn _oc_piece(a, p, len, v, out) {
     if (b >= p && b < p + len) {
         var room = alloc_via(a, len);
         if (room == 0) { return 0; }
-        mem_copy_words(room, b, had);
+        memcpy(room, b, had);
         b = room;
         store64(out, b);
     }

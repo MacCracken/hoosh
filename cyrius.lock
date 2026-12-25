@@ -1,16 +1,16 @@
-commit	ccdcd9c035e205c1373b3c0d2c5878004da6edbc	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel	2.5.6
-commit	efffc544d4b3f740194feb2d33563eb0029f6fbd	cmdit	https://github.com/MacCracken/cmdit	1.5.1
-commit	575b34808baf3405852ed90dbd1f395f342f49c4	goonj	https://github.com/MacCracken/goonj.git	2.3.2
+commit	8211f44a6004c860169d7ffa80087e1718d780be	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel	2.6.0
+commit	dd4e1a94b6ae9a80b5f7e7d25ffdd7d49a04aa01	cmdit	https://github.com/MacCracken/cmdit	1.5.3
+commit	c6418ec607b4bf8033d91e7236012326290b39aa	goonj	https://github.com/MacCracken/goonj.git	2.4.0
 commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab.git	3.6.0
-commit	bcdb6b4abca1bc022af768b51722747efb7177da	naad	https://github.com/MacCracken/naad.git	2.3.5
+commit	e95578524b475d3364fd485d53d0e76af56de880	naad	https://github.com/MacCracken/naad.git	2.3.6
 commit	af2bb1a98f31d6447ff2ea4b937dcb92acc543cb	rosnet	https://github.com/MacCracken/rosnet	1.4.1
 commit	9a57f927a59a6c5dc026bb724d10ef4deb53cb28	shabda	https://github.com/MacCracken/shabda.git	3.2.0
 commit	1a67a1259bfc8470f93ef3fa7d9de3cb0483fbc4	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.2.0
 commit	0f34b90872eea94cd47c56e99233546066bd22b7	svara	https://github.com/MacCracken/svara.git	3.14.0
 commit	262cfd8cdfb21c5130cb058eb2264cb10906eaac	tentib	https://github.com/MacCracken/tentib	1.5.2
 commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche	1.2.2
-commit	1c03ff63d115173807133f79c6b440d50c6c0377	varna	https://github.com/MacCracken/varna.git	2.6.0
-807532a0cfad2147fdb6ecebea11a5e2224611d89454349545f50b3daed59d9d  lib/ai-hwaccel.cyr
+commit	837ae84dc609d81e9d2bdd6375d318c98c66e29b	varna	https://github.com/MacCracken/varna.git	2.7.0
+8dabd777fb32d21202e96417fa392c29bac05b75b4d3a3fc7e8aa1e294a3187a  lib/ai-hwaccel.cyr
 fa27785c5bd852b58a8194d8270d66595668fb48ef31ed9e5bdca903f6e3e474  lib/alloc.cyr
 f952980af337ed029e5845c133be16e808c8f9c1bdd30314eda097ddc6044649  lib/alloc_agnos.cyr
 4e0c65176fa134a0dcb2d0b84f9047a57f77ec8dd93add6580690550708690c6  lib/alloc_cx.cyr
@@ -32,7 +32,7 @@ a595ce019c0003a95c271574ec3332d6992ed838b86115eb159777e952627723  lib/async_win.
 b99081e633d572569ee63c6a915fe4aa39b3ac4ff5665c08cc4c9416ed2f6928  lib/boxed.cyr
 ca93499db0defde616415b0d954a7b3e61bf90fa354f1388fd18836712c06e76  lib/chrono.cyr
 a47ac3f57dbb406f1f66b3dc40a90b96b759e3864fc5f4a0b08652f03985d93b  lib/chrono_tz.cyr
-900a8c421c03b757710d15d05a587f99bb328629b118fefe074423756067a4f4  lib/cmdit.cyr
+f7e0b9b67b6ec2673e0aea38521dc2871cfb824e59c12a7491a95c4e4c60d097  lib/cmdit.cyr
 60f616c687f93b0430f91efdc59c5dc5af56f76de4d0ebddda9bf40690983894  lib/cpuid.cyr
 096eabc580c807f3e378fbe56058780a28cdf95b9c70b44672bca0a71cf969f6  lib/ct.cyr
 e61b76c76eb5e4809be34edfb16ebd34126b7beaad312c3c3250e8689da2222c  lib/dynlib.cyr
@@ -43,7 +43,7 @@ e61b76c76eb5e4809be34edfb16ebd34126b7beaad312c3c3250e8689da2222c  lib/dynlib.cyr
 c3b520d8ef06b021ab3fc3feb8fbb8aa4d4d37b139bf93d95ccc2425dc5e776e  lib/fs.cyr
 94009ead023be74b2855527d9e64ea71c51182c19ad23071a8d015e2455c96f0  lib/fs_win.cyr
 08461cf34dbae663933680c27da098dc7fffcdb2979af3c9d9639e03972995e2  lib/ganita.cyr
-7fcc505225cf4f6d281d74d3cc0da32bac19ff633cbd9e84e5f2e43695ebc291  lib/goonj.cyr
+9eea15e81b52660aa82cbe27c3c44f6ca8395c27fb7154b6244457a222789e3d  lib/goonj.cyr
 a5f3b4bb3b70c7c988964682c18bfc9ddde045a7b4e430e3a6cf2223d07949d0  lib/hashmap.cyr
 8a4b5382b48e83eea6243209168e3da96214454d0f35a94feaa5e30eb416dbc3  lib/hashmap_fast.cyr
 fec918f10da3d3614fd0797a6ad35cd00165247f1344826c7c5ea358fb66d65a  lib/hashseed.cyr
@@ -53,7 +53,7 @@ f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
 21eb285295ceb33162b516cdaf87b5861bbb8ce821e1b22dd9f8ff31198f3a5b  lib/keccak.cyr
 78511366f70d883cf9b5549813b7dc5d1e6bb80e0af6c2ba5ff39b0d11e19232  lib/math.cyr
 6dd97a24660dddfea031c2910d2b4db65403506430e2d7866894c3136c798ad3  lib/mmap.cyr
-4ec9fde3894ae6bb02fd8e0237fc634c53c787a90b906f12512f9237cf1dc1c0  lib/naad.cyr
+7f5485b8a642be8fb6bb804d9b6b95a5106806fd128cf797bdb13cb319a8e74b  lib/naad.cyr
 20f45c94b1f52dc69f2ebd2b6be976d94c80d6a4b220b13e770ac041aadd2409  lib/net.cyr
 b35b54354bbf22644330ee91493b8e23d833688cf36148ae053cc2444b8fb4b9  lib/patra.cyr
 2c9693a90c338fbe388d053eb6e4d3f66e76a3b20a0ce07feb3573e0810e03d3  lib/poison.cyr
@@ -113,6 +113,6 @@ f73cdee0e0b64fd750163c7d9bf9e74f65e8458b6b928726b3c5f173bc966a2d  lib/unicode/ca
 3f655d7a6c2c7d463aba56045cbd47da1bc90d0d1b262046efe19d28557bc0eb  lib/unicode/normalize.cyr
 81d9a237c94f9439969debe9658795f65cd4626eba07eda0a2d2995507446e97  lib/unicode/properties.cyr
 ead418b5549d29fcffd4101d487b3b9de20f7c8172c0455e474256c05d027912  lib/unicode/utf8.cyr
-d6bbb97b4abf5d065a8d54969dcc5ee80ddf5bb735b1a50c1adf6fdc33d910b5  lib/varna.cyr
+f8da8c77b02668f4cd33836765f49797dab40dbade653d5c4de31feac880e21f  lib/varna.cyr
 6b6598a53ede7e8c4a3b3b4b5f027d430d284f40dd36db0e58faf9ce102adc12  lib/vec.cyr
 cyrius	6.7.24

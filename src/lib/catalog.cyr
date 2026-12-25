@@ -354,9 +354,7 @@ fn catalog_parse_google_a(k, a, body, len, out, next) {
 
 # ── OpenAI-compatible ──
 
-# Families an OpenAI-compatible /v1/models lists beside its chat models: embeddings, speech in and out, images,
-# moderation, the realtime/audio endpoints and the retired completion engines. None of them answers
-# /v1/chat/completions, so a picker that offered them offered a 400. A substring match, documented in hoosh.cyml.
+# 1 when `needle` is anywhere in `s`, as it is spelt.
 fn _cat_has(s, needle) {
     var sl = strlen(s);
     var nl = strlen(needle);
@@ -368,19 +366,42 @@ fn _cat_has(s, needle) {
     return 0;
 }
 
+# 1 when `word`, in small letters, is anywhere in a model's id, whose letters A-Z are read as a-z.
+fn _cat_id_has(id, word) {
+    var sl = strlen(id);
+    var nl = strlen(word);
+    var i = 0;
+    while (i + nl <= sl) {
+        var j = 0;
+        while (j < nl) {
+            var c = load8(id + i + j);
+            if (c >= 65 && c <= 90) { c = c + 32; }
+            if (c != load8(word + j)) { break; }
+            j = j + 1;
+        }
+        if (j == nl) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Families an OpenAI-compatible /v1/models lists beside its chat models: embeddings, speech in and out, images,
+# moderation, the realtime/audio endpoints and the retired completion engines. None of them answers
+# /v1/chat/completions, so a picker that offered them offered a 400. A substring match, documented in hoosh.cyml, and
+# without regard to case since 3.0.2: many ids have capitals (`Qwen/Qwen3-Embedding-0.6B`), and those were missed.
 fn catalog_openai_nonchat(id) {
-    if (_cat_has(id, "embed") == 1) { return 1; }
-    if (_cat_has(id, "whisper") == 1) { return 1; }
-    if (_cat_has(id, "tts") == 1) { return 1; }
-    if (_cat_has(id, "transcribe") == 1) { return 1; }
-    if (_cat_has(id, "dall-e") == 1) { return 1; }
-    if (_cat_has(id, "image") == 1) { return 1; }
-    if (_cat_has(id, "moderation") == 1) { return 1; }
-    if (_cat_has(id, "realtime") == 1) { return 1; }
-    if (_cat_has(id, "audio") == 1) { return 1; }
-    if (_cat_has(id, "davinci") == 1) { return 1; }
-    if (_cat_has(id, "babbage") == 1) { return 1; }
-    if (_cat_has(id, "sora") == 1) { return 1; }
+    if (_cat_id_has(id, "embed") == 1) { return 1; }
+    if (_cat_id_has(id, "whisper") == 1) { return 1; }
+    if (_cat_id_has(id, "tts") == 1) { return 1; }
+    if (_cat_id_has(id, "transcribe") == 1) { return 1; }
+    if (_cat_id_has(id, "dall-e") == 1) { return 1; }
+    if (_cat_id_has(id, "image") == 1) { return 1; }
+    if (_cat_id_has(id, "moderation") == 1) { return 1; }
+    if (_cat_id_has(id, "realtime") == 1) { return 1; }
+    if (_cat_id_has(id, "audio") == 1) { return 1; }
+    if (_cat_id_has(id, "davinci") == 1) { return 1; }
+    if (_cat_id_has(id, "babbage") == 1) { return 1; }
+    if (_cat_id_has(id, "sora") == 1) { return 1; }
     return 0;
 }
 
@@ -388,7 +409,7 @@ fn catalog_openai_nonchat(id) {
 # none of them. So the words never call a model chat, and a list that is not filtered (Ollama's tags, a route's
 # literal pattern) gets the verdict as a field instead.
 fn catalog_id_kind(id) {
-    if (_cat_has(id, "embed") == 1) { return CAT_KIND_EMBEDDING; }
+    if (_cat_id_has(id, "embed") == 1) { return CAT_KIND_EMBEDDING; }
     if (catalog_openai_nonchat(id) == 1) { return CAT_KIND_OTHER; }
     return 0 - 1;
 }

@@ -232,7 +232,7 @@ fn _chat_rehead_at(env, n) {
 fn _mem_keep_a(a, p, n) {
     var c = alloc_via(a, n + 1);
     if (c == 0) { return 0; }
-    if (n > 0) { mem_copy_words(c, p, n); }
+    if (n > 0) { memcpy(c, p, n); }
     store8(c + n, 0);
     return c;
 }
@@ -588,14 +588,22 @@ fn _says_too_long(msg) {
 }
 
 # The word that a provider's own code in p[0..len) stands for, or 0. OpenAI answers 429 for two things, and only one of
-# them passes: a rate, or money that is used up. Its code tells, and Google's reason that a 400 is about the key.
+# them passes: a rate, or money that is used up. Its code tells. 3.0.2: so does its code for a wrong key, where the
+# status is not a 401: a 200 whose body is the error is a 502 here. None of these passes with time (refusal_may_pass).
 # p[0..len) is a body or an event with an `error`, or that error alone.
-fn refusal_own(p, len) {
+fn refusal_coded(p, len) {
     var code = _error_code(p, len);
     if (streq(code, "insufficient_quota") == 1) { return "insufficient_quota"; }
     if (streq(code, "context_length_exceeded") == 1) { return "context_length_exceeded"; }
-    if (_cmp_substr(p, len, "\"API_KEY_INVALID\"", 17) >= 0) { return "upstream_auth_failed"; }
+    if (streq(code, "invalid_api_key") == 1) { return "upstream_auth_failed"; }
     return 0;
+}
+
+# The same, or by Google's reason that a 400 is about the key.
+fn refusal_own(p, len) {
+    var word = refusal_coded(p, len);
+    if (word == 0 && _cmp_substr(p, len, "\"API_KEY_INVALID\"", 17) >= 0) { return "upstream_auth_failed"; }
+    return word;
 }
 
 # The error's `code` when it is a text, or the one beside it (xAI's `error` is a text); else "".
@@ -609,9 +617,10 @@ fn _error_code(p, len) {
     return _pe_own_text(req_arena(), p, len, top, "code", 4);
 }
 
-fn provider_err_own(p, len) {
+# What the refusal that was just captured is about: `word`, or 0 for none (refusal_own).
+fn provider_err_own(word) {
     var e = _pe();
-    if (e != 0) { store64(e + PE_OWN, refusal_own(p, len)); }
+    if (e != 0) { store64(e + PE_OWN, word); }
     return 0;
 }
 
@@ -622,6 +631,16 @@ fn provider_err_code() {
     var st = load64(e + PE_STATUS);
     if (st == 0) { return "upstream_unreachable"; }
     return upstream_code(st, provider_last_error_msg(), load64(e + PE_OWN));
+}
+
+# 1 when the refusal of status `st` that was just captured may pass, so that asking again can help (3.0.2, for a whole
+# reply and for a stream). The status says so (status_retryable), unless the provider's own code says more
+# (refusal_own): that the money is used up, which OpenAI answers with the 429 of a rate, or that a chat is too long or
+# the key is wrong, in a 200 whose body is an error, or a 5xx. Through 3.0.1 each was asked for with every backoff.
+fn refusal_may_pass(st) {
+    if (status_retryable(st) == 0) { return 0; }
+    var e = _pe();
+    return e == 0 || load64(e + PE_OWN) == 0;
 }
 
 # The word for an error that came as an event of a stream, p[0..len), and says `msg`: the one that the same error has as

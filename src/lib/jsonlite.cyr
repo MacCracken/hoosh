@@ -363,7 +363,7 @@ fn _json_ws(p, len, i) {
 # 2.15.4: the first bytes one at a time, since most strings are short, and then eight at once while none of them is a
 # quote or a backslash. A byte equal to the one looked for is zero in w ^ (that byte in each place), and the usual test
 # for a zero byte flags it. A flag above a true one may be false, so only the lowest is read. A chat is nearly all text,
-# and every pass over it took 1.2 ns a byte. x86_64 and aarch64 take the unaligned load (mem_copy_words).
+# and every pass over it took 1.2 ns a byte. x86_64 and aarch64 take the unaligned load.
 fn _json_quote_at(p, len, i) {
     i = i + 1;
     var near = i + 12;

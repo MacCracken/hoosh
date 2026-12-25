@@ -631,12 +631,12 @@ fn dlp_unsealed(t, len, out_len) {
             v = v + 1;
             n = _dlp_sealed_len(t, v, len);
         }
-        mem_copy_words(buf + o, t + from, v - from);
+        memcpy(buf + o, t + from, v - from);
         o = o + v - from;
         from = v + n;
         at = _cmp_substr(t + from, len - from, key, kn);
     }
-    mem_copy_words(buf + o, t + from, len - from);
+    memcpy(buf + o, t + from, len - from);
     o = o + len - from;
     store8(buf + o, 0);
     store64(out_len, o);

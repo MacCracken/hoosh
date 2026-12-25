@@ -43,9 +43,10 @@ include "lib/shabda.cyr"
 # see cyrius.cyml). Powers /v1/tools/list + /v1/tools/call via src/lib/mcp.cyr.
 include "src/vendor/bote-core.cyr"
 
-# majra pub/sub (majra 2.13.0) — provider event bus, self-contained distlib
+# majra pub/sub (majra 2.13.1) — provider event bus, self-contained distlib
 # bundle committed under src/vendor/ (same rationale as bote-core). Powers the
-# event bus in src/lib/events.cyr.
+# event bus in src/lib/events.cyr, and its rate limiter holds szál's network
+# tools below.
 include "src/vendor/majra.cyr"
 
 # szál's MCP tools (2.12.1; szál 2.3.3 since 2.12.3) — its `[lib.mcp]` bundle, committed under src/vendor/ (same
@@ -897,7 +898,7 @@ fn cmd_infer_remote(url, model, prompt, stream) {
                 failed = 1;
                 break;
             }
-            mem_copy_words(longer, buf, acc);
+            memcpy(longer, buf, acc);
             buf = longer;
             cap = cap * 2;
         }

@@ -4,9 +4,9 @@
 # (src/vendor/majra.cyr) exports its own ratelimit_new/ratelimit_check with
 # DIFFERENT arities, and hoosh included later, so hoosh silently won every build
 # with a "duplicate fn (last definition wins)" warning. It happened to be
-# harmless — majra never calls its own — but a shadow that resolves by include
-# order is a trap, and the warning masked any real one. Prefixed to collide with
-# nothing.
+# harmless — nothing called majra's then, where szál's network tools do since
+# 2.12.1 — but a shadow that resolves by include order is a trap, and the
+# warning masked any real one. Prefixed to collide with nothing.
 # Uses a simple token bucket: tokens refill at rpm/60 per second.
 #
 # Limiter layout (32 bytes per entry):

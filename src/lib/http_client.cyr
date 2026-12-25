@@ -74,7 +74,7 @@ fn stream_scratch() {
 fn stream_line_grow(a, line, cap) {
     var b = alloc_via(a, (cap + 1) * 2);
     if (b == 0) { return 0; }
-    mem_copy_words(b, line, cap);
+    memcpy(b, line, cap);
     return b;
 }
 

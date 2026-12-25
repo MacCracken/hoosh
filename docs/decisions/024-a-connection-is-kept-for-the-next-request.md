@@ -79,7 +79,8 @@ Round trips to a provider 40 ms away, with `scripts/distance.py`, against 2.15.4
 - The thread that closes them is the health prober's. It runs with `health_check_interval_secs = 0` too, and then does only this.
 - hoosh calls one of sandhi's private functions, `_sandhi_pool_has_idle`. A new sandhi may rename it, and the build then says so.
 - What this leaves with sandhi: a pool for its stream verbs, `TCP_NODELAY` or a single write for a request, and a word on whether a failed
-  request was on a kept connection. With the last, the rule in point 4 needs no clock.
+  request was on a kept connection. With the last, the rule in point 4 needs no clock. sandhi 1.14.12 has all
+  three (2026-12-23). hoosh takes sandhi from cyrius' stdlib, which has that one since 6.8.2, and hoosh is on 6.7.24.
 
 ## Alternatives
 

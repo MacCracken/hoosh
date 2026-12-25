@@ -140,7 +140,7 @@ fn compact_messages_a(a, msg_ptr, msg_len, max_tokens, cpt_x10) {
             room = _cmp_more(count, i, msg_len);
             var more = alloc_via(a, room * CMP_SIZE);
             if (more == 0) { return _cmp_span(a, msg_ptr, msg_len); }
-            mem_copy_words(more, table, count * CMP_SIZE);
+            memcpy(more, table, count * CMP_SIZE);
             table = more;
         }
         var m = table + count * CMP_SIZE;

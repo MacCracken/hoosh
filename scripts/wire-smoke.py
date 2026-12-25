@@ -7,9 +7,16 @@ on the raw bytes, which also refuses a body that is not UTF-8.
 
   errors    every shape of provider refusal, through chat, a stream, /v1/embeddings and /v1/batch, parses, and says
             what the provider said. docs/development/issues/archived/2026-11-06-agnosai-error-bodies-with-a-quote-are-not-json.md
-  retry     a permanent refusal is asked once, on a stream too, and a 5xx is still retried.
+  retry     a permanent refusal is asked once, on a stream too, and a 5xx is still retried. So is OpenAI's 429 for a rate,
+            and not the one for a quota that is used up (3.0.2), over plain HTTP and TLS. Nor is a 200 whose body is an
+            error with the code `insufficient_quota`, in the error or beside it, or with `context_length_exceeded` or
+            `invalid_api_key` in it. Nor is a stream's 400 with `context_length_exceeded`, where one with no word for its
+            reason is asked for without the counts.
+            docs/development/issues/archived/2026-12-24-agnosai-a-used-up-quota-is-asked-for-four-times.md
   catalog   GET /v1/models/catalog says tier, tools and kind, and omits what nobody said.
             docs/development/issues/archived/2026-11-06-agnosai-catalog-cannot-say-tier-tools-or-chat.md
+            An id's capitals change nothing (3.0.2).
+            docs/development/issues/archived/2026-12-24-agnosai-the-kind-of-a-model-depends-on-its-ids-capitals.md
   held      the catalog answers from a held body, and a change to the router, the snapshot or [[models]] replaces it.
             docs/development/issues/archived/2026-11-06-agnosai-every-catalog-get-keeps-what-it-built.md
   race      reads across all the listings while reloads and refreshes replace what they read.
@@ -283,7 +290,8 @@ class OllamaStub(http.server.BaseHTTPRequestHandler):
 
 class OpenAIStub(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
-    ids = ["gpt-6-astra", "gpt-6-luna", "gpt-4o", "text-embedding-3-small", "whisper-1", "tts-1", "gpt-99-new"]
+    ids = ["gpt-6-astra", "gpt-6-luna", "gpt-4o", "text-embedding-3-small", "whisper-1", "tts-1", "gpt-99-new",
+           "Qwen/Qwen3-Embedding-0.6B", "openai/Whisper-Large-v3", "BAAI/bge-m3"]
 
     def log_message(self, *args):
         pass
@@ -509,6 +517,38 @@ def run_retry(binary):
     finally:
         gw.stop()
         stub.shutdown()
+    # 3.0.2: OpenAI's two 429s. sandhi does not hand hoosh the body of a stream's refusal over TLS, so that one is asked
+    # for once more, whole, which tells.
+    with tempfile.TemporaryDirectory() as folder:
+        pem = self_signed(folder)
+        for how, tls in (("http", None), ("https", pem)):
+            stub = serve(NoStub, tls)
+            gw = Gateway(binary, shape_route("openai", stub.server_address[1], tls) + "[[retry]]\nmax_retries = 2\nbase_delay_ms = 100\nmax_delay_ms = 100\n")
+            try:
+                for word, code, stream, times in (("spent", "insufficient_quota", False, 1), ("spent", "insufficient_quota", True, 2 if tls else 1),
+                                                  ("soon", "rate_limit_exceeded", False, 3), ("soon", "rate_limit_exceeded", True, 4 if tls else 3),
+                                                  ("words", "context_length_exceeded", False, 1), ("words", "context_length_exceeded", True, 2 if tls else 1),
+                                                  ("bad", "invalid_request", False, 1), ("bad", "invalid_request", True, 2)):
+                    NoStub.asked.clear()
+                    st, raw = gw.req("/v1/chat/completions", chat(f"say {word}", stream=stream))
+                    told = [d["error"].get("reason", d["error"]["code"]) for d in map(strict, sse_events(raw) if stream else [raw]) if d and "error" in d]
+                    check(st == (200 if stream else SAYS_NO[word][3]) and told == [code] and NoStub.asked == [word] * times,
+                          f"{how}, {'stream' if stream else 'buffered'}: a {SAYS_NO[word][0]} that is {code} is asked for {times} times ({st}, {told}, {NoStub.asked})")
+            finally:
+                gw.stop()
+                stub.shutdown()
+            stub = serve(RawStub, tls)
+            gw = Gateway(binary, shape_route("openai", stub.server_address[1], tls) + "[[retry]]\nmax_retries = 2\nbase_delay_ms = 100\nmax_delay_ms = 100\n")
+            try:
+                for word, times in (("raw spent", 1), ("raw words", 1), ("raw key", 1), ("raw beside", 1), ("raw oh", 3)):
+                    RawStub.asked.clear()
+                    st, raw = gw.req("/v1/chat/completions", chat(word))
+                    got = (st, (strict(raw) or {}).get("error", {}).get("code"))
+                    check(got == RAW_ERRORS[word][1] and RawStub.asked == [word] * times,
+                          f"{how}: a 200 that is an error, {got[1]}, is asked for {times} times ({st}, {RawStub.asked})")
+            finally:
+                gw.stop()
+                stub.shutdown()
 
 
 def catalog(gw):
@@ -532,7 +572,7 @@ def run_catalog(binary):
 type = "openai"
 base_url = "http://127.0.0.1:{oa.server_address[1]}"
 priority = 1
-models = ["gpt-*", "text-embedding-*", "whisper-*", "tts-*"]
+models = ["gpt-*", "text-embedding-*", "whisper-*", "tts-*", "Qwen/*", "openai/*", "BAAI/*"]
 
 [[providers]]
 type = "ollama"
@@ -548,6 +588,10 @@ tier = "premium"
 [[models]]
 id = "mystery:1b"
 kind = "other"
+
+[[models]]
+id = "Acme/Embedder-2"
+tier = "economy"
 ''')
     try:
         c = {}
@@ -563,6 +607,11 @@ kind = "other"
               "a live entry gets the table's tier, kind, tools, vision and context window")
         check(all(i not in c for i in ("text-embedding-3-small", "whisper-1", "tts-1")),
               "the OpenAI-compatible list stays filtered")
+        check(all(i not in c for i in ("Qwen/Qwen3-Embedding-0.6B", "openai/Whisper-Large-v3")),
+              "... and an id with capitals is no exception")
+        check(c.get("Acme/Embedder-2", {}).get("kind") == "embedding", "... nor one with a [[models]] block that does not say")
+        e = c.get("BAAI/bge-m3", {})
+        check(e.get("source") == "live" and "kind" not in e, "... nor is one with capitals that no word tells")
         e = c.get("gpt-6-luna", {})
         check(caps(e).get("tools") is False and e.get("tier") == "premium", "[[models]] wins over the table")
         e = c.get("gpt-99-new", {})
@@ -586,7 +635,7 @@ kind = "other"
 type = "openai"
 base_url = "http://127.0.0.1:{cport}"
 priority = 1
-models = ["gpt-6-astra", "nomic-embed-text", "whisper-1", "llama3", "text-embedding-ada-002", "gpt-4o-transcribe"]
+models = ["gpt-6-astra", "nomic-embed-text", "whisper-1", "llama3", "text-embedding-ada-002", "gpt-4o-transcribe", "Qwen/Qwen3-Embedding-0.6B", "openai/Whisper-Large-v3"]
 ''')
     try:
         time.sleep(0.3)
@@ -597,6 +646,8 @@ models = ["gpt-6-astra", "nomic-embed-text", "whisper-1", "llama3", "text-embedd
         check(c.get("nomic-embed-text", {}).get("kind") == "embedding", "table path: the embedder's row says so")
         check(c.get("text-embedding-ada-002", {}).get("kind") == "embedding", "table path: the words with no row")
         check(c.get("whisper-1", {}).get("kind") == "other", "table path: a speech model is neither")
+        check((c.get("Qwen/Qwen3-Embedding-0.6B", {}).get("kind"), c.get("openai/Whisper-Large-v3", {}).get("kind")) == ("embedding", "other"),
+              "table path: ids with capitals too")
         check(c.get("llama3", {}).get("kind") == "chat", "table path: a local tag")
         e = c.get("gpt-4o-transcribe", {})
         check(e.get("kind") == "other" and "tier" not in e and "capabilities" not in e,
@@ -3209,6 +3260,7 @@ SAYS_NO = {
 class NoStub(http.server.BaseHTTPRequestHandler):
     """A provider that refuses as SAYS_NO has it, whatever it is asked for."""
     protocol_version = "HTTP/1.1"
+    asked = []
 
     def log_message(self, *args):
         pass
@@ -3216,6 +3268,8 @@ class NoStub(http.server.BaseHTTPRequestHandler):
     def answer(self):
         text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8", "replace")
         word = next((w for w in SAYS_NO if f"say {w}" in text), None)
+        if word:
+            NoStub.asked.append(word)
         code, doc, after = SAYS_NO[word][:3] if word else (200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}, None)
         body = json.dumps(doc).encode()
         self.send_response(code)
@@ -3228,25 +3282,34 @@ class NoStub(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = answer
 
 
-RAW_ERRORS = {                                 # what a 200 has instead of an answer, and what a client is told of it
+# What a 200 has instead of an answer, and what a client is told of it: the error, or a body whose error's code stands
+# beside it.
+RAW_ERRORS = {
     "raw 429": ({"message": "Provider returned error", "code": 429}, (429, "rate_limit_exceeded")),
     "raw 402": ({"message": "no", "code": 402}, (502, "insufficient_quota")),
     "raw spent": ({"message": "no", "code": "insufficient_quota"}, (502, "insufficient_quota")),
+    "raw words": ({"message": "no", "code": "context_length_exceeded"}, (502, "context_length_exceeded")),
+    "raw key": ({"message": "no", "code": "invalid_api_key"}, (502, "upstream_auth_failed")),
     "raw long": ({"message": "maximum context length is 8 tokens", "code": 400}, (400, "context_length_exceeded")),
+    "raw beside": ({"error": "no", "code": "insufficient_quota"}, (502, "insufficient_quota")),
     "raw oh": ({"message": "oh"}, (502, "upstream_error")),
 }
 
 
 class RawStub(http.server.BaseHTTPRequestHandler):
     """A provider that sends the bytes of the word it is asked, and closes."""
+    asked = []
+
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         word = re.search(r"raw \w+", text)[0]
+        RawStub.asked.append(word)
         if word in RAW_ERRORS:
-            body, kind = json.dumps({"error": RAW_ERRORS[word][0]}).encode(), "application/json"
+            doc = RAW_ERRORS[word][0]
+            body, kind = json.dumps(doc if "error" in doc else {"error": doc}).encode(), "application/json"
             if '"stream":true' in text.replace(" ", ""):
                 body, kind = b"data: " + body + b"\n\n", "text/event-stream"
             out = f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body

@@ -14,7 +14,7 @@
 #
 # Exit codes are cmdit's (the AGNOS userland convention): 0, 1 for a command that ran and failed, 2 for a usage error.
 #
-# Requires: lib/cmdit.cyr (cmdit 1.5.1, [deps.cmdit]), lib/string (strlen, memset), lib/alloc, lib/syscalls
+# Requires: lib/cmdit.cyr (cmdit 1.5.3, [deps.cmdit]), lib/string (strlen, memset), lib/alloc, lib/syscalls
 # (sys_write).
 
 # The verbs, in the order they are registered (cmdit_verb's ids are registration order).

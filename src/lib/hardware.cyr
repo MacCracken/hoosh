@@ -4,9 +4,10 @@
 #   - Device summary for /v1/hardware endpoint
 #   - Quantization suggestions for model placement
 #   - Sharding plans for multi-GPU inference
-# Requires: ai-hwaccel 2.5.6 bundle (registry, profile, quantization, plan,
+# Requires: ai-hwaccel 2.6.0 bundle (registry, profile, quantization, plan,
 #   cost, training, model, json_out — vendored as lib/ai-hwaccel.cyr). The
-#   simulator reads profile_shared_mem, which needs 2.3.28 or later.
+#   simulator reads profile_shared_mem, which needs 2.3.28 or later, and a plan
+#   and a price list are made in the request arena, which needs 2.5.7.
 
 # Global registry — initialized at startup, optionally refreshed in place
 var _hw_registry = 0;
@@ -421,10 +422,19 @@ fn hw_suggest_quant(model_params) {
     return reg_suggest_quant(_hw_registry, model_params);
 }
 
-# Plan sharding for a model with N params at given quant
+# Plan sharding for a model with N params at given quant. 3.0.2: in the request arena (ADR 013); each plan stayed on the
+# heap. 0 without hardware, and when the arena has no room.
 fn hw_plan(model_params, quant) {
     if (_hw_registry == 0) { return 0; }
-    return reg_plan_sharding(_hw_registry, model_params, quant);
+    return reg_plan_sharding_a(req_arena(), _hw_registry, model_params, quant);
+}
+
+# POST /v1/hardware/cost's answer, a descriptor (http_server.cyr). 3.0.2: in the request arena, where the list stayed on
+# the heap, and a 503 when that has no room for it.
+fn hw_cost_resp(model, quant) {
+    var out = cost_to_json_a(req_arena(), model, quant);
+    if (out == 0) { return _resp_err("503", "Service Unavailable", "request memory unavailable", 0); }
+    return _resp_new_a(req_arena(), "200", "OK", str_data(out), str_len(out));
 }
 
 # GPU count (family = GPU)
@@ -519,8 +529,10 @@ fn hw_summary_json(sb) {
 
 # Up to five cloud instances that would hold a model, cheapest first
 # (ai-hwaccel recommend_instances), in rust-old's CloudInstanceInfo shape.
+# 3.0.2: the list is in the request arena. None when that has no room for it.
 fn _hw_cloud_alternatives(sb, model_params, quant) {
-    var recs = recommend_instances(model_params, quant, 0 - 1);
+    var recs = recommend_instances_a(req_arena(), model_params, quant, 0 - 1);
+    if (recs == 0) { return 0; }
     var n = vec_len(recs);
     if (n > 5) { n = 5; }
     var i = 0;
@@ -550,8 +562,8 @@ fn _hw_cloud_alternatives(sb, model_params, quant) {
 
 # Largest model_params the planners accept (2.6.13): 10^14, 100 trillion. The
 # estimates multiply what they are given by bits per weight (up to 32), and
-# saturate at i64 max instead of wrapping (rechecked in 2.9.9 against ai-hwaccel
-# 2.5.6; the tests pin each number). The cap keeps every answer a real byte count
+# saturate at i64 max instead of wrapping (ai-hwaccel 2.6.0 has 2.5.6's
+# functions for it; the tests pin each number). The cap keeps every answer a real byte count
 # rather than a saturated one.
 var HW_MAX_MODEL_PARAMS = 100000000000000;
 

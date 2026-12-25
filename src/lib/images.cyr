@@ -176,7 +176,7 @@ fn images_set_aside(a, body, len, out) {
     var k = 0;
     while (k <= n) {
         _images_between(body, len, tab, k, &s);
-        mem_copy_words(small + o, load64(&s), load64(&s + 8));
+        memcpy(small + o, load64(&s), load64(&s + 8));
         o = o + load64(&s + 8);
         if (k < n) {
             _images_mark(small + o, letter);
@@ -214,7 +214,7 @@ fn images_put_back(a, body, imgs) {
     while (i < len) {
         var at = _cmp_substr(body + i, len - i, &mark, IMG_MARK_LEN);
         if (at < 0) { at = len - i; }
-        mem_copy_words(out + o, body + i, at);
+        memcpy(out + o, body + i, at);
         o = o + at;
         i = i + at;
         if (i >= len) { break; }
@@ -228,7 +228,7 @@ fn images_put_back(a, body, imgs) {
             var dl = load64(imgs + IMGS_ENT + k * 16 + 8);
             # each marker is in a body once; were one there twice, the second would not have its room
             if (o + dl + (len - i) < cap) {
-                mem_copy_words(out + o, load64(imgs + IMGS_ENT + k * 16), dl);
+                memcpy(out + o, load64(imgs + IMGS_ENT + k * 16), dl);
                 o = o + dl;
             }
         }

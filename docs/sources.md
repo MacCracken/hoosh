@@ -156,8 +156,8 @@ Not asked:
   <https://openrouter.ai/docs/use-cases/usage-accounting>
 - **Mistral** has had the counts in its streams since 2024, <https://docs.mistral.ai/resources/release-notes/2024-01-16-token-usage-in-streaming-requests>,
   and refused the field with a 422 (`extra_forbidden`), <https://github.com/griptape-ai/griptape/issues/1322>. What an older server of the others
-  says of it is not known, so no words are read: a stream refused with a 400 or a 422 is asked for once more without the field
-  (`counts_doubted`).
+  says of it is not known, so no words are read for it: a stream refused with a 400 or a 422 is asked for once more without the field
+  (`counts_doubted`), unless its message or its code says that it is about something else (`provider_err_code`).
 
 ## Thinking on Ollama — `src/lib/provider.cyr`, `src/lib/catalog.cyr`
 

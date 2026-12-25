@@ -357,6 +357,14 @@ fn _t_vram(total, used, reserve) {
     return v;
 }
 
+# An allocator with little room left (3.0.2): it has a descriptor's 40 bytes and no more.
+fn _t302_small(state, size) {
+    if (size > 40) { return 0; }
+    return alloc(size);
+}
+
+fn _t302_unfreed(state, ptr) { return 0; }
+
 # The JSON a hardware.cyr writer puts into a fresh builder, as a cstr. `which`: 0 hw_summary_json,
 # 1 hw_telemetry_json.
 fn _t_hw_json(which) {
@@ -1470,6 +1478,32 @@ fn _t2102_catalog_kind() {
     assert_eq(catalog_id_kind("dall-e-3"), CAT_KIND_OTHER, "words: images are neither");
     assert_eq(catalog_id_kind("bge-m3"), 0 - 1, "words: no match says nothing");
     assert_eq(catalog_id_kind("gpt-6-astra"), 0 - 1, "words: and never says chat");
+    # 3.0.2: many ids have capitals, and a word was looked for as it is spelt here.
+    assert_eq(catalog_id_kind("Qwen/Qwen3-Embedding-0.6B"), CAT_KIND_EMBEDDING, "words: an embedder with capitals");
+    assert_eq(catalog_id_kind("NV-EMBED-V2"), CAT_KIND_EMBEDDING, "words: in capitals alone");
+    assert_eq(catalog_id_kind("openai/Whisper-Large-v3"), CAT_KIND_OTHER, "words: speech with capitals");
+    assert_eq(catalog_id_kind("BAAI/bge-m3"), 0 - 1, "words: capitals alone say nothing");
+    assert_eq(catalog_id_kind("EMBE"), 0 - 1, "words: nor does the start of one");
+    assert_eq(catalog_id_kind(""), 0 - 1, "words: nor an empty id");
+    # Every one of them, at the end of an id, as A-Z and as a-z.
+    var ws = "x-EMBED x-WHISPER x-TTS x-TRANSCRIBE x-DALL-E x-IMAGE x-MODERATION x-REALTIME x-AUDIO x-DAVINCI x-BABBAGE x-SORA ";
+    var wn = 0;
+    var wat = 0;
+    var wi = 0;
+    while (wi < strlen(ws)) {
+        if (load8(ws + wi) == 32) {
+            var up = _t_copy(ws + wat);
+            store8(up + wi - wat, 0);
+            wn = wn + catalog_openai_nonchat(up) + catalog_openai_nonchat(_to_lower(up));
+            wat = wi + 1;
+        }
+        wi = wi + 1;
+    }
+    assert_eq(wn, 24, "words: each of the twelve, in capitals and not");
+    # A letter is all that has two cases: `@` is not a backquote, nor `[` a brace.
+    assert_eq(_cat_id_has("a[b", "a{b") + _cat_id_has("a@b", "a`b"), 0, "words: only A-Z are read as a-z");
+    assert_eq(_cat_id_has("AZ", "az"), 1, "words: from the first letter to the last");
+    assert_eq(_cat_id_has("Embex-2", "embed"), 0, "words: a whole word, not its beginning");
     assert_eq(cat_e_kind(catalog_entry_new("x", CATSRC_LIVE)), 0 - 1, "entry: kind starts unknown");
     assert_eq(cat_e_tools(catalog_entry_new("x", CATSRC_LIVE)), 0 - 1, "entry: so do tools");
 
@@ -1525,6 +1559,13 @@ fn _t2102_catalog_kind() {
     var sb6 = _t_copy("{\"capabilities\":[]}");
     assert_eq(catalog_parse_ollama_show(a, sb6, strlen(sb6), e5), 0, "show: an empty list says nothing");
     assert_eq(catalog_parse_ollama_show(a, _t_copy("not json"), 8, e5), 0, "show: nor does a body that is not JSON");
+    # 3.0.2: a list with capitals is filtered like one without.
+    var fs = vec_new();
+    var fb = _t_copy("{\"data\":[{\"id\":\"Qwen/Qwen3-Embedding-0.6B\"},{\"id\":\"openai/Whisper-Large-v3\"},{\"id\":\"BAAI/bge-m3\"},{\"id\":\"Qwen/Qwen3-8B\"}]}");
+    assert_eq(catalog_parse_openai(a, fb, strlen(fb), fs, 1), 4, "openai: four ids listed");
+    assert_eq(vec_len(fs), 2, "openai: an embedder and a speech model with capitals stay off the list");
+    assert_streq(cat_e_id(vec_get(fs, 0)), "BAAI/bge-m3", "openai: ... and one that no word tells does not");
+    assert_streq(cat_e_id(vec_get(fs, 1)), "Qwen/Qwen3-8B", "openai: ... nor a chat model");
     reset_via(a);
     return 0;
 }
@@ -3101,7 +3142,8 @@ fn _t2103_event_ring() {
     str_builder_add_cstr(sb, "0123456789012345678901234567890123456789");
     assert_streq(sb_cstr(sb), "01234567890123456789012345678901234567890123456789012345678901234567890123456789",
       "sb_on: past its room it grows, and keeps every byte");
-    # The slot copy goes a word at a time: every length and source offset, and not a byte past n.
+    # The slot copy is the stdlib's, which goes a word at a time since cyrius 6.7.19 (hoosh had its own through 3.0.1):
+    # every length and source offset, and not a byte past n.
     var src = alloc(64);
     var dst = alloc(64);
     var q = 0;
@@ -3112,7 +3154,7 @@ fn _t2103_event_ring() {
         var len = 0;
         while (len <= 40) {
             memset(dst, 0, 64);
-            mem_copy_words(dst + 1, src + off, len);
+            memcpy(dst + 1, src + off, len);
             if (load8(dst) != 0 || load8(dst + 1 + len) != 0) { bad = 1; }
             if (len > 0 && memeq(dst + 1, src + off, len) == 0) { bad = 1; }
             len = len + 1;
@@ -7886,6 +7928,106 @@ fn _t2134_http_key() {
     return 0;
 }
 
+# 3.0.2: a 429 for a rate passes, and one for money that is used up does not. Nor does what a provider's own code says is
+# final, when the status is one that passes.
+fn _t302_passes(st, body) {
+    provider_err_reset();
+    _provider_err_capture(route_new(PROV_OPENAI, 1, 0), st, _t_copy(body), strlen(body));
+    return refusal_may_pass(st);
+}
+
+fn _t302_may_pass() {
+    test_group("a refusal that does not pass (3.0.2)");
+    var spent = "{\"error\":{\"message\":\"pay\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
+    assert_eq(_t302_passes(429, spent), 0, "passes: not money that is used up");
+    assert_eq(_t302_passes(502, spent), 0, "passes: nor in a 200 that is an error, which has the status 502 here");
+    assert_eq(_t302_passes(502, "{\"error\":{\"message\":\"m\",\"code\":\"context_length_exceeded\"}}"), 0, "passes: nor a chat that is too long");
+    assert_streq(provider_err_code(), "context_length_exceeded", "passes: ... which it is called");
+    assert_eq(_t302_passes(500, "{\"error\":{\"message\":\"m\",\"code\":\"invalid_api_key\"}}"), 0, "passes: nor a wrong key");
+    assert_streq(provider_err_code(), "upstream_auth_failed", "passes: ... which it is called too");
+    assert_eq(_t302_passes(500, "{\"error\":{\"message\":\"m\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), 0, "passes: nor by Google's word for it");
+    assert_eq(_t302_passes(500, "{\"error\":{\"message\":\"m\",\"code\":\"insufficient_quota\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), 0, "passes: nor by both");
+    assert_streq(provider_err_code(), "insufficient_quota", "passes: ... of which the code goes first");
+    assert_eq(_t302_passes(429, "{\"error\":{\"message\":\"wait\",\"code\":\"rate_limit_exceeded\"}}"), 1, "passes: a rate");
+    assert_eq(_t302_passes(500, "{\"error\":{\"message\":\"m\",\"code\":\"server_error\"}}"), 1, "passes: a code that says nothing of the kind");
+    assert_eq(_t302_passes(429, "{\"error\":{\"message\":\"no insufficient_quota here\"}}"), 1, "passes: the word in a text is no code");
+    assert_eq(_t302_passes(500, "{\"error\":{\"message\":\"no invalid_api_key here\"}}"), 1, "passes: nor is that of a key");
+    assert_eq(_t302_passes(429, "{}"), 1, "passes: a 429 that says nothing");
+    assert_eq(_t302_passes(429, ""), 1, "passes: or has no body");
+    assert_eq(_t302_passes(503, "{}"), 1, "passes: a server that is down");
+    assert_eq(_t302_passes(400, "{}"), 0, "passes: a 400 does not");
+    assert_eq(_t302_passes(402, "{}"), 0, "passes: nor a 402");
+    provider_err_reset();
+    return 0;
+}
+
+# How often the server at `port` is asked, for a stream or a whole reply, when it answers `status` and `body`; -1 when
+# that is not a failure.
+fn _t302_told(stream, lfd, port, status, body) {
+    var route = route_new(PROV_OPENAI, 1, _t_base_url(port));
+    store64(route + ROUTE_API_KEY, "sk-SECRETKEY0");
+    var cfg = retry_config_new_x(2, 1, 4, 0);
+    var g = genopts_new(0, 64, GEN_UNSET, GEN_UNSET);
+    var m = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var th = _t_ms_start(lfd, _t_cat(_t_cat(status, "\r\n\r\n"), body));
+    var r = 0;
+    if (stream == 1) { r = retry_forward_stream(cfg, route, "m", m, strlen(m), 0, 0, g, _t_sp()) + 1; }
+    else { r = retry_forward(cfg, route, "m", m, strlen(m), 0, 0, g); }
+    _t_ms_stop_wait(th, port);
+    if (r != 0) { return 0 - 1; }
+    return _t_ms_count;
+}
+
+# The same for an error with the code `code`.
+fn _t302_asks(stream, lfd, port, status, code) {
+    return _t302_told(stream, lfd, port, status, _t_cat(_t_cat("{\"error\":{\"message\":\"no\",\"code\":\"", code), "\"}}"));
+}
+
+# Through the forwards, against a server that counts how often it is asked.
+fn _t302_asked_once(lfd, port) {
+    test_group("a refusal that does not pass is asked for once (3.0.2)");
+    var many = "HTTP/1.0 429 Too Many Requests";
+    var down = "HTTP/1.0 500 Internal Server Error";
+    var ok = "HTTP/1.0 200 OK";
+    assert_eq(_t302_asks(0, lfd, port, many, "insufficient_quota"), 1, "once: a quota, a whole reply");
+    assert_streq(provider_err_code(), "insufficient_quota", "once: ... and why is kept");
+    assert_eq(provider_last_error_status(), 429, "once: ... with its status");
+    assert_eq(_t302_asks(1, lfd, port, many, "insufficient_quota"), 1, "once: a quota, a stream");
+    assert_streq(provider_err_code(), "insufficient_quota", "once: ... and why is kept too");
+    assert_eq(_t302_asks(0, lfd, port, ok, "insufficient_quota"), 1, "once: a quota, where a 200 has the error");
+    assert_eq(_t302_asks(0, lfd, port, ok, "context_length_exceeded"), 1, "once: a chat that is too long, in a 200");
+    assert_eq(_t302_asks(0, lfd, port, ok, "invalid_api_key"), 1, "once: a wrong key, in a 200");
+    assert_eq(_t302_asks(0, lfd, port, down, "context_length_exceeded"), 1, "once: a chat that is too long, in a 500");
+    assert_eq(_t302_asks(1, lfd, port, down, "invalid_api_key"), 1, "once: a wrong key, in a stream's 500");
+    assert_eq(_t302_asks(0, lfd, port, many, "rate_limit_exceeded"), 3, "again: a rate, a whole reply");
+    assert_eq(_t302_asks(1, lfd, port, many, "rate_limit_exceeded"), 3, "again: a rate, a stream");
+    assert_eq(_t302_asks(0, lfd, port, ok, "server_error"), 3, "again: what a 200 has that no code calls final");
+    # a 200 whose code stands beside its error, as xAI's does, or whose reason is Google's
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"error\":\"no money\",\"code\":\"insufficient_quota\"}"), 1, "once: a quota, by the code beside a text");
+    assert_streq(provider_err_code(), "insufficient_quota", "once: ... and why is kept");
+    assert_streq(provider_last_error_msg(), "no money", "once: ... with its words");
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"code\":\"context_length_exceeded\",\"error\":{\"message\":\"no\"}}"), 1, "once: a chat that is too long, by the code before an error that has none");
+    assert_streq(provider_err_code(), "context_length_exceeded", "once: ... which it is called");
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"error\":\"no such key: sk-SECRETKEY0\",\"code\":\"invalid_api_key\"}"), 1, "once: a wrong key, by the code beside a text that repeats it");
+    assert_streq(provider_err_code(), "upstream_auth_failed", "once: ... which it is called");
+    assert_streq(provider_last_error_msg(), "no such key: ***", "once: ... and the key is told to nobody");
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"error\":{\"message\":\"no\",\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}"), 1, "once: a wrong key, by Google's reason");
+    assert_streq(provider_err_code(), "upstream_auth_failed", "once: ... which it is called too");
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"error\":\"no\",\"code\":\"server_error\"}"), 3, "again: where the code beside it calls nothing final");
+    assert_eq(_t302_told(0, lfd, port, ok, "{\"error\":{\"message\":\"no\"},\"asked\":\"API_KEY_INVALID\"}"), 3, "again: where Google's reason is no part of the error");
+    # A stream's 400 with no word for its reason may be over the field for its counts, and is asked for once more without
+    # it. Not one whose code says what it is over.
+    var bad = "HTTP/1.0 400 Bad Request";
+    assert_eq(_t302_asks(1, lfd, port, bad, "context_length_exceeded"), 1, "once: a chat that is too long, in a stream's 400");
+    assert_streq(provider_err_code(), "context_length_exceeded", "once: ... which it is called");
+    assert_eq(_t302_asks(1, lfd, port, bad, "invalid_api_key"), 1, "once: a wrong key, in a stream's 400");
+    assert_eq(_t302_asks(1, lfd, port, bad, "insufficient_quota"), 1, "once: a quota, in a stream's 400");
+    assert_eq(_t302_asks(1, lfd, port, bad, "invalid_value"), 2, "again: a stream's 400 whose code says nothing of the kind, without the counts");
+    assert_eq(_t302_asks(0, lfd, port, bad, "invalid_value"), 1, "once: that of a whole reply, which has no such field");
+    provider_err_reset();
+    return 0;
+}
+
 # A refusal over http, on the stream itself: `lfd` listens at `port`.
 fn _t2134_stream_refused(lfd, port) {
     test_group("a refused thinking block on a local stream (2.13.4)");
@@ -12487,6 +12629,7 @@ fn _t300_errors() {
     assert_streq(_t300_refused(401, no, 0), "502 upstream_auth_failed", "refused: a 401 is about hoosh's key, not the client's token");
     assert_streq(_t300_refused(403, no, 0), "502 upstream_auth_failed", "refused: and a 403");
     assert_streq(_t300_refused(402, no, 0), "502 insufficient_quota", "refused: 402");
+    assert_streq(_t300_refused(400, "{\"error\":{\"message\":\"no\",\"code\":\"invalid_api_key\"}}", 0), "502 upstream_auth_failed", "refused: a key that is wrong, by its code (3.0.2)");
     assert_streq(_t300_refused(500, no, 0), "502 upstream_error", "refused: a 5xx stays a 502");
     assert_streq(_t300_refused(503, no, "3"), "502 upstream_error Retry-After: 3", "refused: with what it said of when");
     # The words of six providers for one thing.
@@ -12506,6 +12649,7 @@ fn _t300_errors() {
     _t300_event("{\"error\":{\"message\":\"no\",\"code\":\"rate_limit_exceeded\"}}", "rate_limit_exceeded");
     _t300_event("{\"error\":{\"message\":\"no\",\"code\":402}}", "insufficient_quota");
     _t300_event("{\"error\":{\"message\":\"no\",\"code\":\"insufficient_quota\"}}", "insufficient_quota");
+    _t300_event("{\"error\":{\"message\":\"no\",\"code\":\"invalid_api_key\"}}", "upstream_auth_failed");
     _t300_event("{\"error\":{\"message\":\"maximum context length is 8 tokens\",\"code\":400}}", "context_length_exceeded");
     _t300_event("{\"error\":\"llama runner has stopped\"}", "upstream_error");
     _t300_event("{\"code\":\"context_length_exceeded\",\"message\":\"no\"}", "context_length_exceeded");      # /v1/responses
@@ -15557,6 +15701,7 @@ fn main() {
     assert_eq(status_retryable(500), 1, "retry: 500 retryable");
     assert_eq(status_retryable(502), 1, "retry: 502 retryable");
     assert_eq(status_retryable(503), 1, "retry: 503 retryable");
+    _t302_may_pass();
 
     test_group("groq_base_url");
     # Groq's OpenAI-compatible surface is under /openai — without the prefix
@@ -16015,6 +16160,7 @@ fn main() {
     _t_ms_stop_wait(rfs_th, rf_p);
     assert_eq(_t_ms_count, 3, "retry stream: a 429 is retried too");
     _t2134_stream_refused(rf_lfd, rf_p);
+    _t302_asked_once(rf_lfd, rf_p);
     sys_close(rf_lfd);
     var rfs_dead = route_new(PROV_OLLAMA, 1, _t_base_url(rf_p));
     # 2.10.2: the error state is per thread, and a worker's last refusal must not answer for the next request.
@@ -17164,6 +17310,38 @@ fn main() {
     hr_pl = str_data(str_builder_build(hrsb));
     assert_eq(_t_has(hr_pl, strlen(hr_pl), "\"quantization\":\"FP32\""), 1, "hw: fp32 is kept too");
     assert_eq(_t_json_int(hr_pl, "memory_required_bytes"), 336000000000, "hw: ...and needs twice what FP16 does");
+    # 3.0.2: a plan, a price list and what a cloud has instead are made in the request arena, and nothing is kept.
+    req_arena_begin();
+    hrsb = sb_room_a(req_arena(), 4096);
+    var hr_u0 = alloc_used();
+    hw_placement_json(hrsb, 70000000000, QUANT_FP16);
+    assert_eq(alloc_used() - hr_u0, 0, "hw: a placement keeps nothing on the heap");
+    hr_pl = sb_cstr(hrsb);
+    assert_eq(_t_has(hr_pl, strlen(hr_pl), "\"cloud_alternatives\":[{\"name\":"), 1, "hw: ... and has its cloud alternatives");
+    hr_u0 = alloc_used();
+    var hr_plan = hw_plan(70000000000, QUANT_INT4);
+    assert_eq(alloc_used() - hr_u0, 0, "hw: a plan keeps nothing on the heap");
+    assert_eq(hr_plan != 0, 1, "hw: ... and is one");
+    hr_u0 = alloc_used();
+    var hr_cost = hw_cost_resp("70b", QUANT_INT8);
+    assert_eq(alloc_used() - hr_u0, 0, "hw: a price list keeps nothing on the heap");
+    assert_streq(load64(hr_cost), "200", "hw: ... and is a 200");
+    assert_eq(_t_has(load64(hr_cost + 16), load64(hr_cost + 24), "\"recommendations\":["), 1, "hw: ... with a list");
+    # With no room for them there is an answer without them.
+    var hr_keep = thread_local_get(REQ_ARENA_SLOT);
+    thread_local_set(REQ_ARENA_SLOT, arena_allocator(16));
+    hrsb = str_builder_new();
+    hw_placement_json(hrsb, 70000000000, QUANT_FP16);
+    hr_pl = str_data(str_builder_build(hrsb));
+    assert_eq(_t_has(hr_pl, strlen(hr_pl), "\"sharding\":null,\"cloud_alternatives\":[]}"), 1,
+      "hw: a placement with no room for a plan says null, and names no cloud");
+    thread_local_set(REQ_ARENA_SLOT, allocator_new(&_t302_small, 0, &_t302_unfreed, 0, 0));
+    hr_cost = hw_cost_resp("70b", QUANT_INT8);
+    assert_streq(load64(hr_cost), "503", "hw: a price list with no room is a 503");
+    assert_streq(load64(hr_cost + 16), "{\"error\":{\"message\":\"request memory unavailable\",\"type\":\"server_error\",\"code\":\"unavailable\"}}",
+      "hw: ... that says so");
+    thread_local_set(REQ_ARENA_SLOT, hr_keep);
+    req_arena_begin();
     # An unavailable card is listed as such and is not capacity.
     var hr_dead = profile_cuda(2, 85899345920);
     profile_set_available(hr_dead, 0);

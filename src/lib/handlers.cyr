@@ -1150,7 +1150,7 @@ fn handle_hw_cost(cfd, body_ptr, body_len) {
     if (mn == 0) { return http_bad_request(cfd, "missing 'model' (e.g. \"70b\")"); }
     var quant = _hw_quant_asked(pairs, QUANT_INT8);
     if (quant < 0) { return http_bad_request(cfd, HW_QUANT_NAMES); }
-    return http_json_ok(cfd, cost_to_json(to_cstr_a(req_arena(), mn), quant));
+    return _resp_write(cfd, hw_cost_resp(to_cstr_a(req_arena(), mn), quant));
 }
 
 # GET /metrics

@@ -143,7 +143,7 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 | `cfgparse.cyr` | config.cyr's self-contained helpers (2.9.18 split): strategy names, `$ENV` expansion, TOML string lists (read with bayan's array parser since 2.9.23), a provider's TLS policy and rate limit; whether a file can be taken, asked before any of it is stored (`_config_check`), a value that is never closed (`_config_open_quote`) and whole numbers in every form (`_config_int`) (2.15.5) |
 | `cli.cyr` | The command line through cmdit (2.12.0, [ADR 015](../decisions/015-command-line-through-cmdit.md)): the global and per-verb handles, and `cli_parse_argv`, a pure parse of the whole argv into a record `main()` acts on (help, version and usage errors before setup; exit 2 for a usage error) |
 | `storage.cyr` | Optional patra persistence (audit chain + budgets, one write for a budget since 2.15.5) |
-| `retry.cyr` | Jittered exponential backoff, gated on retryability (permanent 4xx are not retried, nor an answer that took 300 s or was too long, 2.15.5) |
+| `retry.cyr` | Jittered exponential backoff, gated on retryability (permanent 4xx are not retried, nor an answer that took 300 s or was too long, 2.15.5, nor what the provider's own code calls final, such as a quota that is used up, 3.0.2) |
 | `health.cyr` | Background provider probing + per-route circuit breaker; `router_select` routes around unhealthy backends; `/v1/health`'s verdict and body (2.9.21) |
 | `callers.cyr` | What may be asked, and by whom (3.0.0, [ADR 025](../decisions/025-who-may-call-the-gateway.md)): the verbs of each path (`path_verbs`), 405 and `Allow`, `HEAD`; a web page's `Origin` against `[server] cors_origins`, and `Host` while hoosh listens on loopback without tokens; a preflight's answer |
 | `auth.cyr` | Bearer-token auth (constant-time); a reload's list of tokens is made whole before it is in force (`auth_tokens_new`, 2.15.3); a caller's identity, from the token itself (2.15.5) |
@@ -153,7 +153,7 @@ shutdown, SIGHUP reload), and the `cmd_serve` accept loop + startup init.
 made into `dist/hoosh-client.cyr` by `cyrius distlib client`. The gateway does not include it.
 
 `src/vendor/` — committed single-file distlib bundles: `bote-core.cyr` (MCP
-JSON-RPC core), `majra.cyr` (pub/sub) and `szal-mcp.cyr` (szál's MCP tools, 2.12.1). Vendored rather than `[deps]` because
+JSON-RPC core), `majra.cyr` (pub/sub, and the rate limiter that szál's network tools call) and `szal-mcp.cyr` (szál's MCP tools, 2.12.1). Vendored rather than `[deps]` because
 their manifests pull colliding transitive git deps; see
 [ADR 005](../decisions/005-mcp-via-bote.md) / [ADR 010](../decisions/010-observability.md).
 
@@ -173,7 +173,7 @@ distlibs:
 | **cmdit** | The command line (2.12.0): getopt-long flags, verb dispatch, generated per-verb help, cmdit's exit codes | `[deps.cmdit]` → `lib/cmdit.cyr` |
 | **bote** | MCP JSON-RPC 2.0 core (registry/dispatcher/codec) | vendored `src/vendor/bote-core.cyr` |
 | **szál** | MCP tools (2.12.1): 54 tools in 15 groups, registered into hoosh's own dispatcher | vendored `src/vendor/szal-mcp.cyr` (`scripts/sync-szal.sh`, which renames one private function since 2.12.4); szál 2.3.3 since 2.12.3, on AGNOS too |
-| **majra** | Provider event bus (pub/sub) | vendored `src/vendor/majra.cyr` |
+| **majra** | Provider event bus (pub/sub); the rate limits of szál's HTTP, DNS and port tools (2.12.1) | vendored `src/vendor/majra.cyr` |
 | cyrius **sandhi** | HTTPS client (URL parse + DNS + TLS) for remote providers | stdlib |
 | cyrius **sigil** | sha256 / HMAC / native TLS | stdlib |
 | cyrius **patra** | Embedded persistence (opt-in) | stdlib |

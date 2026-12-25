@@ -81,8 +81,9 @@ reading them from prices and a list of words. See the addendum below.
   where a 401 or 403 is visible before any completion fails on it — the remote health probe is a TCP connect and
   cannot see a key.
 - An OpenAI-compatible list carries non-chat models; they are dropped by a documented substring filter
-  (embeddings, speech in and out, images, moderation, realtime/audio, the retired completion engines). The filter
-  is a heuristic, which is why it is narrow and why a route's patterns remain the operator's real control.
+  (embeddings, speech in and out, images, moderation, realtime/audio, the retired completion engines), which reads
+  an id in capitals and in small letters alike since 3.0.2. The filter is a heuristic, which is why it is narrow and
+  why a route's patterns remain the operator's real control.
 - The live list is only as trustworthy as the provider. Ids are vetted (printable ASCII, no quote, backslash or
   space, at most 255 bytes) before they are kept, and every string a catalog entry carries is JSON-escaped on the
   way out.

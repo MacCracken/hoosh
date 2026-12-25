@@ -184,7 +184,7 @@ fn _toolsig_fill(e, p, n) {
         at = pc;
         var k = n - done;
         if (k > TSP_DATA) { k = TSP_DATA; }
-        mem_copy_words(pc + 8, p + done, k);
+        memcpy(pc + 8, p + done, k);
         done = done + k;
     }
     store64(e + TS_SIG + 8, n);
@@ -272,7 +272,7 @@ fn _toolsig_copy(a, e, out) {
     while (done < n && pc != 0) {
         var k = n - done;
         if (k > TSP_DATA) { k = TSP_DATA; }
-        mem_copy_words(c + done, pc + 8, k);
+        memcpy(c + done, pc + 8, k);
         done = done + k;
         pc = load64(pc);
     }

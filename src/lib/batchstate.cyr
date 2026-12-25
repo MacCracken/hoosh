@@ -97,7 +97,7 @@ fn batch_new(items) {
     while (i < total) {
         var it = vec_get(items, i);
         var len = load64(it + 8);
-        mem_copy_words(text, load64(it), len);
+        memcpy(text, load64(it), len);
         store8(text + len, 0);
         store64(reqs + i * 16, text);
         store64(reqs + i * 16 + 8, len);
