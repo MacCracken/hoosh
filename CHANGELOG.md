@@ -70,15 +70,15 @@ hardware answers that no longer stay in memory. No config needs a change.
 
 ### Benchmarks
 
-**No row costs over 1% more than in 3.0.1.** 75 rows, none new. The machine was busy with other work all along, so they are not compared by time but by the
+**No row costs over 1% more than in 3.0.1.** 75 rows, none new. The machine was busy while the two versions were compared, so this goes not by time but by the
 processor's count of a row's instructions: three runs of each version, in turn, the fewest of each. Three rows that look up a live catalog or list
 200 models are counted differently from run to run, by up to a quarter, and had 15 more runs of each. The median is where it was, 69 are within 1%,
 and the other six are lower.
 
 - **Fewer:** `cli_parse_serve`, by 48%, which is cmdit's; `event_publish_ring`, by 4%; `toolsig_keep_and_return_20k`, by 3%; `speech_render_sentence`, by
   2%, which is naad's; `semantic_keep_768`, by 2%; and `compact_240_messages`, by 1%.
-- **`benchmarks.md` and `bench-history.csv` end with 3.0.1's run.** The suite was run for this release too. Its times on that machine were 2 to 30
-  times those, which is the other work's doing, so they are left out.
+- **By time,** the run in `bench-history.csv` and `benchmarks.md` was made later, on a quiet machine (load average 0.2). Against 3.0.1's run, no row is
+  over 8% slower and most are faster.
 
 ## [3.0.1] — 2026-12-23
 
