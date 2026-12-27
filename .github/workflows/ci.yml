@@ -133,8 +133,8 @@ jobs:
         # 2.10.2: what a strict client reads off a real gateway at stub providers: every provider refusal and error
         # path is JSON, the catalog's tier, tools and kind, the held body under reloads. handlers.cyr reads main.cyr's
         # globals, so the unit tests cannot reach a whole request.
-        # 2.13.2: all of it takes about a minute on the development machine, half of that waiting for clients to leave.
-        timeout-minutes: 5
+        # All of it takes 4 to 5 minutes on the development machine (3.0.4), much of that waiting for clients to leave.
+        timeout-minutes: 8
         run: python3 scripts/wire-smoke.py build/hoosh
 
       - name: Test suite

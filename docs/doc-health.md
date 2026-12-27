@@ -44,9 +44,9 @@ True as of their date. One that reality has passed gets an `## Update` section, 
 | ADR 004, 014 | updated for 3.0.0 |
 | ADR 008, 009, 011, 018 | updated for 2.15.5 |
 | ADR 010, 012, 015, 016 | updated for 3.0.2 |
-| ADR 005 | updated for 3.0.3: szál's tools, since 2.12.1. A sandbox for them is ADR 006's |
+| ADR 005 | updated for 3.0.4: szál's tools, since 2.12.1. A sandbox for them is ADR 006's |
 | ADR 006 | **proposed**, not built |
-| ADR 013 | updated for 3.0.3. What a request still keeps is in ai-hwaccel, svara, szál and bote |
+| ADR 013 | updated for 3.0.4. What a request still keeps is in ai-hwaccel, svara, szál and bote |
 | ADR 017, 019 to 023 | current |
 | ADR 024 | new in 2.15.5; updated for 3.0.2 |
 | ADR 025, 026 | new in 3.0.0 |

@@ -233,6 +233,23 @@ releases:
     - `szal_sha256` and `szal_wc` of a file 1 MiB, however small the file is. `szal_file_read` did too through 3.0.2, and keeps about 6 KB for a
       file of 4 bytes now, and three times the file for one of 100,000.
 
+    **Update (3.0.4):** with szál 2.4.1 a tool gives back what it worked in. A call keeps a copy of its arguments, its answer as JSON
+    text, and up to about 120 bytes more in what was measured. In bytes, by `alloc_used()` as above:
+
+    | | 3.0.3 | 3.0.4 |
+    |---|---:|---:|
+    | `szal_math_eval`, `2*512 + 3*4` | 1,280 | 96 |
+    | `szal_math_eval`, a formula of 2.1 MB | 121,709,728 | 2,100,088 |
+    | `szal_uuid`, 100 ids | 38,088 | 4,576 |
+    | `szal_json_path`, 2 MB of numbers in five lists, one inside the other | 114,556,192 | 16,000,096 |
+    | `szal_json_path`, 2 MB nested 120 deep, which is an error now | about 1.6 GB | 2,000,200 |
+    | `bote_echo`, 2 MB | 2,000,016 | 2,000,016 |
+    | `szal_exec` of a program that says nothing | 134 KB | 168 |
+    | `szal_sha256` / `szal_wc` of a file of 4 bytes | 1 MiB | 224 / 152 |
+    | `szal_file_read`, 4 bytes / 100,000 bytes | 6 KB / 300 KB | 88 / 100,072 |
+
+    The answer of `szal_json_path` is 14 MB as JSON text. The copy and the answer stay until bote's handler ABI passes an allocator.
+
 **2.15.3: and with what is off by default.** The sweep ran with `[dlp]` off, and so did not see that the scan's copy of the body, with its
 escapes decoded, was on the heap: every request scanned kept as many bytes as its body had. It is in the request arena, and the sweep runs
 with `[dlp]` and `[compression]` on.
@@ -326,6 +343,6 @@ made. It stays an option for later, behind an audit of every lazy initialization
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
   recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.15.5 (the closeout
-  audit), 3.0.2 (the planner and the price list), 3.0.3 (szál's tools), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread
+  audit), 3.0.2 (the planner and the price list), 3.0.3 and 3.0.4 (szál's tools), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread
   request buffer).
 - ADR 011 (the worker pool and its jobs).

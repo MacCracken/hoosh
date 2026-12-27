@@ -142,37 +142,33 @@ within 14 days of confirmation.
   machine's and its network's too, whether a port is open. A program that
   `szal_exec` starts is kept from nothing that hoosh's user may do, and
   `szal_env_get` reads hoosh's environment, a provider's key in it too.
-- **One tool call can still end the gateway, or stop its tools** (3.0.2 and
-  3.0.3). A call has no limit in memory or in time, and in two tools none to how
-  deep it goes. **Name a group in `[[mcp]] tools` only if you would let every
-  caller end the gateway.** Without tokens that is whoever can reach it:
-  `conversion`, `encoding`, `json`, `math` and `state` are served without them
-  too. What is known, on x86_64:
-  - **The stack is full,** and the gateway ends. `szal_math_eval` (`math`) needs
-    about 2,840 parentheses one inside the other for it, a request of 3 KB, and
-    `szal_flow_validate` (`flow`) about 8,200 steps, each waiting for the next.
-  - **The memory is full,** and the gateway ends. `szal_json_path` (`json`) writes
-    about 250 spaces before each element of a nested document: 2 MB made an
-    answer of 252 MB and took 1.7 GB, and one call of 8.4 MB ended a gateway held
-    to 8 GB. `szal_flow_create` (`flow`) needs 3.6 MB of empty steps for that.
-    What a call takes is never given back, so many calls do it with any group. The
-    other tools that need no token kept up to 58 times what a large call sent, in
-    what was tried. `bote_echo`, which is there without `[[mcp]]` too, keeps a copy
-    of what it is sent.
-  - **There is no room for a result,** and no tool is answered after that call.
-    Once enough calls wait, nothing else is either. A request of 2 MB to
-    `szal_text_replace`, `szal_text_join` or `szal_template_render` (`template`)
-    can ask for more than the 2 GiB that a result may have.
-  - **A call is slow,** and every other tool waits for it, and the gateway too
-    once enough calls wait. `szal_json_diff` (`json`) took 70 seconds for two
-    objects of 80,000 keys, 2.7 MB in all, on a busy machine, and
-    `szal_template_render` 13 seconds for 100 KB of `{`. Both take about four
-    times as long for twice as much. A program that `szal_exec` starts (`process`)
-    may run for ever, and `szal_http` and `szal_port_check` (`net`) wait as long as
-    their caller says.
-
-  The repairs are szál's, and for the memory bote's
-  ([roadmap](docs/development/roadmap.md#open-upstream)).
+- **What one tool call may take** (3.0.4, szál 2.4.1): 512 MiB of memory to work
+  in, 16 MiB of answer, 256 parentheses open at once, 10,000 steps, and ten
+  minutes for a program or an answer from the network. A call past a limit is an
+  error of the tool
+  ([szál's table](https://github.com/MacCracken/szal/blob/2.4.1/docs/guides/limits.md)),
+  and the gateway serves on. **Through 3.0.3 one call could end the gateway or stop
+  its tools:** 3 KB of parentheses did, sent to `szal_math_eval`, whose group
+  `math` is served without tokens. If you name a group in `[[mcp]] tools`, update.
+  What is still true:
+  - **Enough large calls fill the memory, and that ends the gateway, or stops its
+    tools for good** while the process and, at first, `/v1/health` go on answering.
+    Do not rely on a restart after an exit alone. What a call was sent and what it
+    answered are kept for good, with the default `max_body_bytes` up to 25 MB for
+    one call. A gateway held to 2 GB ended at the
+    192nd call of 8 MB to `szal_math_eval`, and at the 21st to `bote_echo`, which
+    is there without `[[mcp]]` too. Without tokens that is open to whoever can
+    reach the gateway. The repair is bote's
+    ([roadmap](docs/development/roadmap.md#planned-there)).
+  - **One call runs at a time.** While it does, every other tool waits, and the
+    gateway too once enough calls wait. `szal_exec` (`process`), `szal_http` and
+    `szal_port_check` (`net`) take up to ten minutes if their caller says so. A git
+    tool, `szal_which` and `szal_dns_lookup` take up to two, and `szal_git_status`,
+    which runs git twice, up to four. **Name those groups only for callers who may
+    hold the tools up for so long.** Without a `timeout_ms` a program ends after 30
+    seconds.
+  - **A program can leave something behind.** At its limit it is ended with what it
+    started, but not a daemon that has cut itself loose (`setsid -f`).
 - **What the tools let through until 3.0.3:** with `encoding`, a group that is
   served without tokens too, one `szal_base64` call with input that is not
   base64 ended the gateway. With `net`, `szal_http` asked a private address that

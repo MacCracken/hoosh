@@ -5,6 +5,78 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.4] — 2026-12-27
+
+**None of the tool calls known to end the gateway, or to stop its tools for good, does so any more.** This release takes szál 2.4.1, whose 54 tools `[[mcp]] tools` offers, and nothing
+else. Take it if you name a group there: through 3.0.3 one request of 3 KB to a group that needs no token ended the gateway. A gateway whose config has no
+`[[mcp]]` serves as 3.0.3 did, and no config needs a change.
+
+### Changed
+
+What a client of the tools sees:
+
+- **A program without a `timeout_ms` ends after 30 seconds.** `szal_exec` always named that default, and did not keep it. Say how long yours may take, up to
+  600,000 ms. At its limit it is ended with what it started, and the answer is an error that has what was written until then.
+  `"timeout_ms": 0` is an error at once, and not "no limit".
+- **A call past a limit is an error,** and the gateway serves on:
+
+| Limit | Tools |
+|---|---|
+| 16 MiB of answer, 512 MiB of memory to work in | every tool |
+| 256 parentheses open at once | `szal_math_eval` |
+| 10,000 steps, sub-steps counted | the flow and step tools |
+| ten minutes: a `timeout_ms` of 600,000, a `timeout_secs` of 600 | `szal_exec` and `szal_port_check`, `szal_http` |
+| two minutes for each program they start | the git tools, `szal_which`, `szal_dns_lookup` |
+
+- **`szal_git_status` and `szal_git_branch` are an error where there is no repository,** with git's words. They said `"clean": true`, and no branches.
+- **A program has no terminal.** It runs in a session of its own.
+- **`tools/list` names the largest time limits,** in three descriptions.
+
+### Security
+
+- **What ended the gateway in one call:** about 2,840 parentheses, one inside the other, in `szal_math_eval`; 8,200 steps, each waiting for the next, in
+  `szal_flow_validate`; and 8.3 MB of nested JSON in `szal_json_path`, in a gateway held to 8 GB. The first and the last need no token.
+- **What stopped all tools for good:** `szal_text_replace`, `szal_text_join` and `szal_template_render`, asked for more text than there is room for; and a named
+  pipe that nobody has open at its other end, given to `szal_file_read`, `szal_file_write`, `szal_sha256` or `szal_wc`.
+- **What held them up for as long as the input was large:** `szal_json_diff` of two objects of 80,000 keys had no answer after 20 s, and has one in 0.2 s.
+  `szal_template_render` of 100 KB of `{` took 5.8 s, and takes less than 0.01.
+
+Each was sent to 3.0.3 and to this release ([ADR 005](docs/decisions/005-mcp-via-bote.md#update-304-szál-241)).
+
+### Fixed
+
+- **A tool gives back the memory it worked in.** What stays is a copy of what it was sent, and its answer. A formula of 2.1 MB kept 122 MB and keeps 2.1; a
+  program kept 134 KB and keeps 168 bytes ([ADR 013](docs/decisions/013-request-memory.md#what-is-left-is-a-librarys)).
+
+### Known issues
+
+- **Enough large calls still fill the memory, and that ends the gateway, or stops its tools for good** while the process and, at first, `/v1/health` go on
+  answering: what stays of each call is never given back. A gateway held to 2 GB ended at the 192nd call of 8 MB to `szal_math_eval`, and at the 21st to
+  `bote_echo`, which is there without `[[mcp]]` too. The repair is bote's.
+- **One call still runs at a time,** and the others wait for it: with `process` or `net` for up to ten minutes.
+
+[SECURITY.md](SECURITY.md#security-considerations) says who should be let near which group.
+
+### Dependencies
+
+- **szál 2.4.1,** vendored: the tag's `dist/szal-mcp.cyr` byte for byte. What else changed is in
+  [its CHANGELOG](https://github.com/MacCracken/szal/blob/2.4.1/CHANGELOG.md). bote-core stays at 3.8.15.
+
+### Tests
+
+- **`scripts/wire-smoke.py`** has six more checks in its group `tools`, which take about 3 seconds: one limit of each kind, and that the gateway answers afterwards. All six
+  fail on 3.0.3, which the first of them ends. CI gives that test 8 minutes, where it had 5.
+
+### Benchmarks
+
+**`szal_math_eval` through the gateway takes 19% fewer instructions,** 58,309 for 71,920, and 69 of the 75 rows are within 1% of 3.0.3. The machine was busy while the two
+versions were compared, so this goes not by time but by the processor's count of a row's instructions: three runs of each version, the fewest of each. None of the code
+behind the other five changed. Four count differently from run to run, and the runs of the two versions overlap: `metadata_lookup_live_catalog`, by 4%,
+`cost_record_live_catalog`, by 3%, `ollama_effort`, by 2%, and `models_list_200_arena`, by 2% fewer. `event_completed_ring` takes 69 more in each run, which is 1%.
+
+**By time,** the run in `bench-history.csv` and `benchmarks.md` reads about twice as slow as 3.0.3's. That is the machine and not the release: its 16 processors were all taken (load
+average 19), and 3.0.3's run was made at a load of 5. Do not compare the next release's times with this run.
+
 ## [3.0.3] — 2026-12-26
 
 **One bad `szal_base64` call ended the gateway, and a client could have `szal_http` ask the gateway's own machine and send its files.** This release takes szál

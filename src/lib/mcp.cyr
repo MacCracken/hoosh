@@ -7,7 +7,7 @@
 #
 # The dispatcher always holds a bote_echo smoke tool, so the endpoints are live-verifiable end to end.
 #
-# 2.12.1: szál's tools (vendor/szal-mcp.cyr, szál 2.4.0 since 3.0.3: 54 tools in 15 groups) are registered beside it,
+# 2.12.1: szál's tools (vendor/szal-mcp.cyr, szál 2.4.1 since 3.0.4: 54 tools in 15 groups) are registered beside it,
 # the groups `[mcp] tools` names and no others. None is on by default. The transport does not change (ADR 005).
 # Since 2.12.3 on AGNOS too. The tools that read or write a file work there since 3.0.3, on an AGNOS 1.57.18 or later.
 # On any system they are kept to the directory hoosh runs in, and in `/` they refuse every file.
@@ -16,9 +16,10 @@
 #   /v1/tools/* is authenticated before any of them is reachable. A host group named without tokens is logged and
 #   left out.
 # - **The pure groups** (conversion, encoding, json, math, state) touch nothing outside their arguments.
-# - No call has a limit in memory or in time, and szal_math_eval and szal_flow_validate have none to how deep they go.
-#   One call can end the gateway or stop every other tool, in the pure groups too: SECURITY.md has what is known. The
-#   repairs are szál's and bote's.
+# - Since 3.0.4 a call past one of szál's limits (depth, steps, answer, memory, time) is an error of the tool. Through
+#   3.0.3 one call could end the gateway, in the pure groups too. What is left, SECURITY.md has: a call may take ten
+#   minutes, and every other tool waits for it; and what it was sent and what it answered stay on the heap, by bote's
+#   handler ABI, so that enough large calls fill the memory, which ends the gateway or stops its tools.
 # - szál keeps a process-global last-error buffer that is not thread-safe, so every dispatch holds _mcp_lock.
 # - A reload (mcp_configure) marks the dispatcher stale, and the next call builds a new one with the new groups.
 #   The old one is never freed, so a call in flight finishes on it.

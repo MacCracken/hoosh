@@ -193,7 +193,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "3.0.3"
+tag = "3.0.4"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -300,8 +300,9 @@ tokens = ["$HOOSH_TOKEN"]
 # A tool that reads or writes a file is kept to the directory hoosh runs in, but follows a symlink there out of
 # it; run in `/`, it refuses every file. On AGNOS such tools work since 3.0.3, on 1.57.18 or later. A git tool
 # reads any repository that hoosh's user may.
-# One call can take all of the gateway's memory or time, or end it: name a group, a pure one too, only if you
-# trust every caller (SECURITY.md).
+# One call has limits since 3.0.4, and past one it is an error. But every other tool waits for a call, which may
+# take ten minutes in process and net, and enough large calls fill the memory: that ends the gateway or stops its
+# tools (SECURITY.md).
 # [[mcp]]
 # tools = ["conversion", "encoding"]
 

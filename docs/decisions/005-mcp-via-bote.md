@@ -204,3 +204,34 @@ The bundle is szál 2.4.0's, the tag's byte for byte. The transport, the groups 
   `szal_sha256`, `szal_cwd` and `szal_exec` with a `cwd` were run in hoosh's AGNOS build under mirshi, which runs AGNOS programs on
   Linux, and not on the kernel.
 - **What a call keeps on the heap** is in [ADR 013](013-request-memory.md#what-is-left-is-a-librarys).
+
+## Update (3.0.4): szál 2.4.1
+
+The bundle is szál 2.4.1's, the tag's byte for byte. bote-core stays at 3.8.15: the bundle names the same eleven of its functions as
+2.4.0's did. `tools/list` differs in three descriptions, which name the largest time limit.
+
+- **A call has limits now,** which the update above says it had not. They are szál's
+  ([its table](https://github.com/MacCracken/szal/blob/2.4.1/docs/guides/limits.md)), and hoosh adds none and cannot set them. The cases
+  above, and a named pipe, were sent to 3.0.3 and to 3.0.4, in a gateway of its own held to 8 GB:
+
+| Sent | 3.0.3 | 3.0.4 |
+|---|---|---|
+| `szal_math_eval`: 3,000 parentheses, one inside the other | the gateway ended | an error: deeper than 256 levels |
+| `szal_flow_validate`: 8,200 steps, each waiting for the next | the gateway ended | valid, in 0.2 s; 10,001 are an error |
+| `szal_json_path`: 2 MB nested 120 deep | an answer of 245 MB, and 1.6 GB of memory | an error: longer than 16 MiB |
+| the same with 8.3 MB | the gateway ended | the same error, in 0.7 s |
+| `szal_flow_create`: 1.2 million empty steps | no answer in 20 s, and 4.9 GB of memory | an error: more than 10,000 steps |
+| `szal_text_replace`, `szal_text_join`, `szal_template_render`: a result of 200 GB or more | no answer in 20 s, and no tool answered | an error: longer than 16 MiB |
+| `szal_json_diff`: two objects of 80,000 keys, in opposite order | no answer in 20 s | 0.2 s |
+| `szal_template_render`: 100 KB of `{` | 5.8 s | less than 0.01 s |
+| `szal_exec`: a program of 6 seconds with `"timeout_ms": 1000` | a success after 6 s | an error after 1 s |
+| `szal_file_read`, `szal_file_write`, `szal_sha256`, `szal_wc`: a named pipe | no answer in 20 s, and no tool answered | an error |
+
+- **One call at a time still,** and so a tool that runs long holds up the others. One that waits, for a program or the network, does so for ten
+  minutes at most, where it was without end. Those that only compute have no limit in time. 14 calls of 0.2 to 8 MB to thirteen of them took
+  0.8 s or less each.
+- **What is left is memory,** and it is bote's: what a call was sent and what it answered stay on the heap
+  ([ADR 013](013-request-memory.md#what-is-left-is-a-librarys)), so enough large calls end the gateway or stop its tools.
+  [SECURITY.md](../../SECURITY.md#security-considerations) has the numbers.
+- **Where the tools reach has not changed:** a symlink is followed out of the directory, a name that leads to a private address is asked, and
+  `szal_env_get` reads hoosh's environment.

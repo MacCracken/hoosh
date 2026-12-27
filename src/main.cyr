@@ -49,7 +49,7 @@ include "src/vendor/bote-core.cyr"
 # tools below.
 include "src/vendor/majra.cyr"
 
-# szál's MCP tools (2.12.1; szál 2.4.0 since 3.0.3) — its `[lib.mcp]` bundle, committed under src/vendor/ (same
+# szál's MCP tools (2.12.1; szál 2.4.1 since 3.0.4) — its `[lib.mcp]` bundle, committed under src/vendor/ (same
 # rationale; scripts/sync-szal.sh). It must follow bote-core and majra. src/lib/mcp.cyr registers the groups
 # `[mcp] tools` allows. On every target: since szál 2.3.3 the bundle builds for AGNOS too (2.12.1 left it out there).
 include "src/vendor/szal-mcp.cyr"

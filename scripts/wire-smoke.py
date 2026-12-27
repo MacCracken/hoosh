@@ -84,7 +84,8 @@ on the raw bytes, which also refuses a body that is not UTF-8.
             ignored SIGPIPE (3.0.3).
   tools     (3.0.3) what a client gives one of szál's tools: input that is no base64 ends an answer and not the gateway; a program
             that fills its error output first leaves the other tools free; this machine's address is refused in five ways of
-            writing it; and a body is sent as it is, not the file that it names.
+            writing it; and a body is sent as it is, not the file that it names. (3.0.4) a call past one of szál's limits is an
+            error, for one limit of each kind: the depth, the answer, the memory, the steps and the time. The gateway answers after them.
   gemini    (2.13.2) a tool loop on a Gemini route, against a stub with Google's rules, over TLS and plain HTTP: the call
             and its result go as functionCall and functionResponse, with the call's thought signature, from the client
             or from hoosh's memory; a tool's words are never the user's.
@@ -348,8 +349,9 @@ def trusting(crt):
 
 
 class Gateway:
-    def __init__(self, binary, cfg_body, env=None, probe_secs=0, trust=None, stdin=None):
+    def __init__(self, binary, cfg_body, env=None, probe_secs=0, trust=None, stdin=None, server=""):
         self.probe_secs = probe_secs
+        self.server = server                        # more lines for [server]
         probe = Server(("127.0.0.1", 0), ErrorStub)
         self.port = probe.server_address[1]
         probe.server_close()
@@ -373,7 +375,7 @@ class Gateway:
 
     def write_config(self, cfg_body):
         with open(self.cfg, "w") as f:
-            f.write(f'[server]\nbind = "127.0.0.1"\nport = {self.port}\nhealth_check_interval_secs = {self.probe_secs}\n\n' + cfg_body)
+            f.write(f'[server]\nbind = "127.0.0.1"\nport = {self.port}\nhealth_check_interval_secs = {self.probe_secs}\n{self.server}\n' + cfg_body)
 
     def req(self, path, body=None):
         """(status, raw bytes)."""
@@ -397,6 +399,14 @@ class Gateway:
             return r.status, r.headers, r.read()
         finally:
             c.close()
+
+    def rss_mb(self):
+        """The memory that the gateway holds, or -1 when it has ended."""
+        try:
+            with open(f"/proc/{self.proc.pid}/status") as f:
+                return int(re.search(r"^VmRSS:\s*(\d+)", f.read(), re.M)[1]) // 1024
+        except (OSError, TypeError):
+            return -1
 
     def kill(self):
         if self.proc.poll() is None:
@@ -5329,7 +5339,9 @@ def run_programs(binary):
 
 def run_tools(binary):
     """3.0.3 (szál 2.4.0): input that is no base64 does not end the gateway, a program that fills its error output does not hold up the
-    next tool, szal_http refuses five spellings of this machine's address, and it sends a body that names a file as it is."""
+    next tool, szal_http refuses five spellings of this machine's address, and it sends a body that names a file as it is.
+    3.0.4 (szál 2.4.1): a call past a limit is an error, and the gateway serves on: a formula too deep, an answer too long, a document
+    that takes too much memory, a flow of too many steps, and a program that runs too long."""
     print("tools")
 
     def call(gw, tool, **arguments):
@@ -5370,7 +5382,8 @@ def run_tools(binary):
         secret = os.path.join(folder, "secret")
         with open(secret, "w") as f:
             f.write("a key")
-        gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process", "net", "math"]\n', env={"PATH": folder + ":" + os.environ["PATH"]})
+        gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process", "net", "math", "json", "flow", "template"]\n',
+                     env={"PATH": folder + ":" + os.environ["PATH"]}, server="max_body_bytes = 33554432\n")
         try:
             for host in ("127.0.0.1", "u@127.0.0.1", "127.1", "2130706433", "[::ffff:127.0.0.1]"):
                 got = call(gw, "szal_http", url=f"http://{host}:{port}/", method="POST", body="x")
@@ -5381,6 +5394,27 @@ def run_tools(binary):
             check(got.get("stdout") == "done\n", f"a program that fills its error output first runs to its end ({got.get('exit_code')}, {got.get('stdout')!r})")
             got = call(gw, "szal_math_eval", expression="6*7")
             check(got == "42", f"and the next tool answers ({got[:80]})")
+            got = call(gw, "szal_math_eval", expression="(" * 3000 + "1" + ")" * 3000)
+            check(got == "expression is nested deeper than 256 levels", f"3000 parentheses, one inside the other, are an error ({got[:80]})")
+            got = call(gw, "szal_text_replace", text="a" * 1000000, search="a", replace="b" * 1000000)
+            check(got == "the answer would be longer than 16777216 bytes", f"so is an answer of a million times a million bytes ({got[:80]})")
+            got = call(gw, "szal_json_validate", json="[" + "[]," * 7000000 + "[]]")
+            check(got == "the call would need more than 536870912 bytes of memory" and gw.rss_mb() < 400,
+                  f"so is a document that takes over 512 MiB, and they are given back ({got[:80]}, {gw.rss_mb()} MB)")
+
+            def waits(n):
+                """What szal_flow_validate says of n steps, each of which waits for the next."""
+                ids = [f"00000000-0000-4000-8000-{i:012x}" for i in range(n)]
+                steps = [{"id": i, "name": "s", "depends_on": after} for i, after in zip(ids, [[i] for i in ids[1:]] + [[]])]
+                return call(gw, "szal_flow_validate", flow_json=json.dumps({"id": "0" * 8 + "-0000-4000-9000-" + "0" * 12, "name": "f", "mode": "Dag", "steps": steps}))
+            got = waits(10000), waits(10001)
+            check(got[0].startswith("valid") and got[1] == "more than 10000 steps, sub-steps included", f"a chain of 10000 steps is valid, and one more an error ({got})")
+            t0 = time.time()
+            got = strict(call(gw, "szal_exec", command="sh", args=["-c", "echo begun; sleep 9 & sleep 9"], timeout_ms=300).encode()) or {}
+            check(got.get("error") == "command timed out after 300ms" and got.get("stdout") == "begun\n" and time.time() - t0 < 5,
+                  f"a program ends at its timeout_ms, with what it had written ({got}, {time.time() - t0:.1f} s)")
+            got = gw.req("/v1/health")[0] if gw.proc.poll() is None else gw.proc.poll(), call(gw, "szal_math_eval", expression="6*7")
+            check(got == (200, "42"), f"and after these the gateway and its tools answer ({got})")
         finally:
             for t in os.listdir(f"/proc/{gw.proc.pid}/task") if gw.proc.poll() is None else ():      # a program that did not end would hold the tool's worker
                 with open(f"/proc/{gw.proc.pid}/task/{t}/children") as f:
