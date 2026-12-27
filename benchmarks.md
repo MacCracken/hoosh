@@ -1,86 +1,86 @@
 # Benchmarks
 
-Latest: **2026-12-25T16:26:54Z** — commit `5a372de`
+Latest: **2026-12-27T04:54:45Z** — commit `89cb697`
 
 ## hoosh
 
-| Benchmark | Baseline (`a0118bf`) | Previous (`a437b74`) | Current (`5a372de`) |
+| Benchmark | Baseline (`a437b74`) | Previous (`5a372de`) | Current (`89cb697`) |
 |-----------|------|------|------|
-| `route_select_20_providers` | 419 ns | 436 ns +4% | 417 ns |
-| `route_round_robin_10` | 80 ns | 71 ns **-11%** | 71 ns **-11%** |
-| `pool_reserve_commit` | 32 ns | 26 ns **-19%** | 25 ns **-22%** |
-| `pool_available` | 4 ns | 3 ns **-25%** | 3 ns **-25%** |
-| `cache_get_hit` | 66 ns | 53 ns **-20%** | 52 ns **-21%** |
-| `cache_get_miss` | 39 ns | 46 ns +18% | 38 ns |
-| `cache_insert` | 92 ns | 95 ns +3% | 93 ns |
-| `cache_insert_full` | 682 ns | 695 ns | 655 ns **-4%** |
-| `route_matches_model` | 16 ns | 16 ns | 16 ns |
-| `estimate_tokens_per_provider` | 5 ns | 6 ns +20% | 5 ns |
-| `dlp_scan_clean_prompt` | 943 ns | 965 ns | 923 ns |
-| `mcp_tools_list` | 1.68 us | 1.74 us +4% | 1.65 us |
-| `mcp_tools_call` | 2.62 us | 2.72 us +4% | 2.59 us |
-| `mcp_szal_math_eval` | 4.96 us | 5.20 us +5% | 5.12 us +3% |
-| `batch_split_4` | 614 ns | 636 ns +4% | 610 ns |
-| `latency_bucket_find` | 33 ns | 36 ns +9% | 34 ns +3% |
-| `work_queue_push_pop` | 110 ns | 115 ns +5% | 110 ns |
-| `cli_parse_serve` | 1.72 us | 1.77 us | 1.46 us **-15%** |
-| `auth_verify_token` | 56 ns | 59 ns +5% | 55 ns |
-| `auth_verify_wrong_late` | 56 ns | 59 ns +5% | 56 ns |
-| `auth_verify_wrong_early` | 56 ns | 59 ns +5% | 56 ns |
-| `rate_limit_check` | 47 ns | 50 ns +6% | 48 ns |
-| `cost_record_known_model` | 100 ns | 105 ns +5% | 109 ns +9% |
-| `cost_record_local_free` | 53 ns | 57 ns +8% | 57 ns +8% |
-| `cost_record_live_catalog` | 313 ns | 396 ns +27% | 367 ns +17% |
-| `metadata_lookup_live_catalog` | 221 ns | 303 ns +37% | 241 ns +9% |
-| `catalog_body_build_200` | 788.28 us | 810.93 us | 775.36 us |
-| `catalog_body_held_200` | 4 ns | 5 ns +25% | 5 ns +25% |
-| `models_list_200_arena` | 137.77 us | 147.49 us +7% | 135.85 us |
-| `recommend_200` | 429.46 us | 452.53 us +5% | 433.23 us |
-| `ollama_effort` | 525 ns | 567 ns +8% | 549 ns +5% |
-| `audit_record_sign` | 2.12 us | 2.26 us +6% | 2.25 us +6% |
-| `event_publish_ring` | 167 ns | 177 ns +6% | 175 ns +5% |
-| `event_completed_ring` | 481 ns | 512 ns +6% | 502 ns +4% |
-| `provider_err_set_utf8_511b` | 2.62 us | 2.77 us +6% | 2.71 us +4% |
-| `trace_begin_child` | 392 ns | 412 ns +5% | 407 ns +4% |
-| `cache_key_arena` | 580 ns | 601 ns +4% | 584 ns |
-| `chat_body_arena` | 1.85 us | 1.92 us +4% | 1.84 us |
-| `provider_body_arena` | 1.19 us | 1.19 us | 1.14 us **-3%** |
-| `anthropic_body_tool_call_4k` | 35.30 us | 36.43 us +3% | 35.10 us |
-| `gemini_body_tool_call_4k` | 37.58 us | 37.35 us | 35.70 us **-5%** |
-| `responses_body_tool_call_4k` | 42.45 us | 42.35 us | 40.79 us **-4%** |
-| `toolsig_keep_and_return_20k` | 6.98 us | 7.28 us +4% | 7.00 us |
-| `images_none_4k` | 3.55 us | 3.56 us | 3.42 us **-4%** |
-| `image_1mb_to_anthropic` | 2.17 ms | 2.25 ms +4% | 2.42 ms +12% |
-| `thinking_back_renamed` | 2.19 us | 2.21 us | 2.14 us |
-| `thinking_back_none` | 432 ns | 446 ns +3% | 433 ns |
-| `anthropic_body_cached_4k` | 35.62 us | 36.92 us +4% | 35.52 us |
-| `splice_args_4k` | 13.86 us | 14.53 us +5% | 13.79 us |
-| `sse_chunk_send` | 672 ns | 706 ns +5% | 679 ns |
-| `http_request_head` | 478 ns | 496 ns +4% | 483 ns |
-| `stream_line_openai` | 3.24 us | 3.49 us +8% | 3.25 us |
-| `stream_line_anthropic` | 1.91 us | 2.06 us +8% | 1.90 us |
-| `stream_line_responses` | 1.70 us | 1.81 us +6% | 1.70 us |
-| `tentib_reply_8tok` | 57.12 us | 60.35 us +6% | 59.37 us +4% |
-| `tentib_reply_22tok` | 151.30 us | 158.67 us +5% | 153.11 us |
-| `tentib_reply_22tok_sampled` | 353.97 us | 373.61 us +6% | 359.58 us |
-| `tentib_pick_temperature` | 5.19 us | 5.56 us +7% | 5.22 us |
-| `tentib_pick_top_p` | 12.13 us | 12.77 us +5% | 12.21 us |
-| `tentib_load` | 188.38 us | 200.37 us +6% | 185.98 us |
-| `tentib_reload_same` | 31.85 us | 33.01 us +4% | 31.40 us |
-| `tentib_load_same_shape` | 144.76 us | 152.32 us +5% | 140.26 us **-3%** |
-| `span_forward_off` | 17 ns | 18 ns +6% | 18 ns +6% |
-| `span_forward_json` | 2.67 us | 2.84 us +6% | 2.74 us |
-| `span_forward_protobuf` | 3.39 us | 3.50 us +3% | 3.33 us |
-| `semantic_parse_768` | 28.88 us | 30.08 us +4% | 29.04 us |
-| `semantic_keep_768` | 1.85 us | 1.92 us +4% | 1.80 us |
-| `semantic_find_1000x768` | 745.29 us | 782.80 us +5% | 754.29 us |
-| `speech_plan_sentence` | 55.01 us | 57.48 us +4% | 55.49 us |
-| `speech_render_sentence` | 19.70 ms | 20.53 ms +4% | 18.90 ms **-4%** |
-| `req_index_short` | 397 ns | 448 ns +13% | 420 ns +6% |
-| `req_index_1mb` | 482.60 us | 503.85 us +4% | 481.43 us |
-| `compress_ws_1mb` | 2.04 ms | 2.12 ms +4% | 2.06 ms |
-| `compact_240_messages` | — | 97.86 us | 91.94 us |
-| `prune_80_calls` | — | 204.19 us | 194.19 us |
+| `route_select_20_providers` | 436 ns | 417 ns **-4%** | 413 ns **-5%** |
+| `route_round_robin_10` | 71 ns | 71 ns | 76 ns +7% |
+| `pool_reserve_commit` | 26 ns | 25 ns **-4%** | 26 ns |
+| `pool_available` | 3 ns | 3 ns | 3 ns |
+| `cache_get_hit` | 53 ns | 52 ns | 54 ns |
+| `cache_get_miss` | 46 ns | 38 ns **-17%** | 40 ns **-13%** |
+| `cache_insert` | 95 ns | 93 ns | 97 ns |
+| `cache_insert_full` | 695 ns | 655 ns **-6%** | 729 ns +5% |
+| `route_matches_model` | 16 ns | 16 ns | 17 ns +6% |
+| `estimate_tokens_per_provider` | 6 ns | 5 ns **-17%** | 6 ns |
+| `dlp_scan_clean_prompt` | 965 ns | 923 ns **-4%** | 967 ns |
+| `mcp_tools_list` | 1.74 us | 1.65 us **-5%** | 1.79 us +3% |
+| `mcp_tools_call` | 2.72 us | 2.59 us **-5%** | 2.81 us +3% |
+| `mcp_szal_math_eval` | 5.20 us | 5.12 us | 5.46 us +5% |
+| `batch_split_4` | 636 ns | 610 ns **-4%** | 670 ns +5% |
+| `latency_bucket_find` | 36 ns | 34 ns **-6%** | 37 ns |
+| `work_queue_push_pop` | 115 ns | 110 ns **-4%** | 119 ns +3% |
+| `cli_parse_serve` | 1.77 us | 1.46 us **-17%** | 1.27 us **-28%** |
+| `auth_verify_token` | 59 ns | 55 ns **-7%** | 62 ns +5% |
+| `auth_verify_wrong_late` | 59 ns | 56 ns **-5%** | 61 ns +3% |
+| `auth_verify_wrong_early` | 59 ns | 56 ns **-5%** | 61 ns +3% |
+| `rate_limit_check` | 50 ns | 48 ns **-4%** | 50 ns |
+| `cost_record_known_model` | 105 ns | 109 ns +4% | 109 ns +4% |
+| `cost_record_local_free` | 57 ns | 57 ns | 59 ns +4% |
+| `cost_record_live_catalog` | 396 ns | 367 ns **-7%** | 351 ns **-11%** |
+| `metadata_lookup_live_catalog` | 303 ns | 241 ns **-20%** | 259 ns **-15%** |
+| `catalog_body_build_200` | 810.93 us | 775.36 us **-4%** | 830.66 us |
+| `catalog_body_held_200` | 5 ns | 5 ns | 5 ns |
+| `models_list_200_arena` | 147.49 us | 135.85 us **-8%** | 150.18 us |
+| `recommend_200` | 452.53 us | 433.23 us **-4%** | 470.18 us +4% |
+| `ollama_effort` | 567 ns | 549 ns **-3%** | 594 ns +5% |
+| `audit_record_sign` | 2.26 us | 2.25 us | 3.20 us +42% |
+| `event_publish_ring` | 177 ns | 175 ns | 180 ns |
+| `event_completed_ring` | 512 ns | 502 ns | 527 ns |
+| `provider_err_set_utf8_511b` | 2.77 us | 2.71 us | 2.89 us +4% |
+| `trace_begin_child` | 412 ns | 407 ns | 423 ns |
+| `cache_key_arena` | 601 ns | 584 ns | 633 ns +5% |
+| `chat_body_arena` | 1.92 us | 1.84 us **-4%** | 2.01 us +5% |
+| `provider_body_arena` | 1.19 us | 1.14 us **-4%** | 1.24 us +4% |
+| `anthropic_body_tool_call_4k` | 36.43 us | 35.10 us **-4%** | 38.63 us +6% |
+| `gemini_body_tool_call_4k` | 37.35 us | 35.70 us **-4%** | 39.04 us +5% |
+| `responses_body_tool_call_4k` | 42.35 us | 40.79 us **-4%** | 45.06 us +6% |
+| `toolsig_keep_and_return_20k` | 7.28 us | 7.00 us **-4%** | 7.64 us +5% |
+| `images_none_4k` | 3.56 us | 3.42 us **-4%** | 3.80 us +7% |
+| `image_1mb_to_anthropic` | 2.25 ms | 2.42 ms +8% | 2.35 ms +5% |
+| `thinking_back_renamed` | 2.21 us | 2.14 us **-3%** | 2.32 us +5% |
+| `thinking_back_none` | 446 ns | 433 ns | 472 ns +6% |
+| `anthropic_body_cached_4k` | 36.92 us | 35.52 us **-4%** | 38.98 us +6% |
+| `splice_args_4k` | 14.53 us | 13.79 us **-5%** | 16.55 us +14% |
+| `sse_chunk_send` | 706 ns | 679 ns **-4%** | 992 ns +41% |
+| `http_request_head` | 496 ns | 483 ns | 734 ns +48% |
+| `stream_line_openai` | 3.49 us | 3.25 us **-7%** | 3.77 us +8% |
+| `stream_line_anthropic` | 2.06 us | 1.90 us **-8%** | 2.38 us +16% |
+| `stream_line_responses` | 1.81 us | 1.70 us **-6%** | 2.73 us +51% |
+| `tentib_reply_8tok` | 60.35 us | 59.37 us | 106.60 us +77% |
+| `tentib_reply_22tok` | 158.67 us | 153.11 us **-3%** | 171.46 us +8% |
+| `tentib_reply_22tok_sampled` | 373.61 us | 359.58 us **-4%** | 405.41 us +9% |
+| `tentib_pick_temperature` | 5.56 us | 5.22 us **-6%** | 5.85 us +5% |
+| `tentib_pick_top_p` | 12.77 us | 12.21 us **-4%** | 13.78 us +8% |
+| `tentib_load` | 200.37 us | 185.98 us **-7%** | 204.24 us |
+| `tentib_reload_same` | 33.01 us | 31.40 us **-5%** | 35.43 us +7% |
+| `tentib_load_same_shape` | 152.32 us | 140.26 us **-8%** | 155.83 us |
+| `span_forward_off` | 18 ns | 18 ns | 19 ns +6% |
+| `span_forward_json` | 2.84 us | 2.74 us **-3%** | 6.03 us +113% |
+| `span_forward_protobuf` | 3.50 us | 3.33 us **-5%** | 6.83 us +95% |
+| `semantic_parse_768` | 30.08 us | 29.04 us **-3%** | 31.79 us +6% |
+| `semantic_keep_768` | 1.92 us | 1.80 us **-6%** | 1.98 us |
+| `semantic_find_1000x768` | 782.80 us | 754.29 us **-4%** | 816.14 us +4% |
+| `speech_plan_sentence` | 57.48 us | 55.49 us **-3%** | 61.02 us +6% |
+| `speech_render_sentence` | 20.53 ms | 18.90 ms **-8%** | 23.48 ms +14% |
+| `req_index_short` | 448 ns | 420 ns **-6%** | 461 ns |
+| `req_index_1mb` | 503.85 us | 481.43 us **-4%** | 540.05 us +7% |
+| `compress_ws_1mb` | 2.12 ms | 2.06 ms **-3%** | 2.28 ms +8% |
+| `compact_240_messages` | 97.86 us | 91.94 us **-6%** | 100.86 us +3% |
+| `prune_80_calls` | 204.19 us | 194.19 us **-5%** | 247.76 us +21% |
 
 ---
 

@@ -5,6 +5,114 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.3] — 2026-12-26
+
+**One bad `szal_base64` call ended the gateway, and a client could have `szal_http` ask the gateway's own machine and send its files.** This release takes szál
+2.4.0, whose 54 tools `[[mcp]] tools` offers, and nothing else. **A tool call can still end the gateway,** as in 3.0.2, in groups that need no token
+too: see Known issues, below. A gateway whose config has no `[[mcp]]` serves as 3.0.2 did, and a config that 3.0.2 took is taken as it is.
+What was wrong was seen on 3.0.2, beside this release, unless it says otherwise.
+
+### Fixed
+
+- **`szal_base64` ended the gateway** on input to decode that is not base64, as `!!!` or `YQ`. It is in the group `encoding`, which is served without
+  tokens too. The tool answers with an error now.
+- **A program that fills its error output held up the tools for good.** `szal_exec` read that output only when the other had ended, so a program with more
+  than 64 KiB to say there waited for ever. Tools are called one at a time: every call after it waited too, each with a worker, and once all 16
+  were taken the gateway answered nobody, `/v1/health` included. Both outputs are read as they come, 64 KiB of each. A program that runs long still holds up the
+  other tools, as before.
+- **A `HEAD` through `szal_http` waited for a body that does not come,** 30 seconds by default where the server kept the connection open, and every other tool
+  waited with it. It is answered at once now.
+- **What a program did is told as it was.** One that a signal ended was a success, and is `exit_code` -1. One whose output was cut off at 64 KiB could be a
+  failure: `seq 1 30000` was `exit_code` 1, and is 0. A `cwd` that is not there was passed over and the program ran in the gateway's own directory; it is
+  an error now. The git tools did the same with a `path` that is not there, and told of the repository that the gateway ran in.
+- **`szal_http` puts the body into `body`.** It was among the `headers`, and `body` was empty. An answer of 200,000 bytes had `status_code` 0; it has its own
+  now, and the first 64 KiB. A request that failed was an answer with `status_code` 0 too, and is an error with curl's words.
+- **`szal_math_eval` was wrong where a result is very small or very large,** and for some remainders. `1/100000000000` was `0`,
+  `99999999999999999999` was `1.0000000000e+2`, and `10 % 0.1` was `0`. `1.2.3+1` was 2.2, and is an error.
+- **Text that is not UTF-8 made an answer that is no JSON.** A program's output has U+FFFD there now. `szal_file_read`, `szal_url_encode` and `szal_base64` refuse
+  such bytes, and `szal_file_read` no longer cuts a file inside a character.
+- **`szal_dir_list` said `[]` of a directory that is not there.** It is an error now. In a gateway built for aarch64 it and `szal_file_stat` took a directory for a
+  file.
+- **`szal_file_read` kept 1 MiB of memory for good** for each call, however small the file. It keeps about 6 KB for a file of 4 bytes.
+  [ADR 013](docs/decisions/013-request-memory.md#what-is-left-is-a-librarys) has what other tools keep.
+
+### Security
+
+- **`szal_http` asked private addresses** when they were written another way: `http://u@127.0.0.1/`, `http://127.1/`, `http://2130706433/`, `http://[::ffff:127.0.0.1]/`,
+  `http://127%2E0.0.1/`, `http://localhost./` and `http://0/` all reached a server on the gateway's own machine. All are refused now. So are addresses that
+  passed as they are: the rest of 127/8 and 0/8, link-local ones, and IPv6's loopback, link-local and private ones, `http://[::1]/` among them. **A name
+  that leads to a private address is asked, as before.**
+- **`szal_http` sent any file that the gateway may read.** curl takes a body that begins with `@` for the name of a file, and so it did a header's name. The body is
+  sent as it is, and such a header is refused.
+- **A path with a NUL byte passed the check and was cut at it.** `szal_file_stat` told of `..`, and `szal_exec` ran a program there. Every tool that starts a program
+  or takes a path refuses one now.
+- **A name that begins with `-` was an option** to the programs behind `szal_dns_lookup` and `szal_which`.
+- **A program that a tool starts gets nothing that the gateway has open.** It had the gateway's standard input, and could have a connection to a provider that was
+  being made at that moment; the other sockets were kept from it since 2.15.5. `SIGHUP`, `SIGINT` and `SIGTERM` were blocked in it, so
+  that it could not be asked to end.
+
+[SECURITY.md](SECURITY.md) says what the tools reach.
+
+### Changed
+
+- **On AGNOS the tools that read or write a file work,** and so do `szal_cwd` and the `cwd` of `szal_exec`, on AGNOS 1.57.18 or later. Each was refused through
+  3.0.2. They were run in hoosh's AGNOS build under mirshi, which runs AGNOS programs on Linux, and not on the kernel. In a hoosh that runs in `/` they
+  refuse every file, as on Linux.
+- **`szal_math_eval` gives every digit of its result,** where it rounded to ten decimals. `0.1+0.2` is `0.30000000000000004` and was `0.3`, `4.35*100` is
+  `434.99999999999994` and was `435`, and `1/3` has 16 digits. Round it where a person reads it.
+- **A negative number counts as an absent one.** `"timeout_ms": -1` for a step is the default, and `"bytes": -1` for `szal_byte_format` an error. `"max_bytes": 0` reads
+  nothing, where it was the default of 1 MiB. `szal_duration_format` says `0s` for fewer than 0 seconds.
+- **`szal_http` refuses a `HEAD` with a body.**
+- **The example in `README.md` and `hoosh.cyml` names the groups `conversion` and `encoding`,** where it named `json` and `math`, and says whom a group is for.
+  The known issues are why.
+
+### Known issues
+
+**One tool call can still end the gateway, or stop its tools,** here as in 3.0.2. A call has no limit in memory or in time, and in two tools none to how deep
+it goes. **Name a group in `[[mcp]] tools` only if you trust everybody who can call the gateway,** and one that is served without tokens is no exception. What
+is known of the five groups that are, on x86_64:
+
+- **`math`: a formula with about 2,840 parentheses, one inside the other, ends the gateway.** That is 3 KB, sent to `szal_math_eval`.
+- **`json`: a nested document can fill the memory, which ends the gateway too.** `szal_json_path` writes about 250 spaces before each element of such an answer. 2 MB
+  made an answer of 252 MB, and 1.7 GB of memory were gone for good. One call of 8.4 MB ended a gateway held to 8 GB, and one of 3 MB a gateway held to 2 GB.
+- **`json`: `szal_json_diff` holds up every other tool** for a time that grows with the square of the number of keys. Two objects of 80,000 keys, 2.7 MB in all, took
+  70 seconds on a busy machine. With 20 tool calls waiting for that one, `/v1/health` was answered only when it was done.
+- **All five: what a call takes of the memory is never given back,** so that enough large calls fill it. In what was tried a large call kept up to 58 times
+  what was sent, and one of `szal_json_path` more, the deeper its document is. `bote_echo`, which is there without `[[mcp]]` too, keeps a copy of what it is
+  sent: 244 calls of 8.3 MB ended a gateway held to 4 GB that had neither tokens nor a group of tools.
+
+And of four that need tokens:
+
+- **`flow`: a flow of about 8,200 steps, each waiting for the next, ends the gateway,** sent to `szal_flow_validate`. So does one call of `szal_flow_create` with
+  3.6 MB of empty steps, in a gateway held to 8 GB.
+- **`template`: `szal_text_replace`, `szal_text_join` and `szal_template_render` can stop all tools for good.** Where there is no room for the result, the call
+  never ends and no tool is answered after it. Once enough calls wait, nothing else is either. A request of 2 MB can ask for more than the 2 GiB that a result
+  may have.
+- **`process` and `net` hold up every other tool for as long as the caller likes:** a program that `szal_exec` starts, and the time that `szal_http` and
+  `szal_port_check` are told to wait.
+
+The repairs are szál's, and for the memory bote's. Both are on the [roadmap](docs/development/roadmap.md#open-upstream).
+[SECURITY.md](SECURITY.md#security-considerations) says the same to whoever runs a gateway.
+
+### Dependencies
+
+- **szál 2.4.0,** vendored: the tag's `dist/szal-mcp.cyr` byte for byte. `scripts/sync-szal.sh` renamed one of its functions since 2.12.4, and has no need to now.
+  The list of tools is the same. bote-core stays at 3.8.15, though szál was built against 3.9.0: the functions that the tools use are the same
+  in both, and 131 calls, at least one of each tool, were answered alike ([ADR 005](docs/decisions/005-mcp-via-bote.md#update-303-szál-240)).
+  What else changed in the tools is in [szál's CHANGELOG](https://github.com/MacCracken/szal/blob/2.4.0/CHANGELOG.md).
+
+### Tests
+
+- **`scripts/wire-smoke.py`** has 14 more checks, 12 of them in a new group, `tools`. Twelve of the 14 fail on 3.0.2. They take about a second.
+
+### Benchmarks
+
+**The three rows for MCP tools cost what they did,** within 3%. 75 rows, none new, run five times in turn with 3.0.2's on a busy machine and compared by the fastest
+run. The median is where it was, and no row of 50 ns or more is over 5% slower.
+
+**By time,** the run in `bench-history.csv` and `benchmarks.md` reads about 10% slower than 3.0.2's in the middle. That is the machine and not the release: it was busy
+(load average 5), and 3.0.2's run was made on a quiet one (0.2). Run in turn at the same load, 3.0.3's fastest runs are 0.4% off 3.0.2's in the middle.
+
 ## [3.0.2] — 2026-12-24
 
 **A quota that is used up is asked for once, and a capital letter no longer hides an embedder.** Two reports from agnosai, newer dependencies, and two

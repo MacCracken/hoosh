@@ -17,7 +17,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 |--------|-------|
 | **Language** | Cyrius (pin 6.7.24) |
 | **Source** | ~30,300 lines / 63 files (+ 3 vendored distlib bundles) |
-| **Binary** | ~2.8 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
+| **Binary** | ~2.9 MB (static ELF, x86_64, `CYRIUS_DCE=1`) |
 | **Dependencies** | 0 third-party — AGNOS distlibs (ai-hwaccel, tentib with rosnet + tyche, shabda and svara with their chain, cmdit, bote, majra, szál's MCP tools) + cyrius stdlib |
 | **Tests** | 6096 assertions, 362 groups, and 74 for the client bundle; 0 failures |
 | **Benchmarks** | 75 operations |
@@ -31,7 +31,7 @@ Multi-provider LLM routing, token budgets, caching, and cost tracking. OpenAI-co
 |---|------|--------|-------|
 | Source | 22,956 lines / 58 files | ~11,070 lines / 32 files | ~30,300 lines / 63 files |
 | Dependencies | 40+ crates | 0 third-party | 0 third-party |
-| Binary | ~5.1 MB | — | ~2.8 MB |
+| Binary | ~5.1 MB | — | ~2.9 MB |
 
 It has grown past what it replaced: models and speech in its own process, the tool and reasoning shapes of each provider, spans, and the memory of a request. The
 binary links the whole stdlib and the AGNOS libraries, and has only what is used of them (`CYRIUS_DCE=1`).
@@ -193,7 +193,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "3.0.2"
+tag = "3.0.3"
 modules = ["dist/hoosh-client.cyr"]
 ```
 
@@ -297,9 +297,13 @@ tokens = ["$HOOSH_TOKEN"]
 # MCP tools (2.12.1): szál's tool groups on /v1/tools/*, beside bote_echo; none by default.
 # Pure: conversion, encoding, json, math, state. A group that reaches the host (file, git, net,
 # process, system, hash, template, engine, flow, step) is registered only with [auth] tokens.
-# On AGNOS too since 2.12.3 (szál 2.3.3), where szál refuses the tools that take a path.
+# A tool that reads or writes a file is kept to the directory hoosh runs in, but follows a symlink there out of
+# it; run in `/`, it refuses every file. On AGNOS such tools work since 3.0.3, on 1.57.18 or later. A git tool
+# reads any repository that hoosh's user may.
+# One call can take all of the gateway's memory or time, or end it: name a group, a pure one too, only if you
+# trust every caller (SECURITY.md).
 # [[mcp]]
-# tools = ["json", "math"]
+# tools = ["conversion", "encoding"]
 
 # In-process ternary inference (2.11.0): a packed model tentib wrote, served with no socket.
 # One per process; tokens are bytes (V = 256); a reload of the same file loads nothing, and one of

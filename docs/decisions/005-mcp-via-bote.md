@@ -158,15 +158,49 @@ does not change.
   `docs/development/issues/2026-11-11-szal-mcp-does-not-build-for-agnos.md`.
   - **2.12.3: on AGNOS too.** szál 2.3.3 fixed it (the issue is archived there): `szal_exec` has an AGNOS path
     (`sys_spawn_argv`, its output through two pipes read in turn), and all 54 tools build on both targets. hoosh
-    vendors 2.3.3 and drops the exclusion and `mcp_szal_built`. On AGNOS szál refuses every tool that takes a path,
-    since AGNOS's syscall layer has no getcwd to confine to. szál's `consumer-check.sh` passes against hoosh 2.12.3,
-    speech libraries included: `REQ_NONE` is still the one shared name.
+    vendors 2.3.3 and drops the exclusion and `mcp_szal_built`. On AGNOS szál 2.3.3 refuses every tool that takes a
+    path, since the stdlib had no getcwd there to confine to ([3.0.3](#update-303-szál-240) ends that). szál's
+    `consumer-check.sh` passes against hoosh 2.12.3, speech libraries included: `REQ_NONE` is still the one shared name.
   - **2.12.4: one name changed on the way in.** cyrius 6.7.22's `lib/fs.cyr` has a private `_fs_entry` with seven
     parameters, and szál 2.3.3's has two, which stops the build. `scripts/sync-szal.sh` renames szál's to
-    `_szal_fs_entry` as it vendors the bundle. A szál release that renames it upstream makes the edit a no-op.
-- **What this leaves to kavach:** szál's own confinement holds:
-  - file tools stay in the working directory;
-  - `szal_exec` runs no shell and refuses `/` and `..` in a program's name;
-  - `szal_http` refuses loopback, link-local and RFC 1918 addresses.
+    `_szal_fs_entry` as it vendors the bundle. szál 2.4.0 has that name itself, and the edit is gone since 3.0.3.
+- **What this leaves to kavach:** szál confines its tools itself, as far as this goes (since 3.0.3):
+  - a tool that reads or writes a file refuses a path that leaves the directory hoosh runs in, as `szal_exec` does for its
+    `cwd`, but follows a symlink in there wherever it leads. In a hoosh that runs in `/` it refuses every file. A git tool's
+    `path` is not held to this: it is any repository that hoosh's user may read;
+  - `szal_exec` runs no shell and refuses `/` and `..` in a program's name. The program may do what hoosh's user may;
+  - `szal_http` refuses loopback, link-local and RFC 1918 addresses, but looks at the address in the URL and not at the one
+    behind a name: a name that leads to such an address is asked. `szal_port_check`, in the same group, refuses no address.
 
   A sandbox around the host groups is still kavach's (ADR 006).
+
+## Update (3.0.3): szál 2.4.0
+
+The bundle is szál 2.4.0's, the tag's byte for byte. The transport, the groups and `tools/list` are as they were.
+
+- **bote-core stays at 3.8.15.** szál 2.4.0 was built against 3.9.0. The bundle names eleven of bote-core's functions, and the
+  code of each is the same in both. 131 calls, at least one of every tool, had the same answers with either, but for a random
+  token and the uptime.
+- **What a program is given.** Its standard input is empty, no signal is blocked in it, `SIGPIPE` is at its default, and nothing else
+  that hoosh has open goes along. Through 3.0.2 it had hoosh's standard input, `SIGHUP`, `SIGINT` and `SIGTERM` blocked, and
+  `SIGPIPE` ignored. hoosh's sockets were kept from it since 2.15.5, but for one that a library had opened a moment before.
+- **One call at a time still.** A tool that runs long holds up the others, each with its worker. `szal_exec` has no limit in time: szál
+  takes a `timeout_ms` and does not enforce it. Nor have the tools that a large input keeps busy (next point). What ended with 2.4.0 is a
+  program that never came back because its error output was not read.
+- **A call has no limit in memory or in time, and one can end the gateway,** in 2.3.3 and in 2.4.0. The groups' line is drawn at what
+  reaches the host. `json` and `math` do not, so they are served without tokens all the same, and each has a tool that can end the
+  gateway in one call. [SECURITY.md](../../SECURITY.md#security-considerations) has the numbers and what to do.
+  - **Depth:** `szal_math_eval` goes one level down for each parenthesis, and `szal_flow_validate` for each step that waits for another.
+    About 2,840 of the first or 8,200 of the second overflow the stack of 1 MiB that a worker has, on x86_64. Of the other tools, the
+    ones that recurse stop at a depth of their own or at the JSON parser's.
+  - **Memory:** `szal_json_path` indents its answer, so a document nested 125 deep comes back about 125 times as long, and
+    `szal_flow_create` writes about 360 bytes for each step, an empty one of three bytes too. An allocation that fails in either ends
+    the gateway. In `szal_text_replace`, `szal_text_join` and `szal_template_render` the stdlib's string builder ends the worker's
+    thread instead, which still holds the lock of `mcp_dispatch`: no tool is called again.
+  - **Time:** `szal_json_diff` looks each key of one object up in the other from its start. `szal_template_render` looks for the end of each
+    `{{` up to the end of the text, and `szal_text_replace` and `szal_text_split` compare what they look for at each byte. Each grows with the
+    square of what it is given.
+- **On AGNOS the tools that read or write a file work,** on 1.57.18 or later: `szal_file_read`, `szal_file_write`, `szal_dir_list`,
+  `szal_sha256`, `szal_cwd` and `szal_exec` with a `cwd` were run in hoosh's AGNOS build under mirshi, which runs AGNOS programs on
+  Linux, and not on the kernel.
+- **What a call keeps on the heap** is in [ADR 013](013-request-memory.md#what-is-left-is-a-librarys).

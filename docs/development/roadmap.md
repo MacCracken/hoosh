@@ -8,7 +8,7 @@
 
 | | Release | What it is |
 |---|---|---|
-| **Now** | [3.0.2](../../CHANGELOG.md) | a spent quota asked for once, and newer dependencies |
+| **Now** | [3.0.3](../../CHANGELOG.md) | szál 2.4.0: a bad `szal_base64` call ended the gateway, and `szal_http` could reach its machine and its files |
 | **Next** | [3.0.x](#30x--fixes-that-break-nobody) | fixes that break nobody |
 | **Then** | [3.1.0](#310--structured-output) | structured output: `response_format`, `stop` |
 | | [3.2.0](#320--long-agent-turns) | long agent turns: signed thinking, and a word when something was left out |
@@ -29,7 +29,7 @@
 
 ## 3.0.x — fixes that break nobody
 
-### 3.0.3 — storage on, and still quick
+### 3.0.4 — storage on, and still quick
 
 Only a gateway with `[[storage]]` or `[audit]` notices.
 
@@ -37,7 +37,7 @@ Only a gateway with `[[storage]]` or `[audit]` notices.
   settle: how much a crash may lose, and AGNOS, which has no second thread to write with. *M*
 - **`GET /v1/audit` verifies outside the lock,** and a start reads the newest `max_entries` rows, not all of them. *M*
 
-### 3.0.4 — what is tested and shipped
+### 3.0.5 — what is tested and shipped
 
 - **aarch64 in CI:** a cross-build with the unit suite and the wire test under qemu. tentib's workflow has the job to copy. *S*
 - **aarch64 and AGNOS binaries in each release,** once CI runs them. The AGNOS one is built today and thrown away, and the AGNOS image needs
@@ -126,7 +126,7 @@ aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 
 |---|---|---|---|
 | **svara** | a context that can be used again, and a render that its sink can stop | one context for each worker, and hoosh's copy of the render loop goes | filed 2026-12-23 |
 | **ai-hwaccel** | a device's profile and a model's metadata that take an allocator, as its planner does since 2.5.7; another name for its private `_hex_digit`, which hides patra's | the request arena for `simulate` and `model-format`, which keep 184 and 208 bytes ([ADR 013](../decisions/013-request-memory.md#what-is-left-is-a-librarys)); the warning goes from `cyrius.cyml` and the build | not asked for yet |
-| **szál** | a child that closes the descriptors and resets the signal mask it inherits | a new vendored bundle | filed 2026-12-23 |
+| **szál** | limits for one call, without which it ends the gateway or stops its tools ([SECURITY.md](../../SECURITY.md#security-considerations)): to how deep `szal_math_eval` and `szal_flow_validate` go; to the size of an answer, for `szal_json_path`, `szal_flow_create`, `szal_text_replace`, `szal_text_join` and `szal_template_render`; and `szal_json_diff`, `szal_template_render`, `szal_text_replace` and `szal_text_split` in a time that does not grow with the square of the input; and a `timeout_ms` that `szal_exec` enforces. Two of the worst, `math` and `json`, are groups that need no token | a new vendored bundle, checks in the wire test, and `SECURITY.md`, `README.md`, `hoosh.cyml` and `mcp.cyr` say what is left | found 2026-12-26, not asked for yet |
 | **cyrius** | RSA client keys, and the whole chain, for mutual TLS | the limit leaves the documents ([ADR 004](../decisions/004-auth-and-security.md)) | open there since 2026-10-08, no version |
 
 ### Planned there
@@ -138,7 +138,7 @@ aarch64 and AGNOS, and one test of 5479 failed: a stream's silence, which 3.0.1 
 | **tentib** | a token table in the model file | models that are not byte-level ([ADR 014](../decisions/014-in-process-ternary-inference.md)) | waits for a model somebody wants served |
 | **tentib** | the 2-bit store as public API | an opt-in for large models: a quarter of the memory, at 2.1 times the decode time once its first item is done and 8.1 before | planned for 1.5.x |
 | **tentib** | model handles | more than one tentib route, and no memory kept by a model that was replaced | collected for its 2.0.0 |
-| **bote** | a handler ABI that passes an allocator, then szál's handlers | the request arena in the tool path | its 4.0; none planned |
+| **bote** | a handler ABI that passes an allocator, then szál's handlers | the request arena in the tool path: a tool call keeps nothing any more, where enough large ones fill the memory now ([SECURITY.md](../../SECURITY.md#security-considerations)) | its 4.0; none planned |
 
 ### Takes a key to find out
 

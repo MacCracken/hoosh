@@ -130,8 +130,57 @@ within 14 days of confirmation.
   and sixteen of them the gateway. A connection that says nothing still holds
   one for its 5 seconds: put a proxy in front of a gateway that strangers can
   reach.
-- **Programs that a tool starts** (`[[mcp]] tools`) are given none of the
-  gateway's sockets (2.15.5).
+- **Programs that a tool starts** (`[[mcp]] tools`) are given nothing that the
+  gateway has open: its sockets since 2.15.5, and its standard input and a
+  socket that a library opened a moment before since 3.0.3.
+- **What an MCP tool reaches** (szál's, `[[mcp]] tools`, none by default). A
+  tool that reads or writes a file is kept to the directory hoosh runs in, but
+  follows a symlink there out of it, and a git tool reads any repository that
+  hoosh's user may. `szal_http` refuses a loopback, link-local or
+  RFC 1918 address, but not a name that leads to one. `szal_port_check`, in the
+  same group `net`, refuses none of them: it says of any IPv4 address, this
+  machine's and its network's too, whether a port is open. A program that
+  `szal_exec` starts is kept from nothing that hoosh's user may do, and
+  `szal_env_get` reads hoosh's environment, a provider's key in it too.
+- **One tool call can still end the gateway, or stop its tools** (3.0.2 and
+  3.0.3). A call has no limit in memory or in time, and in two tools none to how
+  deep it goes. **Name a group in `[[mcp]] tools` only if you would let every
+  caller end the gateway.** Without tokens that is whoever can reach it:
+  `conversion`, `encoding`, `json`, `math` and `state` are served without them
+  too. What is known, on x86_64:
+  - **The stack is full,** and the gateway ends. `szal_math_eval` (`math`) needs
+    about 2,840 parentheses one inside the other for it, a request of 3 KB, and
+    `szal_flow_validate` (`flow`) about 8,200 steps, each waiting for the next.
+  - **The memory is full,** and the gateway ends. `szal_json_path` (`json`) writes
+    about 250 spaces before each element of a nested document: 2 MB made an
+    answer of 252 MB and took 1.7 GB, and one call of 8.4 MB ended a gateway held
+    to 8 GB. `szal_flow_create` (`flow`) needs 3.6 MB of empty steps for that.
+    What a call takes is never given back, so many calls do it with any group. The
+    other tools that need no token kept up to 58 times what a large call sent, in
+    what was tried. `bote_echo`, which is there without `[[mcp]]` too, keeps a copy
+    of what it is sent.
+  - **There is no room for a result,** and no tool is answered after that call.
+    Once enough calls wait, nothing else is either. A request of 2 MB to
+    `szal_text_replace`, `szal_text_join` or `szal_template_render` (`template`)
+    can ask for more than the 2 GiB that a result may have.
+  - **A call is slow,** and every other tool waits for it, and the gateway too
+    once enough calls wait. `szal_json_diff` (`json`) took 70 seconds for two
+    objects of 80,000 keys, 2.7 MB in all, on a busy machine, and
+    `szal_template_render` 13 seconds for 100 KB of `{`. Both take about four
+    times as long for twice as much. A program that `szal_exec` starts (`process`)
+    may run for ever, and `szal_http` and `szal_port_check` (`net`) wait as long as
+    their caller says.
+
+  The repairs are szál's, and for the memory bote's
+  ([roadmap](docs/development/roadmap.md#open-upstream)).
+- **What the tools let through until 3.0.3:** with `encoding`, a group that is
+  served without tokens too, one `szal_base64` call with input that is not
+  base64 ended the gateway. With `net`, `szal_http` asked a private address that
+  was written another way (`http://127.1/`) or was IPv6's (`http://[::1]/`), and
+  sent a file that the gateway could read when the request's body was `@` and
+  its path. With `process`, a program that filled its error output first held up
+  every tool call after it, and the whole gateway once those had taken all its
+  workers.
 - **Request parsing**: request bodies are read by hand-written byte scanners
   (`jsonlite.cyr`, `reqparse.cyr`), not a general JSON parser. The fuzz
   targets in `fuzz/` run in CI, and a body is capped at 8 MiB unless

@@ -221,8 +221,17 @@ releases:
     since 3.0.2: `placement` keeps nothing, where the same sweep of 3.0.1 found 1,544 to 1,920 bytes, and `cost` nothing, for 2,984.
   - **svara:** speech's 5,440 bytes, whatever the length: a synthesis context and its filters. `svara_synthctx_save` and `_restore`
     keep a voice's state; they do not clear it.
-  - **An MCP tool's own allocations** ([ADR 005](005-mcp-via-bote.md)): `szal_math_eval` keeps about 1.6 KB a call, and bote keeps its
-    copy of a call's arguments, since a handler may keep it. bote's handler ABI (`fn(args, claims)`) passes no allocator.
+  - **An MCP tool's own allocations** ([ADR 005](005-mcp-via-bote.md)), and bote's copy of a call's arguments, since a handler may keep
+    it. bote's handler ABI (`fn(args, claims)`) passes no allocator. A call keeps, by `alloc_used()` with szál 2.4.0 in 3.0.3:
+    - `szal_math_eval` 1.1 to 1.8 KB for a short formula, and `szal_uuid` 38 KB for 100 ids;
+    - the tools of the groups that need no token up to 58 times what was sent, for calls of about 2 MB, but for `szal_json_path`. The 58 are a formula
+      such as `1+1+1` of 2.1 MB in `szal_math_eval`; one of 2.0 MB keeps 43 times its size, since a list that is full doubles. `szal_json_path` indents its
+      answer, and so keeps more the deeper the document is: 57 to 65 times for numbers in five lists, one inside the other, and 850 times
+      for 2 MB nested 125 deep. `szal_flow_create`, which needs a token, keeps 7.6 KB for each step, an empty one too.
+      `bote_echo` keeps bote's copy of its arguments and no more;
+    - `szal_exec` 134 KB, as each program that a tool starts does, for the 64 KiB it reads of either output; `szal_git_status` starts two;
+    - `szal_sha256` and `szal_wc` of a file 1 MiB, however small the file is. `szal_file_read` did too through 3.0.2, and keeps about 6 KB for a
+      file of 4 bytes now, and three times the file for one of 100,000.
 
 **2.15.3: and with what is off by default.** The sweep ran with `[dlp]` off, and so did not see that the scan's copy of the body, with its
 escapes decoded, was on the heap: every request scanned kept as many bytes as its body had. It is in the request arena, and the sweep runs
@@ -317,5 +326,6 @@ made. It stays an option for later, behind an audit of every lazy initialization
 
 - CHANGELOG 2.10.0 (the measurements), 2.10.3 (the arena, the stream, the boundary), 2.11.2 (the rest, and the
   recycling), 2.15.1 (the semantic index), 2.15.2 (every other endpoint), 2.15.3 (the DLP scan), 2.15.5 (the closeout
-  audit), 3.0.2 (the planner and the price list), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread request buffer).
+  audit), 3.0.2 (the planner and the price list), 3.0.3 (szál's tools), 2.9.3 (`_remote_arena`), 2.5.11 (the per-thread
+  request buffer).
 - ADR 011 (the worker pool and its jobs).

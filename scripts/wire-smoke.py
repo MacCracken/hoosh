@@ -80,7 +80,11 @@ on the raw bytes, which also refuses a body that is not UTF-8.
   inbound   (2.15.5) a request read whole and within its time: a head in pieces, one that is as long as may be and one longer,
             a body that does not come, with a token and without, 16 connections that say nothing, a preflight's memory, and
             a process with no descriptor left.
-  programs  (2.15.5) a program that a tool starts has none of the gateway's sockets.
+  programs  (2.15.5) a program that a tool starts has none of the gateway's sockets, nor its standard input, blocked signals or
+            ignored SIGPIPE (3.0.3).
+  tools     (3.0.3) what a client gives one of szál's tools: input that is no base64 ends an answer and not the gateway; a program
+            that fills its error output first leaves the other tools free; this machine's address is refused in five ways of
+            writing it; and a body is sent as it is, not the file that it names.
   gemini    (2.13.2) a tool loop on a Gemini route, against a stub with Google's rules, over TLS and plain HTTP: the call
             and its result go as functionCall and functionResponse, with the call's thought signature, from the client
             or from hoosh's memory; a tool's words are never the user's.
@@ -344,7 +348,7 @@ def trusting(crt):
 
 
 class Gateway:
-    def __init__(self, binary, cfg_body, env=None, probe_secs=0, trust=None):
+    def __init__(self, binary, cfg_body, env=None, probe_secs=0, trust=None, stdin=None):
         self.probe_secs = probe_secs
         probe = Server(("127.0.0.1", 0), ErrorStub)
         self.port = probe.server_address[1]
@@ -355,7 +359,7 @@ class Gateway:
         self.write_config(cfg_body)
         self.log = open(os.path.join(self.tmp.name, "gateway.log"), "w")
         self.proc = subprocess.Popen((trusting(trust) if trust else []) + [binary, "serve", "-p", str(self.port), "-c", self.cfg],
-                                     stdout=self.log, stderr=self.log, env={**os.environ, **(env or {})})
+                                     stdin=stdin, stdout=self.log, stderr=self.log, env={**os.environ, **(env or {})})
         atexit.register(self.kill)                  # a test that gives up leaves no gateway behind
         for _ in range(100):
             try:
@@ -5255,10 +5259,10 @@ def run_inbound(binary):
 
 
 def run_programs(binary):
-    """2.15.5: a program that a tool starts gets none of the gateway's sockets."""
+    """2.15.5: a program that a tool starts gets none of the gateway's sockets. 3.0.3: nor its standard input, nor its signals."""
     print("programs")
     slow = Slow()
-    gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process"]\n\n' + slow.route)
+    gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process"]\n\n' + slow.route, stdin=subprocess.PIPE)
 
     def post(path, doc):
         data = json.dumps(doc).encode()
@@ -5298,6 +5302,12 @@ def run_programs(binary):
         time.sleep(0.2)                  # it has opened and closed its libraries
         has = [os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd") if int(n) > 2] if pid else ["no program"]
         check(not has, f"a program has nothing of the gateway's open ({sorted(has)})")
+        reads_from, masks = os.readlink(f"/proc/{pid}/fd/0") if pid else None, {}
+        if pid:
+            with open(f"/proc/{pid}/status") as f:
+                masks = {k: int(v, 16) for k, v in re.findall(r"^(Sig(?:Blk|Ign)):\s*(\w+)$", f.read(), re.M)}
+        check(reads_from == "/dev/null", f"nor its standard input ({reads_from})")
+        check(masks.get("SigBlk") == 0 and masks["SigIgn"] & (1 << (signal.SIGPIPE - 1)) == 0, f"no signal is blocked in it, nor SIGPIPE ignored ({masks})")
         slow.go.set()
         reads.join()
         waits.join()
@@ -5315,6 +5325,69 @@ def run_programs(binary):
         slow.go.set()
         gw.stop()
         slow.server.shutdown()
+
+
+def run_tools(binary):
+    """3.0.3 (szál 2.4.0): input that is no base64 does not end the gateway, a program that fills its error output does not hold up the
+    next tool, szal_http refuses five spellings of this machine's address, and it sends a body that names a file as it is."""
+    print("tools")
+
+    def call(gw, tool, **arguments):
+        """The text that a tool answers, or what became of the connection."""
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        try:
+            return (strict(gw.ask("POST", "/v1/tools/call", body, {"Authorization": "Bearer k"})[2]) or {})["result"]["content"][0]["text"]
+        except (OSError, http.client.HTTPException, KeyError) as e:
+            return repr(e)
+
+    # `encoding` needs no token, so anybody who reaches the gateway could send this.
+    for text, says in (("!!!", "base64 decode error"), ("YQ", "base64 decode error"), ("/w==", "decoded bytes are not valid UTF-8"), ("YWJj", "abc")):
+        gw = Gateway(binary, '[[mcp]]\ntools = ["encoding"]\n')
+        try:
+            got = call(gw, "szal_base64", operation="decode", input=text)
+            check(got.startswith(says) and gw.proc.poll() is None, f"base64 {text}: {got[:80]}, and the gateway runs ({gw.proc.poll()})")
+        finally:
+            gw.stop()
+
+    took = []
+
+    class Takes(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            took.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"thanks")
+    stub = serve(Takes)
+    port = stub.server_address[1]
+    with tempfile.TemporaryDirectory() as folder:
+        # szal_http runs curl. This one knows a name, which leads to the stub: szál looks at the address in a URL, and not behind a name.
+        with open(os.path.join(folder, "curl"), "w") as f:
+            f.write(f'#!/bin/sh\nexec {shutil.which("curl") or "curl"} --resolve outside.test:{port}:127.0.0.1 "$@"\n')
+        os.chmod(f.name, 0o755)
+        secret = os.path.join(folder, "secret")
+        with open(secret, "w") as f:
+            f.write("a key")
+        gw = Gateway(binary, '[[auth]]\ntokens = ["k"]\n\n[[mcp]]\ntools = ["process", "net", "math"]\n', env={"PATH": folder + ":" + os.environ["PATH"]})
+        try:
+            for host in ("127.0.0.1", "u@127.0.0.1", "127.1", "2130706433", "[::ffff:127.0.0.1]"):
+                got = call(gw, "szal_http", url=f"http://{host}:{port}/", method="POST", body="x")
+                check(got.startswith("requests to private/internal addresses are blocked") and not took, f"http://{host}/ is refused ({got[:80]}, {took})")
+            got = strict(call(gw, "szal_http", url=f"http://outside.test:{port}/", method="POST", body="@" + secret).encode()) or {}
+            check(took == [b"@" + secret.encode()] and got.get("body") == "thanks", f"a body that names a file is sent as it is ({took}, {got})")
+            got = strict(call(gw, "szal_exec", command="sh", args=["-c", "head -c 200000 /dev/zero >&2; echo done"]).encode()) or {}
+            check(got.get("stdout") == "done\n", f"a program that fills its error output first runs to its end ({got.get('exit_code')}, {got.get('stdout')!r})")
+            got = call(gw, "szal_math_eval", expression="6*7")
+            check(got == "42", f"and the next tool answers ({got[:80]})")
+        finally:
+            for t in os.listdir(f"/proc/{gw.proc.pid}/task") if gw.proc.poll() is None else ():      # a program that did not end would hold the tool's worker
+                with open(f"/proc/{gw.proc.pid}/task/{t}/children") as f:
+                    for pid in f.read().split():
+                        os.kill(int(pid), signal.SIGKILL)
+            gw.stop()
+            stub.shutdown()
 
 
 class Broken:
@@ -7424,6 +7497,7 @@ if __name__ == "__main__":
     run_tentib(bin_path)
     run_inbound(bin_path)
     run_programs(bin_path)
+    run_tools(bin_path)
     run_lost(bin_path)
     run_rests(bin_path)
     run_tenants(bin_path)
