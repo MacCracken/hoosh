@@ -11,6 +11,7 @@
 > KB in 2.12.2). hisab no longer declares sakshi, so `cyrius deps` has no warning to ignore. Since then hisab went to
 > 3.6.0, and in 3.0.2 goonj to 2.4.0, naad to 2.3.6 and varna to 2.7.0. Fifteen texts in each voice are 3.0.1's to the byte.
 > In 3.0.5 shabda and shabdakosh went to 3.4.0, svara to 3.15.0 and hisab to 3.6.1. A text without a new word is 3.0.4's to the byte.
+> In 3.0.6 shabda went to 3.6.0 and shabdakosh to 3.5.0. The engine of decision 5 loads no dictionary any more, and takes 1.3 MB.
 
 > **Update (2.15.2):** no lock, and no copies. shabda 3.2.0 converts on any number of threads at once, each into its own allocator, and
 > svara has rendered on as many as share no context since 3.6.5. So decision 5's lock is left for building the engine, and requests are

@@ -5,6 +5,19 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.6] — 2026-12-30
+
+**A gateway that can speak takes 4 MB when it starts, from 21.** Only a gateway with a `svara` route changes. No config needs a
+change.
+
+### Changed
+
+- **`shabdakosh` 3.4.0 → 3.5.0 and `shabda` 3.4.0 → 3.6.0.** The English dictionary is no longer loaded when the gateway starts. Each
+  word is looked up in the program's own data. After 16 requests for speech the gateway takes 11 MB, from 27.
+  - Every answer is the same to the byte: 16 of 16, in two voices.
+  - A request for speech that finds no memory gets an error. It could end the gateway.
+  - The binary is 3.38 MB (3.26).
+
 ## [3.0.5] — 2026-12-30
 
 **Speech says the common words right.** Only `POST /v1/audio/speech` through a `svara` route changes. No config needs a change.

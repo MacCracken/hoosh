@@ -4,8 +4,8 @@ commit	c6418ec607b4bf8033d91e7236012326290b39aa	goonj	https://github.com/MacCrac
 commit	0779b4d8f6cf7f5c8fa9500424231070a6c9c5d7	hisab	https://github.com/MacCracken/hisab.git	3.6.1
 commit	e95578524b475d3364fd485d53d0e76af56de880	naad	https://github.com/MacCracken/naad.git	2.3.6
 commit	af2bb1a98f31d6447ff2ea4b937dcb92acc543cb	rosnet	https://github.com/MacCracken/rosnet	1.4.1
-commit	047821ebb61b779a550a5c2e2296581e3fa7ea0c	shabda	https://github.com/MacCracken/shabda.git	3.4.0
-commit	4179fd8375c78eb0b36aec38d41e973383de001a	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.4.0
+commit	04ccc4ca6374da3af1c82b6d5519c2778423a4e9	shabda	https://github.com/MacCracken/shabda.git	3.6.0
+commit	8164a4d0df6f3d1be9233c886bb3c2d2e084f7d7	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.5.0
 commit	3ce073b02b9640ef645c3990c3a5b5def8dc1672	svara	https://github.com/MacCracken/svara.git	3.15.0
 commit	262cfd8cdfb21c5130cb058eb2264cb10906eaac	tentib	https://github.com/MacCracken/tentib	1.5.2
 commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche	1.2.2
@@ -66,8 +66,8 @@ e66e0d3c1886cfc2b56551f8a7530a7a88647e3d0bc787c56974420259d903af  lib/result.cyr
 a63f3ba43ba853740ca15a36b6d70768ec0c2f7e98ab8f67a30b28fc8bf1390e  lib/rosnet.cyr
 55e87116852324fb2d01db9d3b557f6576225959b3762a8d19f1a6e20c108ca5  lib/sakshi.cyr
 7f6f5cdc8041047ae451b2a4f8f3baf6b678fd2966ae2e250fdd8dde2d4269b2  lib/sandhi.cyr
-71b82fe6d49bf39d3cb8952e6f90bd01cb94f23073697c91c1087f62abd6e459  lib/shabda.cyr
-9044c7c13d7dc2f92793cdb37b66411612e392d23e8eef39c9476f25ac612892  lib/shabdakosh.cyr
+c1b8e682096fb99b8a4dab4998036ecb626e920752e16bd5a73ddae7f748a325  lib/shabda.cyr
+d9c6fe0d45659e30f15a48d8b0138fde9e0ce9b93e42c789f089678761418cad  lib/shabdakosh.cyr
 41bdb1f8e19d3d11134116166ac23cab9eb5710af4b0fab6cce91d5149d7bfbd  lib/sigil.cyr
 c0664f69cd1f5b04c4b971e6a3f9ecb0e74ec1fd9be2849d1c1aae57c4095d11  lib/simd.cyr
 e544c6dbc67c9a23b2bb1848a7faaa4fc63c90154e3f10b9982f7431357da522  lib/slice.cyr

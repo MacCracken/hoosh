@@ -121,13 +121,13 @@ modules = ["dist/varna.cyr"]
 [deps.shabdakosh]
 optional = true
 git = "https://github.com/MacCracken/shabdakosh.git"
-tag = "3.4.0"
+tag = "3.5.0"
 modules = ["dist/shabdakosh.cyr"]
 
 [deps.shabda]
 optional = true
 git = "https://github.com/MacCracken/shabda.git"
-tag = "3.4.0"
+tag = "3.6.0"
 modules = ["dist/shabda.cyr"]
 
 # MCP protocol core (bote) — JSON-RPC 2.0 registry/dispatcher, powers
