@@ -221,14 +221,14 @@ Read 2026-12-22. None of it was tried on api.openai.com.
 
 ## Speech — `src/lib/svara_local.cyr`
 
-- **The synthesis and its arithmetic are svara's** (3.14.0, `dist/svara.cyr`): `svara_sequence_render` and
+- **The synthesis and its arithmetic are svara's** (3.15.0, `dist/svara.cyr`): `svara_sequence_render` and
   `svara_seq_crossfade` (the stress pitch ×1.10 / ×1.05, the durations' stress and cluster scales, the crossfade
   fractions `SV_SEQ_MIN_CF` / `SV_SEQ_MAX_CF` over the coarticulation resistances, the 50 ms transition window, the
   sigmoid fade), and `svara_synthctx_synthesize` for each phoneme. svara cites its own sources (its ADR 0004, the
   coarticulation model, and ADR 0005, the formant data). hoosh streams the crossfade: a fade-in reaches back at most
   `min(cf_prev, len)` samples, so output older than the longest is final. The suite checks it against
   `svara_seq_crossfade`, bit for bit. [ADR 016](decisions/016-in-process-speech-through-svara.md).
-- **Grapheme to phoneme is shabda's** (3.2.0): its dictionary (shabdakosh's, from CMUdict) and rules, syllables and
+- **Grapheme to phoneme is shabda's** (3.4.0): its dictionary (shabdakosh's, from CMUdict) and rules, syllables and
   prosody.
 - **The request and the `pcm` format**: OpenAI's API reference, *Create speech* (`POST /v1/audio/speech`): `model`,
   `input` (up to 4096 characters), `voice`, `response_format`, `speed` (0.25 to 4.0), `stream_format`,

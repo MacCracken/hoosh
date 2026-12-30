@@ -193,7 +193,7 @@ health check. It waits for its answer, returns error codes and never aborts; str
 ```toml
 [deps.hoosh]
 git = "https://github.com/MacCracken/hoosh"
-tag = "3.0.4"
+tag = "3.0.5"
 modules = ["dist/hoosh-client.cyr"]
 ```
 

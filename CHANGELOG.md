@@ -5,6 +5,20 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.5] — 2026-12-30
+
+**Speech says the common words right.** Only `POST /v1/audio/speech` through a `svara` route changes. No config needs a change.
+
+### Changed
+
+- **`shabdakosh` and `shabda` 3.2.0 → 3.4.0.** The dictionary has 22,985 words, 10,617 before. "heard", "eyes", "nothing" and
+  "Wednesday" were missing, and were guessed from their spelling. In 31 texts that had no part in choosing the words, 1.2 % of
+  the running words have a wrong sound, from 7.4 %.
+  - A text whose words were all there before is the same to the byte: 5 of 12 sentences in each of two voices. The other
+    seven have words that are new, and are up to 0.11 seconds longer or shorter.
+  - The binary is 3.26 MB (2.88), and the first request that speaks waits about 15 ms longer for the dictionary.
+- **`svara` 3.14.0 → 3.15.0 and `hisab` 3.6.0 → 3.6.1.** Neither moves a sample on x86_64.
+
 ## [3.0.4] — 2026-12-27
 
 **None of the tool calls known to end the gateway, or to stop its tools for good, does so any more.** This release takes szál 2.4.1, whose 54 tools `[[mcp]] tools` offers, and nothing

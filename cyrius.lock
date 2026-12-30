@@ -1,12 +1,12 @@
 commit	8211f44a6004c860169d7ffa80087e1718d780be	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel	2.6.0
 commit	dd4e1a94b6ae9a80b5f7e7d25ffdd7d49a04aa01	cmdit	https://github.com/MacCracken/cmdit	1.5.3
 commit	c6418ec607b4bf8033d91e7236012326290b39aa	goonj	https://github.com/MacCracken/goonj.git	2.4.0
-commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab.git	3.6.0
+commit	0779b4d8f6cf7f5c8fa9500424231070a6c9c5d7	hisab	https://github.com/MacCracken/hisab.git	3.6.1
 commit	e95578524b475d3364fd485d53d0e76af56de880	naad	https://github.com/MacCracken/naad.git	2.3.6
 commit	af2bb1a98f31d6447ff2ea4b937dcb92acc543cb	rosnet	https://github.com/MacCracken/rosnet	1.4.1
-commit	9a57f927a59a6c5dc026bb724d10ef4deb53cb28	shabda	https://github.com/MacCracken/shabda.git	3.2.0
-commit	1a67a1259bfc8470f93ef3fa7d9de3cb0483fbc4	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.2.0
-commit	0f34b90872eea94cd47c56e99233546066bd22b7	svara	https://github.com/MacCracken/svara.git	3.14.0
+commit	047821ebb61b779a550a5c2e2296581e3fa7ea0c	shabda	https://github.com/MacCracken/shabda.git	3.4.0
+commit	4179fd8375c78eb0b36aec38d41e973383de001a	shabdakosh	https://github.com/MacCracken/shabdakosh.git	3.4.0
+commit	3ce073b02b9640ef645c3990c3a5b5def8dc1672	svara	https://github.com/MacCracken/svara.git	3.15.0
 commit	262cfd8cdfb21c5130cb058eb2264cb10906eaac	tentib	https://github.com/MacCracken/tentib	1.5.2
 commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche	1.2.2
 commit	837ae84dc609d81e9d2bdd6375d318c98c66e29b	varna	https://github.com/MacCracken/varna.git	2.7.0
@@ -47,7 +47,7 @@ c3b520d8ef06b021ab3fc3feb8fbb8aa4d4d37b139bf93d95ccc2425dc5e776e  lib/fs.cyr
 a5f3b4bb3b70c7c988964682c18bfc9ddde045a7b4e430e3a6cf2223d07949d0  lib/hashmap.cyr
 8a4b5382b48e83eea6243209168e3da96214454d0f35a94feaa5e30eb416dbc3  lib/hashmap_fast.cyr
 fec918f10da3d3614fd0797a6ad35cd00165247f1344826c7c5ea358fb66d65a  lib/hashseed.cyr
-70ebf3fd31abeffa694ef6ea2ba2bf7e6e708eeae968c26ec5ab3f35ee180983  lib/hisab.cyr
+a5b1535aea43a09aaf24b99b9838a672c694f5be6938df015afed37ffc500b82  lib/hisab.cyr
 2e5fb35b7e735d97ee129bb5904fe722378b59a4a5a138022d9f27f16fa9af03  lib/http.cyr
 f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
 21eb285295ceb33162b516cdaf87b5861bbb8ce821e1b22dd9f8ff31198f3a5b  lib/keccak.cyr
@@ -66,14 +66,14 @@ e66e0d3c1886cfc2b56551f8a7530a7a88647e3d0bc787c56974420259d903af  lib/result.cyr
 a63f3ba43ba853740ca15a36b6d70768ec0c2f7e98ab8f67a30b28fc8bf1390e  lib/rosnet.cyr
 55e87116852324fb2d01db9d3b557f6576225959b3762a8d19f1a6e20c108ca5  lib/sakshi.cyr
 7f6f5cdc8041047ae451b2a4f8f3baf6b678fd2966ae2e250fdd8dde2d4269b2  lib/sandhi.cyr
-e731cf3f87e360ed9e3a061c1a9f3867613a845a25837e45ab6904dbfa87316a  lib/shabda.cyr
-563c68d07f47074ddfe3d22c04e1c0950570ded138eb807866633c63a0d77157  lib/shabdakosh.cyr
+71b82fe6d49bf39d3cb8952e6f90bd01cb94f23073697c91c1087f62abd6e459  lib/shabda.cyr
+9044c7c13d7dc2f92793cdb37b66411612e392d23e8eef39c9476f25ac612892  lib/shabdakosh.cyr
 41bdb1f8e19d3d11134116166ac23cab9eb5710af4b0fab6cce91d5149d7bfbd  lib/sigil.cyr
 c0664f69cd1f5b04c4b971e6a3f9ecb0e74ec1fd9be2849d1c1aae57c4095d11  lib/simd.cyr
 e544c6dbc67c9a23b2bb1848a7faaa4fc63c90154e3f10b9982f7431357da522  lib/slice.cyr
 7880134d88fee3b04f697dfda6adf239cf954cfd09bcec15bbe6bff9db71c51d  lib/str.cyr
 9a5f2dd92226a6cd311e8381e1e31cc969f07d2eb8a49dd23e82d00dcbde484b  lib/string.cyr
-6c407825f36c177c7d341ca9cb4705cbc23ad6451d10d453ba1f06e7fc77e0ac  lib/svara.cyr
+e2797954b4b92ab4e60ae2f43f68f7b7c59207c6e708a85b45b2d6e97fb55994  lib/svara.cyr
 9045b8afac33c04f3b6b104a0ae7c80cea1333235050462ddbdd83325f4ce62e  lib/sync.cyr
 f017195723f2bae10a661d320530f92c24e5496721b9034ecf1a13f041dc137c  lib/sync_macos.cyr
 03da6961a2e6409969dc8f806e03c95a0511ce74a61e637c27bc4b98f4dfd2bc  lib/sync_windows.cyr

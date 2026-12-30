@@ -8,7 +8,7 @@
 
 | | Release | What it is |
 |---|---|---|
-| **Now** | [3.0.4](../../CHANGELOG.md) | szál 2.4.1: no single tool call ends the gateway or stops its tools for good |
+| **Now** | [3.0.5](../../CHANGELOG.md) | speech says the common words right (shabdakosh and shabda 3.4.0) |
 | **Next** | [3.0.x](#30x--fixes-that-break-nobody) | fixes that break nobody |
 | **Then** | [3.1.0](#310--structured-output) | structured output: `response_format`, `stop` |
 | | [3.2.0](#320--long-agent-turns) | long agent turns: signed thinking, and a word when something was left out |
