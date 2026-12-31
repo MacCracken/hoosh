@@ -8,7 +8,7 @@
 
 | | Release | What it is |
 |---|---|---|
-| **Now** | [3.0.6](../../CHANGELOG.md) | the dictionary for speech is no longer loaded (shabdakosh 3.5.0, shabda 3.6.0) |
+| **Now** | [3.0.7](../../CHANGELOG.md) | the client bundle tells no memory and no safe connection from the errors they passed for |
 | **Next** | [3.0.x](#30x--fixes-that-break-nobody) | fixes that break nobody |
 | **Then** | [3.1.0](#310--structured-output) | structured output: `response_format`, `stop` |
 | | [3.2.0](#320--long-agent-turns) | long agent turns: signed thinking, and a word when something was left out |

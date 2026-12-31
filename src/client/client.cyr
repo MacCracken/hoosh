@@ -24,15 +24,17 @@ include "lib/vec.cyr"
 include "lib/bayan.cyr"
 include "lib/sandhi.cyr"
 
-# hooshc_error's answers.
+# hooshc_error's answers. A reason that is told apart later gets a number at the end: take one that is not known for a
+# failure.
 enum HooshcError {
     HOOSHC_OK          = 0;
     HOOSHC_NO_MEMORY   = 1;
     HOOSHC_BAD_REQUEST = 2;     # the client or the request is not whole: nothing was sent
-    HOOSHC_UNREACHABLE = 3;     # no answer: the connection, TLS, or an answer that is not HTTP or is past the limit
+    HOOSHC_UNREACHABLE = 3;     # no answer: the connection, or an answer that is not HTTP or is past the limit
     HOOSHC_TIMED_OUT   = 4;
     HOOSHC_REFUSED     = 5;     # an answer that is not 2xx: hooshc_status and hooshc_message say which and why
     HOOSHC_BAD_ANSWER  = 6;     # a 2xx whose body is not what was asked for
+    HOOSHC_UNSAFE      = 7;     # no safe connection (3.0.7): a certificate nobody vouches for, or no TLS spoken there
 }
 
 # ── the client ──
@@ -351,12 +353,26 @@ fn _hc_reply_new(a, error, status, message: Str): i64 {
     return p;
 }
 
+# A text as a bayan value, or 0: with HOOSHC_NO_MEMORY at `why` when that is all it lacked, else HOOSHC_BAD_ANSWER. The
+# reason comes from a parser's state of its own and not from bayan_json_last_error, which threads share. bayan's
+# messages for memory begin alike, by its word for bayan_json_v_parse_ctx_a.
+fn _hc_parse(a, text, len, why): i64 {
+    var state[48];              # bayan_json_parse_state_size(), which bayan keeps for whoever writes it so
+    store64(why, HOOSHC_BAD_ANSWER);
+    if (text == 0 || len <= 0) { return 0; }
+    var v = bayan_json_v_parse_ctx_a(a, &state, text, len);
+    if (v == 0) {
+        if (strstr(bayan_json_state_error(&state), "out of memory") == 0) { store64(why, HOOSHC_NO_MEMORY); }
+    }
+    return v;
+}
+
 # An answer's status and body as a reply record: refused with hoosh's own words, or its body as a value.
 fn _hc_answer(a, status, body, len): i64 {
     var p = _hc_reply_new(a, HOOSHC_OK, status, 0);
     if (p == 0) { return 0; }
-    var doc = 0;
-    if (body != 0 && len > 0) { doc = bayan_json_v_parse_buf_a(a, body, len); }
+    var why = 0;
+    var doc = _hc_parse(a, body, len, &why);
     store64(p + _HCP_DOC, doc);
     if (status < 200 || status > 299) {
         store64(p + _HCP_ERROR, HOOSHC_REFUSED);
@@ -365,19 +381,25 @@ fn _hc_answer(a, status, body, len): i64 {
         else { store64(p + _HCP_MESSAGE, _hc_str(doc, "error")); }
         return p;
     }
-    if (doc == 0) { store64(p + _HCP_ERROR, HOOSHC_BAD_ANSWER); }
+    if (doc == 0) { store64(p + _HCP_ERROR, why); }
     return p;
 }
 
-# A call's arguments as a value: an object, or 0 for a text that is not one, which a model can write. No text at all is
-# how some providers send a call without arguments.
-fn _hc_arguments(a, call): i64 {
+# A call's arguments as a value: an object, or 0 for a text that is not one, which a model can write, and with
+# HOOSHC_NO_MEMORY at `why` when there was no memory to read it. No text at all is how some providers send a call
+# without arguments.
+fn _hc_arguments(a, call, why): i64 {
+    store64(why, HOOSHC_OK);
     var f = _hc_in(call, "function", 0);
     var obj = _hc_in(f, "arguments", 0);
     if (obj != 0) { return obj; }
     var s = _hc_str(f, "arguments");
-    if (str_len(s) == 0) { return bayan_json_v_obj_new_a(a); }
-    var v = bayan_json_v_parse_buf_a(a, str_data(s), str_len(s));
+    if (str_len(s) == 0) {
+        obj = bayan_json_v_obj_new_a(a);
+        if (obj == 0) { store64(why, HOOSHC_NO_MEMORY); }
+        return obj;
+    }
+    var v = _hc_parse(a, str_data(s), str_len(s), why);
     if (v == 0) { return 0; }
     if (bayan_json_v_is_obj(v) == 0) { return 0; }
     return v;
@@ -408,8 +430,13 @@ fn hooshc_reply_a(a, status, body, len): i64 {
         return p;
     }
     var i = 0;
+    var why = 0;
     while (i < n) {
-        store64(args + i * 8, _hc_arguments(a, bayan_json_v_arr_get(calls, i)));
+        store64(args + i * 8, _hc_arguments(a, bayan_json_v_arr_get(calls, i), &why));
+        if (why == HOOSHC_NO_MEMORY) {
+            store64(p + _HCP_ERROR, HOOSHC_NO_MEMORY);
+            return p;
+        }
         i = i + 1;
     }
     store64(p + _HCP_CALLS, calls);
@@ -531,6 +558,8 @@ fn _hc_send(c, a, path: cstring, body: Str, fail): i64 {
     if (kind == SANDHI_OK) { return resp; }
     var why = HOOSHC_UNREACHABLE;
     if (kind == SANDHI_ERR_TIMEOUT) { why = HOOSHC_TIMED_OUT; }
+    if (kind == SANDHI_ERR_TLS) { why = HOOSHC_UNSAFE; }
+    if (kind == SANDHI_ERR_INTERNAL) { why = HOOSHC_NO_MEMORY; }       # sandhi's word for that, and for nothing else
     var said = 0;
     if (sandhi_http_err_message(resp) != 0) { said = str_from_a(a, sandhi_http_err_message(resp)); }
     store64(fail, _hc_reply_new(a, why, 0, said));

@@ -173,10 +173,13 @@ fn t_memory() {
         hooshc_assistant_reply(r, p);
         hooshc_tool_result(r, hooshc_call_id(p, 0), str_from("ok"));
         var s = hooshc_request_json(r);
+        # The answer is a good one, so memory is all that can be missing (3.0.7: it was called a bad answer).
+        if (hooshc_error(p) != HOOSHC_OK && hooshc_error(p) != HOOSHC_NO_MEMORY) { bad = bad + 1; }
         if (s != 0) {
-            # The one refusal nothing can show: a call's arguments that could not be read.
             if (hooshc_error(p) != HOOSHC_OK) { bad = bad + 1; }
-            if (c != 0 && hooshc_call_arguments(p, 0) != 0) { whole = 1; }
+            # Nor does the model's text pass for no JSON when it could not be read.
+            if (hooshc_call_arguments(p, 0) == 0) { bad = bad + 1; }
+            if (c != 0) { whole = 1; }
         } else {
             if (hooshc_request_error(r) == HOOSHC_OK) { bad = bad + 1; }
         }
@@ -184,6 +187,28 @@ fn t_memory() {
     }
     assert_eq(whole, 1, "with enough, it is whole");
     assert_eq(bad, 0, "with less, it is an error and no half of a request");
+    # What is wrong with an answer stays wrong with little memory, and never passes for whole: one of the two reasons.
+    var worse: i64[4];
+    worse[0] = "{\"choices\":[{\"message\":{\"content\":\"t\"}}]";
+    worse[1] = "{\"choices\":[]}";
+    worse[2] = "<html>";
+    worse[3] = "{\"out of memory\":}";
+    var k = 0;
+    var e = 0;
+    bad = 0;
+    while (k < 4) {
+        n = 0;
+        while (n < 200) {
+            reset_via(a);
+            test_allocator_fail_after(a, n);
+            e = hooshc_error(hooshc_reply_a(a, 200, worse[k], strlen(worse[k])));
+            if (e != HOOSHC_NO_MEMORY && e != HOOSHC_BAD_ANSWER) { bad = bad + 1; }
+            n = n + 1;
+        }
+        if (e != HOOSHC_BAD_ANSWER) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "a bad answer is one, with enough memory to read it");
     return 0;
 }
 
@@ -199,14 +224,15 @@ fn stub_run(n): i64 {
         var tag, fd = sock_accept(stub_fd);
         if (tag != 0) { return 1; }
         var len = 0;
-        # Every request here is one or two writes: read until the body the head announces is in, or there is no body.
+        # Every request here is one or two writes: read until the body the head announces is in, or there is no body. A
+        # client that wants TLS begins with a record of its own (22), and waits for an answer to it.
         while (len < 60000) {
             var k = sys_read(fd, stub_got + len, 60000 - len);
             if (k <= 0) { break; }
             len = len + k;
             store8(stub_got + len, 0);
             var g = memeq(stub_got, "GET", 3);
-            if (g == 1 || load8(stub_got + len - 1) == 125) { break; }
+            if (g == 1 || load8(stub_got + len - 1) == 125 || load8(stub_got) == 22) { break; }
         }
         if (stub_say != 0) { sys_write(fd, stub_say, strlen(stub_say)); }
         else { sleep_ms(1500); }
@@ -240,7 +266,7 @@ fn t_socket() {
     var arena = arena_allocator_growable(65536);
     var r = hooshc_request_new_a(arena, str_from("m"));
     hooshc_user(r, str_from("u"));
-    var th = thread_create(&stub_run, 6);
+    var th = thread_create(&stub_run, 8);
     stub_say = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hello\"}}]}";
     var p = hooshc_chat(c, r);
     _is(hooshc_text(p), "hello", "chat");
@@ -259,8 +285,20 @@ fn t_socket() {
     assert_eq(_got("GET /v1/models HTTP/1.1\r\n"), 1, "models: at its path");
     stub_say = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 21\r\n\r\n{\"status\":\"degraded\"}";
     assert_eq(hooshc_health(c), HOOSHC_REFUSED, "health: up, with no provider");
+    # A good answer that this side has no room for, though it has room to say so (3.0.7: it was nobody there).
+    stub_say = alloc(100100);
+    memset(stub_say, 32, 100100);
+    memcpy(stub_say, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", 43);
+    store8(stub_say + 100043, 0);
+    var tight = arena_allocator(65536);
+    assert_eq(hooshc_error(hooshc_list_a(tight, c)), HOOSHC_NO_MEMORY, "models: an answer larger than there is memory for");
     stub_say = "nonsense\r\n\r\n";
     assert_eq(hooshc_health(c), HOOSHC_UNREACHABLE, "health: something that is not HTTP");
+    # The same words to a client that asked for TLS: somebody is there, and there is no safe connection to them (3.0.7).
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, "https://127.0.0.1:");
+    str_builder_add_int(sb, stub_port);
+    assert_eq(hooshc_health(hooshc_new(str_builder_build(sb))), HOOSHC_UNSAFE, "health: no TLS where it is asked for");
     stub_say = 0;
     hooshc_timeouts(c, 1000, 300, 0);
     p = hooshc_chat(c, r);

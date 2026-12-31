@@ -30,6 +30,8 @@ synthesis and hardware detection.
 
 - A consumer goes from 13 dependencies to one, and from 6.3 MB to 2.2 MB of `lib/`.
 - The bundle's names are an interface now. `hooshc_` functions change in a major only.
+- A reason that is told apart later gets a code at the end, as `HOOSHC_UNSAFE` in 3.0.7, so a program takes a code that it does not
+  know for a failure.
 - `tests/client.tcyr` tests it alone, and `docs/examples/tool-loop.cyr` runs against a real gateway in
   `scripts/wire-smoke.py`, once for each provider shape.
 

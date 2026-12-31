@@ -5,6 +5,26 @@ All notable changes to hoosh are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [3.0.7] — 2026-12-31
+
+**The client says what was wrong.** Only `dist/hoosh-client.cyr` changes, and only which error a call that failed answers. The gateway is
+3.0.6's. No config needs a change.
+
+### Added
+
+- **`HOOSHC_UNSAFE`,** 7: there is no safe connection to the gateway. Nobody vouches for its certificate, or it speaks no TLS where the
+  address says `https`. This was `HOOSHC_UNREACHABLE`, so a certificate that had run out looked like a gateway that was down. A program
+  that asks for `HOOSHC_UNREACHABLE` by name and has an `https` address should ask for both.
+
+### Fixed
+
+- **No memory is `HOOSHC_NO_MEMORY` wherever it runs out.** Three places gave another reason:
+  - reading a good answer: `HOOSHC_BAD_ANSWER`. For a short one that was so at 30 of the 31 places where an allocator can give out;
+  - reading a tool call's arguments: no error at all, and the arguments looked like a text of the model's that is no JSON;
+  - the request itself, in sandhi: `HOOSHC_UNREACHABLE`.
+
+Found by kiran, which asks language models through the client.
+
 ## [3.0.6] — 2026-12-30
 
 **A gateway that can speak takes 4 MB when it starts, from 21.** Only a gateway with a `svara` route changes. No config needs a

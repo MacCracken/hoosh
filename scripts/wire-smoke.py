@@ -4506,7 +4506,10 @@ def run_client(binary):
             code, out = ask("gemini-refuse", "sesame")
             check(code == 1 and "HTTP 400" in out and "not today" in out, f"the provider's refusal, in its words ({out})")
             code, out = ask("m", "sesame", url="http://127.0.0.1:1")
-            check(code == 1 and "HTTP 0" in out, f"no gateway ({out})")
+            check(code == 1 and "error 3, HTTP 0" in out, f"no gateway ({out})")
+            # 3.0.7: somebody is there, with a certificate that nobody vouches for. It was error 3 as well.
+            code, out = ask("m", "sesame", url=f"https://127.0.0.1:{stub.server_address[1]}")
+            check(code == 1 and "error 7, HTTP 0" in out, f"no safe connection to a gateway ({out})")
         finally:
             gw.stop()
             stub.shutdown()
